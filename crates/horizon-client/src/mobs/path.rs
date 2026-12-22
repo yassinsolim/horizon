@@ -1183,7 +1183,9 @@ impl<'a, 'w> Finder<'a, 'w> {
         let mut start_y = p.y.floor() as i32;
         let fluid_at = |s: &Self, y: i32| s.fluid(bx, y, bz);
         if !(m.stands_on_lava && fluid_at(self, start_y) == Fluid::Lava) {
-            if m.can_float && fluid_at(self, start_y) == Fluid::Water {
+            // `Mob.isInFloatableFluid`: the body touches water, whatever the
+            // block at its feet holds.
+            if m.can_float && m.in_water {
                 while fluid_at(self, start_y) == Fluid::Water {
                     start_y += 1;
                 }
@@ -2447,6 +2449,34 @@ mod tests {
             ran,
             "prepared vanilla test resources required for daily test"
         );
+    }
+
+    /// `WalkNodeEvaluator.getStart` asks `Mob.isInFloatableFluid`, the body, not
+    /// the block at its feet: a cow on a bank whose side is in the water starts
+    /// one block down, in the water beside it, and one standing in a water
+    /// block its body does not touch starts as on land.
+    #[test]
+    fn a_swimmers_path_starts_from_the_water_its_body_touches() {
+        let mut fixture = crate::mobs::villager_brain::test_world::Fixture::new();
+        for y in [63, 64] {
+            fixture.set(1, y, 0, "minecraft:water");
+        }
+        let start = |fixture: &crate::mobs::villager_brain::test_world::Fixture, mob: &PathMob| {
+            let w = fixture.mob_world(&[], 0, 0);
+            let mut finder = Finder::new(&w, mob, Evaluator::Walk);
+            let at = finder.start().expect("a start node") as usize;
+            [finder.nodes[at].x, finder.nodes[at].y, finder.nodes[at].z]
+        };
+        let mut cow = test_path_mob(Vec3::new(0.7, 64.0, 0.5), 0.9, 1.4);
+        assert_eq!(start(&fixture, &cow), [0, 64, 0], "dry");
+        cow.in_water = true;
+        assert_eq!(start(&fixture, &cow), [1, 63, 0], "its side in the water");
+
+        fixture.set(0, 64, 0, "minecraft:water");
+        fixture.set(0, 65, 0, "minecraft:water");
+        assert_eq!(start(&fixture, &cow), [0, 65, 0], "afloat");
+        cow.in_water = false;
+        assert_eq!(start(&fixture, &cow), [0, 64, 0], "not touching it");
     }
 
     /// `FlyNodeEvaluator.iteratePathfindingStartNodeCandidatePositions`: a bee
