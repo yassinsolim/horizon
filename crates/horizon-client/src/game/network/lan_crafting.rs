@@ -827,8 +827,9 @@ impl Game<'_> {
             self.world.block_entities.get_mut(&pos),
             usize::try_from(slot),
         ) {
+            // `setSlotState` ends in `setChanged`: a comparator counts disabled slots.
             c.set_slot_state(slot, enabled);
-            self.world.mark_dirty((pos.0 >> 4, pos.2 >> 4));
+            self.container_changed(pos);
         }
     }
 
@@ -3135,6 +3136,56 @@ mod placement_provenance_tests {
             let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
             let taken = guest.carried.as_ref().unwrap();
             assert_eq!((taken.count, taken.stack_id.raw()), (1, one));
+        });
+    }
+}
+
+#[cfg(test)]
+mod crafter_slot_comparator_tests {
+    use crate::game::native_guest_turn_tests::with_guests;
+    use horizon_client::chunk::Chunk;
+    use horizon_core::{position::BlockPos, ticks::TickTypeId};
+    use std::sync::Arc;
+
+    /// `CrafterBlockEntity.setSlotState` ends in `setChanged`, which has the
+    /// comparator read the disabled slot (`getRedstoneSignal`).
+    #[test]
+    #[ignore = "daily"]
+    fn a_slot_a_guest_disables_wakes_the_comparator_beside_the_crafter() {
+        with_guests(|game| {
+            const COMPARATOR: BlockPos = BlockPos::new(5, 64, 7);
+            game.build_registries();
+            game.set_allow_commands(true);
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.update_guest(12, |guest| guest.place([3.0, 64.0, 5.0]))
+                .unwrap();
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            game.block_ticks
+                .add_empty_chunk(BlockPos::new(0, 0, 0).chunk())
+                .unwrap();
+            assert!(game.run_command("fill 0 63 0 9 63 9 stone"));
+            assert!(game.run_command("setblock 4 64 7 crafter"));
+            assert!(game.run_command("setblock 5 64 7 comparator[facing=west]"));
+            let comparator = game.world.block(COMPARATOR.x, COMPARATOR.y, COMPARATOR.z);
+            let kind = TickTypeId(u32::from(game.res.behaviours().block(comparator).0));
+            assert!(!game.block_ticks.blocks.has_scheduled(COMPARATOR, kind));
+
+            assert!(game.lan_open_container(12, (4, 64, 7)));
+            let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+            let window = guest.menu.as_ref().unwrap().window;
+            game.lan_crafter_slot_state(12, window, 0, false);
+            assert!(
+                game.block_ticks.blocks.has_scheduled(COMPARATOR, kind),
+                "the comparator is to read the crafter again"
+            );
+            game.with_level(|b, level, ticks| b.scheduled_block_tick(level, ticks, COMPARATOR));
+            assert_eq!(
+                game.block_ticks.comparator_outputs.get(&COMPARATOR),
+                Some(&1),
+                "one disabled slot"
+            );
         });
     }
 }
