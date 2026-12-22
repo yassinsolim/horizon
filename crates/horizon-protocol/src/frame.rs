@@ -231,7 +231,8 @@ pub enum Body {
     Inflated(Vec<u8>),
 }
 
-/// `CompressionDecoder`: the body of a frame, inflated when its data length says so.
+/// `CompressionDecoder`: the body of a frame, inflated when its data length says so. A compressed
+/// body declared shorter than `threshold` is refused, so 0 takes any (`validateDecompressed` off).
 pub fn body(frame: &[u8], threshold: Option<usize>, inflater: &mut Inflater) -> Result<Body> {
     let Some(threshold) = threshold else {
         return Ok(Body::Plain(0));

@@ -148,6 +148,8 @@ pub struct ConnReader {
     inflater: frame::Inflater,
     decrypt: Option<Cfb8>,
     pub threshold: Option<usize>,
+    /// `CompressionDecoder.validateDecompressed`: refuse a compressed packet under `threshold`.
+    validate_decompressed: bool,
     pub counters: Arc<Counters>,
     /// Set for a server of an older release: what arrives is renumbered.
     adapter: Option<Arc<crate::adapter::Session>>,
@@ -367,6 +369,7 @@ impl Connection {
                 inflater: frame::Inflater::default(),
                 decrypt: None,
                 threshold: None,
+                validate_decompressed: true,
                 counters: counters.clone(),
                 adapter: None,
                 older_client: None,
@@ -415,15 +418,20 @@ impl Connection {
     pub fn is_memory(&self) -> bool {
         matches!(self.reader.stream, Stream::Memory(_))
     }
-    /// ClientboundLoginCompressionPacket: negative thresholds disable compression.
+    /// Connection.setupCompression as the server calls it (`validateDecompressed` on): a
+    /// compressed packet under the threshold is refused. A negative threshold, as
+    /// `ClientboundLoginCompressionPacket` may carry, disables compression.
     pub fn set_compression(&mut self, threshold: i32) {
         let t = usize::try_from(threshold).ok();
         self.reader.threshold = t;
+        self.reader.validate_decompressed = true;
         self.writer.threshold = t;
     }
-    /// Connection.setupInboundCompression: what arrives is read with `threshold` (negative disables).
+    /// Connection.setupInboundCompression as the client calls it (`validateDecompressed` off):
+    /// what arrives may be compressed at any size, whatever the `threshold` (negative disables).
     pub fn set_compression_inbound(&mut self, threshold: i32) {
         self.reader.threshold = usize::try_from(threshold).ok();
+        self.reader.validate_decompressed = false;
     }
     /// Connection.setupOutboundCompression: what is sent is written with `threshold`.
     pub fn set_compression_outbound(&mut self, threshold: i32) {
@@ -700,7 +708,12 @@ impl ConnReader {
         match if self.memory {
             frame::Body::Plain(0)
         } else {
-            frame::body(frame, self.threshold, &mut self.inflater)?
+            let least = if self.validate_decompressed {
+                self.threshold
+            } else {
+                self.threshold.map(|_| 0)
+            };
+            frame::body(frame, least, &mut self.inflater)?
         } {
             frame::Body::Plain(at) => {
                 let body = &frame[at..];
