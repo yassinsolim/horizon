@@ -1,7 +1,7 @@
 //! The schemas of before 1.14 (keys below 1800): V99 to V1510 as far as the fixes
 //! of those versions look. [`Walker::legacy_children`] answers for the types whose
 //! shape differs from the general code of [`super`]; the other types fall through.
-use super::{Key, Ty, Walker, as_str, key, namespaced};
+use super::{Key, Ty, Walker, as_namespaced, as_str, key};
 use horizon_core::nbt::Tag;
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -272,7 +272,7 @@ impl Walker<'_> {
         self.list(Ty::ItemStack, v, "ArmorItems");
         self.list(Ty::ItemStack, v, "HandItems");
         self.field(Ty::TextComponent, v, "CustomName");
-        let id = namespaced(&as_str(v.get("id")).unwrap_or_default());
+        let id = as_namespaced(v.get("id")).unwrap_or_default();
         // V1451_3 flattens the blocks of entities; V1510 renames some entities.
         let blocks_as_names = k < key(1451, 3);
         let renamed = k >= key(1510, 0);
@@ -492,7 +492,7 @@ pub(in crate::datafix) fn legacy_entity_known(id: &str, k: Key) -> bool {
 /// Whether the entity tree's own entity reads as a typed value at `k`.
 pub(in crate::datafix) fn entity_tree_known(tree: &Tag, k: Key) -> bool {
     tree.get(UNTYPED).is_none()
-        && legacy_entity_known(&namespaced(&as_str(tree.get("id")).unwrap_or_default()), k)
+        && legacy_entity_known(&as_namespaced(tree.get("id")).unwrap_or_default(), k)
 }
 
 /// Whether `id` is an entity registered by the schemas V99 to V703 (CamelCase ids).

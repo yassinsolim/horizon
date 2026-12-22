@@ -222,22 +222,34 @@ fn path_ok(path: &str) -> bool {
         .all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b'.' | b'/'))
 }
 
+/// Whether `id` is valid with a namespace of its own, so [`namespaced`] gives it back.
+fn is_namespaced(id: &str) -> bool {
+    id.split_once(':')
+        .is_some_and(|(ns, path)| !ns.is_empty() && ns_ok(ns) && path_ok(path))
+}
+
 /// `NamespacedSchema.ensureNamespaced`.
 pub fn namespaced(id: &str) -> String {
-    // Fast path (the common case): already a valid namespaced id, so the
-    // result is the input itself; `identifier` would allocate both parts
+    // Fast path (the common case): `identifier` would allocate both parts
     // and `format!` a third string.
-    if let Some((ns, path)) = id.split_once(':')
-        && !ns.is_empty()
-        && ns_ok(ns)
-        && path_ok(path)
-    {
+    if is_namespaced(id) {
         return id.to_owned();
     }
     match crate::datafix::identifier(id) {
         Some((ns, path)) => format!("{ns}:{path}"),
         None => id.to_owned(),
     }
+}
+
+/// [`namespaced`] over a string tag (the walker reads the `id` of every entity,
+/// block entity and item of every fix), decoding it once.
+pub fn as_namespaced(tag: Option<&Tag>) -> Option<String> {
+    let id = as_str(tag)?;
+    Some(if is_namespaced(&id) {
+        id
+    } else {
+        namespaced(&id)
+    })
 }
 
 /// `NamespacedSchema.ensureNamespaced` of 26.4, which no longer validates the
