@@ -1,0 +1,5 @@
+# What a mob's goals find around it: whom it avoids and which hives it can use.
+horizon-client-lib mobs::bee::tests::the_hives_with_room_within_twenty_blocks_come_nearest_first lib daily resources
+horizon-client-lib mobs::goals::avoid_entity_search_tests::a_target_more_than_three_blocks_above_is_not_avoided lib daily resources
+horizon-client-lib mobs::goals::avoid_entity_search_tests::an_invisible_wolf_is_avoided_only_from_two_blocks lib daily resources
+horizon-client-lib mobs::goals::avoid_entity_search_tests::the_flee_speed_follows_the_target_as_it_moves lib daily resources

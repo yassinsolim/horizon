@@ -3071,14 +3071,25 @@ impl Game<'_> {
             adv::conditions(&c["player"], &pctx, w)
         });
     }
-    /// `RecipeCraftedTrigger`: the recipe and the stacks that went into it
-    /// (`ServerPlayer.triggerRecipeCrafted`); an empty slot is air.
+    /// `RecipeCraftedTrigger` from the crafting menus
+    /// (`ServerPlayer.triggerRecipeCrafted`).
     pub(super) fn trigger_recipe_crafted(
         &mut self,
         recipe: &str,
         ingredients: &[Option<ItemStack>],
     ) {
-        let me = self.player_entity_for("minecraft:recipe_crafted");
+        self.trigger_recipe_used("minecraft:recipe_crafted", recipe, ingredients);
+    }
+    /// `RecipeCraftedTrigger.trigger`, shared by `recipe_crafted` and
+    /// `crafter_recipe_crafted`: the recipe and the stacks that went into it;
+    /// an empty slot is air.
+    pub(super) fn trigger_recipe_used(
+        &mut self,
+        trigger: &str,
+        recipe: &str,
+        ingredients: &[Option<ItemStack>],
+    ) {
+        let me = self.player_entity_for(trigger);
         let defaults = &self.items().component_defaults;
         let used: Vec<ItemView> = ingredients
             .iter()
@@ -3093,7 +3104,7 @@ impl Game<'_> {
             })
             .collect();
         let recipe = recipe.to_owned();
-        self.trigger("minecraft:recipe_crafted", move |c, w| {
+        self.trigger(trigger, move |c, w| {
             let pctx = adv::Entities {
                 this: Some(&me),
                 origin: me.position,

@@ -370,6 +370,13 @@ pub fn villager_item_sense<L: VillagerLevel + ?Sized>(l: &mut L) {
     }
 }
 
+/// `Mob.aiStep`: where a mob that can pick up loot reaches for items, its box
+/// grown by `Mob.ITEM_PICKUP_REACH`. An item is in reach when its own box
+/// meets this one.
+fn pickup_reach(m: &Mob) -> Option<Aabb> {
+    (m.can_pick_up_loot() && m.alive()).then(|| m.bounds().inflate(Vec3::new(1.0, 0.0, 1.0)))
+}
+
 /// `Mob.aiStep` item pickup for villagers (`InventoryCarrier`): food,
 /// seeds and what their profession wants, from within a block.
 pub fn villager_pickups<L: VillagerLevel + ?Sized>(l: &mut L) {
@@ -387,18 +394,16 @@ pub fn villager_pickups<L: VillagerLevel + ?Sized>(l: &mut L) {
     for i in 0..l.mobs().len() {
         let p = l.parts();
         let m = &p.mobs[i];
-        if m.species() != Species::Villager || !m.alive() || !p.ticked.contains(&m.id) {
+        if m.species() != Species::Villager || !p.ticked.contains(&m.id) {
             continue;
         }
-        let (id, pos, half) = (m.id, m.position, f64::from(m.width()) / 2.0 + 1.0);
-        let top = f64::from(m.height());
+        let id = m.id;
+        let Some(reach) = pickup_reach(m) else {
+            continue;
+        };
         if !l.entity_grief(id, griefing) {
             continue;
         }
-        let reach = horizon_core::geometry::Aabb::new(
-            Vec3::new(pos.x - half, pos.y - 0.25, pos.z - half),
-            Vec3::new(pos.x + half, pos.y + top, pos.z + half),
-        );
         let mut scan = {
             let p = l.parts();
             p.item_areas.scan(p.dropped, p.next_entity, reach)
@@ -414,11 +419,7 @@ pub fn villager_pickups<L: VillagerLevel + ?Sized>(l: &mut L) {
             let Some(e) = l.dropped().get(j) else {
                 break;
             };
-            let near = (e.position.x - pos.x).abs() <= half
-                && (e.position.z - pos.z).abs() <= half
-                && e.position.y >= pos.y - 0.25
-                && e.position.y <= pos.y + top;
-            if !near || e.pickup_delay > 0 {
+            if !reach.intersects(e.bounds()) || e.pickup_delay > 0 {
                 j += 1;
                 continue;
             }
@@ -666,6 +667,36 @@ mod tests {
             tempt: Arc::default(),
             passenger_attachments: Vec::new(),
         })
+    }
+
+    /// `Mob.aiStep`: the item's own box decides, so one lying just past the
+    /// block or just under the feet is reached, and a villager with
+    /// `CanPickUpLoot` off reaches for nothing.
+    #[test]
+    fn a_villager_reaches_for_item_boxes_and_only_when_it_may_pick_up() {
+        let mut m = Mob::new(
+            1,
+            test_mob_type("minecraft:villager", Species::Villager),
+            Vec3::ZERO,
+            0.0,
+        );
+        // An item entity is 0.25 wide and tall.
+        let item = |x: f64, y: f64| {
+            Aabb::new(
+                Vec3::new(x - 0.125, y, -0.125),
+                Vec3::new(x + 0.125, y + 0.25, 0.125),
+            )
+        };
+        let reach = pickup_reach(&m).expect("a villager picks up loot");
+        // 0.3 half width + 1 of reach + 0.125 half item = 1.425.
+        assert!(reach.intersects(item(1.42, 0.0)));
+        assert!(!reach.intersects(item(1.43, 0.0)));
+        assert!(reach.intersects(item(0.0, -0.24)));
+        assert!(!reach.intersects(item(0.0, -0.25)));
+        let top = m.bounds().max(horizon_core::geometry::Axis::Y);
+        assert!(!reach.intersects(item(0.0, top)));
+        m.extra.pick_up_loot = false;
+        assert!(pickup_reach(&m).is_none());
     }
 
     #[test]
