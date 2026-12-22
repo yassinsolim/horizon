@@ -91,17 +91,23 @@ fn list(t: &Tag, element: &dyn Fn(&Tag) -> R) -> Result<usize, E> {
 }
 /// ExtraCodecs.nonEmptyList(listOf(element)).
 fn non_empty_list(t: &Tag, element: &dyn Fn(&Tag) -> R) -> R {
-    match list(t, element) {
+    // Counted while decoding: decoding a refused list again would double the work at every
+    // level of a nested component.
+    let decoded = std::cell::Cell::new(0usize);
+    let counted = |i: &Tag| {
+        let result = element(i);
+        if result.is_ok() {
+            decoded.set(decoded.get() + 1);
+        }
+        result
+    };
+    match list(t, &counted) {
         Ok(0) => err("List must have contents"),
         Ok(_) => Ok(()),
         Err(e) if !e.partial => Err(e),
         Err(e) => {
             // The partial result is validated too.
-            let decoded = match t {
-                Tag::List(items) => items.iter().filter(|i| element(i).is_ok()).count(),
-                _ => 0,
-            };
-            if decoded == 0 {
+            if decoded.get() == 0 {
                 err(format!("{}; List must have contents", e.msg))
             } else {
                 Err(e)
@@ -391,6 +397,17 @@ fn full(t: &Tag) -> R {
     style_fields(map)
 }
 fn component(t: &Tag) -> R {
+    if matches!(t, Tag::Compound(_)) {
+        // Neither a string nor a list, which only a refusal without a partial result shows: a
+        // valid component is not printed for messages nobody reads.
+        let whole = full(t);
+        if !matches!(&whole, Err(e) if !e.partial) {
+            return whole;
+        }
+        return either(either(string(t), || non_empty_list(t, &component)), || {
+            whole
+        });
+    }
     either(either(string(t), || non_empty_list(t, &component)), || {
         full(t)
     })
@@ -864,6 +881,32 @@ mod tests {
         ] {
             let snbt = format!(r#"{{text:"x",click_event:{{action:"open_url",url:"{url}"}}}}"#);
             assert_eq!(decode(&parse_fully(&snbt).unwrap()), Ok(()), "{url}");
+        }
+    }
+
+    /// The list codec decodes each element once, so a refusal deep inside nested lists and
+    /// `extra` costs what the component is long, not two to the power of its depth.
+    #[test]
+    fn a_refused_component_is_decoded_once_however_deep_it_is() {
+        assert_eq!(
+            decode(&parse_fully("[[1]]").unwrap()).unwrap_err(),
+            "Failed to parse either. First: Failed to parse either. First: Not a string; \
+             Second: Failed to parse either. First: Failed to parse either. First: Not a string; \
+             Second: Failed to parse either. First: Failed to parse either. First: Not a string; \
+             Second: Not a list: 1; Second: Not a map: 1; List must have contents; \
+             Second: Not a map: [1]; List must have contents; Second: Not a map: [[1]]"
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for (open, close) in [("[", "]"), (r#"{text:"",extra:["#, "]}")] {
+                let snbt = format!("{}1{}", open.repeat(48), close.repeat(48));
+                let refused = decode(&parse_fully(&snbt).unwrap()).is_err();
+                tx.send(refused).unwrap();
+            }
+        });
+        for _ in 0..2 {
+            let refused = rx.recv_timeout(std::time::Duration::from_secs(60));
+            assert_eq!(refused, Ok(true), "decoding a 48 deep component ends");
         }
     }
 
