@@ -302,15 +302,18 @@ fn an_external_stub_reads_its_mcc_whatever_its_length_says() {
     let external = dir.0.join("c.-32.0.mcc");
     let payload = vec![7; 4000];
     fs::write(&external, &payload).unwrap();
-    // Slot 0 points at sector 2 and the stub declares 2 bytes of which one at
-    // most is inline: the data comes from the `.mcc` either way.
-    malformed_region(&dir.region(), 0x0000_0201, 0, 2, 3 | 128);
-    let mut reader = RegionFile::open(dir.region()).unwrap();
-    let record = reader.read(pos).unwrap().unwrap();
-    assert_eq!(record.compression, Compression::None);
-    assert_eq!(record.compressed, payload);
-    assert_eq!(record.timestamp, 0);
+    // Slot 0 points at sector 2, one sector long. The stub declares 2 bytes, more than
+    // its sector holds, or a negative length: the data comes from the `.mcc` every time.
+    for length in [2, 5000, u32::MAX] {
+        malformed_region(&dir.region(), 0x0000_0201, 0, length, 3 | 128);
+        let mut reader = RegionFile::open(dir.region()).unwrap();
+        let record = reader.read(pos).unwrap().expect("the external chunk");
+        assert_eq!(record.compression, Compression::None);
+        assert_eq!(record.compressed, payload);
+        assert_eq!(record.timestamp, 0);
+    }
     fs::remove_file(&external).unwrap();
+    let mut reader = RegionFile::open(dir.region()).unwrap();
     assert!(reader.read(pos).unwrap().is_none());
 }
 

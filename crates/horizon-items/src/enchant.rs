@@ -8,6 +8,7 @@ use crate::item_data::Levels;
 use crate::items::{ItemStack, Items};
 pub use holder_sets::HolderSetBinding;
 use horizon_client_core::{lang, text::Text};
+use horizon_core::jmath;
 use horizon_core::nbt::Tag;
 use horizon_core::random::{InvalidBound, LegacyRandom, RandomSource};
 use horizon_world::tag_layers::TagLayers;
@@ -57,7 +58,7 @@ enum DamageValueEffect {
 impl DamageValueEffect {
     fn resolve(effect: &Value, ids: &[String]) -> Result<Self, String> {
         match effect["type"].as_str().unwrap_or("") {
-            "minecraft:all_of" => effect["effects"]
+            "minecraft:all_of" | "all_of" => effect["effects"]
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -1674,10 +1675,11 @@ pub fn level_value(v: &Value, level: u32) -> f32 {
         Value::Number(n) => n.as_f64().unwrap_or(0.0) as f32,
         Value::Object(o) => {
             let f = |k: &str| o.get(k).and_then(Value::as_f64).unwrap_or(0.0) as f32;
-            match o.get("type").and_then(Value::as_str).unwrap_or("") {
-                "minecraft:linear" => f("base") + f("per_level_above_first") * (l - 1.0),
-                "minecraft:levels_squared" => l * l + f("added"),
-                "minecraft:clamped" => {
+            let kind = o.get("type").and_then(Value::as_str).unwrap_or("");
+            match kind.strip_prefix("minecraft:").unwrap_or(kind) {
+                "linear" => f("base") + f("per_level_above_first") * (l - 1.0),
+                "levels_squared" => l * l + f("added"),
+                "clamped" => {
                     let value = level_value(&o["value"], level);
                     let (min, max) = (f("min"), f("max"));
                     // Mth.clamp compares the lower bound first and uses Math.min.
@@ -1690,7 +1692,7 @@ pub fn level_value(v: &Value, level: u32) -> f32 {
                         max
                     }
                 }
-                "minecraft:fraction" => {
+                "fraction" => {
                     let d = level_value(&o["denominator"], level);
                     if d == 0.0 {
                         0.0
@@ -1698,10 +1700,11 @@ pub fn level_value(v: &Value, level: u32) -> f32 {
                         level_value(&o["numerator"], level) / d
                     }
                 }
-                "minecraft:exponent" => {
-                    level_value(&o["base"], level).powf(level_value(&o["power"], level))
+                "exponent" => {
+                    let base = f64::from(level_value(&o["base"], level));
+                    jmath::pow(base, f64::from(level_value(&o["power"], level))) as f32
                 }
-                "minecraft:lookup" => {
+                "lookup" => {
                     let values = o.get("values").and_then(Value::as_array);
                     match values.and_then(|a| a.get(level as usize - 1)) {
                         Some(v) => v.as_f64().unwrap_or(0.0) as f32,
@@ -1721,22 +1724,30 @@ pub fn apply_value_effect(
     random: &mut LegacyRandom,
     value: f32,
 ) -> f32 {
-    match effect["type"].as_str().unwrap_or("") {
-        "minecraft:add" => value + level_value(&effect["value"], level),
-        "minecraft:multiply" => value * level_value(&effect["factor"], level),
-        "minecraft:set" => level_value(&effect["value"], level),
-        "minecraft:remove_binomial" => {
+    let kind = effect["type"].as_str().unwrap_or("");
+    match kind.strip_prefix("minecraft:").unwrap_or(kind) {
+        "add" => value + level_value(&effect["value"], level),
+        "multiply" => value * level_value(&effect["factor"], level),
+        "exponential" => {
+            let base = f64::from(level_value(&effect["base"], level));
+            let exponent = f64::from(level_value(&effect["exponent"], level));
+            (f64::from(value) * jmath::pow(base, exponent)) as f32
+        }
+        "set" => level_value(&effect["value"], level),
+        "remove_binomial" => {
             let p = level_value(&effect["chance"], level);
             let n = value;
             // Normal approximation for large counts (written as vanilla's negated tests).
             let large = n > 128.0 && n * p >= 20.0 && n * (1.0 - p) >= 20.0;
             let removed = if large {
-                let miu = (f64::from(n) * f64::from(p)).floor();
-                let sigma = (f64::from(n) * f64::from(p) * f64::from(1.0 - p)).sqrt();
-                ((miu + random.next_gaussian() * sigma).round() as i32).clamp(0, n as i32)
+                // The products are floats in vanilla, widened only for floor and sqrt.
+                let miu = f64::from(n * p).floor();
+                let sigma = f64::from(n * p * (1.0 - p)).sqrt();
+                (jmath::round(miu + random.next_gaussian() * sigma) as i32).clamp(0, n as i32)
             } else {
                 let mut d = 0;
-                for _ in 0..n as i32 {
+                // `for (int y = 0; y < n; y++)`: a fraction draws once more.
+                for _ in 0..n.ceil() as i32 {
                     if random.next_float() < p {
                         d += 1;
                     }
@@ -1745,7 +1756,7 @@ pub fn apply_value_effect(
             };
             n - removed as f32
         }
-        "minecraft:all_of" => effect["effects"]
+        "all_of" => effect["effects"]
             .as_array()
             .into_iter()
             .flatten()
@@ -2032,8 +2043,8 @@ pub mod tests {
     }
 
     #[test]
-    fn legacy_value_types_remain_noops() {
-        for kind in ["minecraft:exponential", "minecraft:unknown", "add", ""] {
+    fn unknown_value_types_are_noops() {
+        for kind in ["minecraft:unknown", "unknown", ""] {
             let node = DamageValueEffect::resolve(&json!({"type":kind}), &[]).unwrap();
             assert_eq!(
                 node.apply(1, &mut LegacyRandom::new(0), 7.0, &mut |_, _, _, _| panic!(
@@ -2042,6 +2053,26 @@ pub mod tests {
                 7.0
             );
         }
+    }
+
+    #[test]
+    fn exponential_scales_the_value_by_a_power_of_its_base() {
+        // `ScaleExponentially`: 7 * 2^(1 + 1 per level above the first), at level 2.
+        for prefix in ["minecraft:", ""] {
+            let effect = json!({"type":format!("{prefix}exponential"), "base":2.0,
+                "exponent":{"type":format!("{prefix}linear"), "base":1.0,
+                    "per_level_above_first":1.0}});
+            let mut random = LegacyRandom::new(0);
+            assert_eq!(apply_value_effect(&effect, 2, &mut random, 7.0), 28.0);
+        }
+    }
+
+    #[test]
+    fn remove_binomial_draws_once_more_for_a_fraction() {
+        // Vanilla counts `y < 2.5F`: three draws, all removed at chance 1.
+        let effect = json!({"type":"minecraft:remove_binomial", "chance":1.0});
+        let mut random = LegacyRandom::new(0);
+        assert_eq!(apply_value_effect(&effect, 1, &mut random, 2.5), -0.5);
     }
 
     #[test]

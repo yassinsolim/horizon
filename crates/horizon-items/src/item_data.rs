@@ -3059,14 +3059,13 @@ fn decode_component_patch(
     let template = |tag: &Tag| decode_template(tag, disk);
     // NbtOps.getNumberValue supplies a boxed number; Codec.INT truncates its value.
     let damage = horizon_world::datafix::dynamic::as_int(seen.damage, 0).max(0) as u32;
-    let potion = match seen.potion_contents {
-        Some(Tag::String(s)) => Some(Arc::from(s.to_string_lossy().as_str())),
-        Some(t) => t
-            .get("potion")
-            .and_then(string)
-            .map(|s| Arc::from(s.as_str())),
-        None => None,
+    let id = |tag: &Tag| -> Option<Arc<str>> {
+        Some(horizon_world::datafix::dynamic::namespaced(&string(tag)?).into())
     };
+    let potion = seen.potion_contents.and_then(|contents| match contents {
+        Tag::String(_) => id(contents),
+        _ => contents.get("potion").and_then(id),
+    });
     let potion_extra = match seen.potion_contents {
         Some(Tag::Compound(map)) => map
             .iter()
@@ -3148,7 +3147,7 @@ fn decode_component_patch(
                 .iter()
                 .filter_map(|e| {
                     Some((
-                        Arc::from(e.get("id").and_then(string)?.as_str()),
+                        e.get("id").and_then(id)?,
                         e.get("duration").and_then(int).unwrap_or(160) as i32,
                     ))
                 })
@@ -3163,7 +3162,10 @@ fn decode_component_patch(
         charged: match seen.charged_projectiles {
             Some(Tag::List(list)) => list
                 .iter()
-                .filter_map(|tag| crate::item_nbt::decode_item(tag, |_| None, disk))
+                .filter_map(|tag| match tag {
+                    Tag::String(_) => template(tag).filter(|stack| !stack.is_empty()),
+                    _ => crate::item_nbt::decode_item(tag, |_| None, disk),
+                })
                 .collect(),
             _ => Vec::new(),
         },
@@ -6743,6 +6745,50 @@ mod written_book_tests {
         assert!(ItemStack::new("minecraft:air", 1).is_empty());
         assert!(ItemStack::new("minecraft:stone", 0).is_empty());
         assert!(!ItemStack::new("minecraft:stone", 1).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod short_id_tests {
+    use super::*;
+
+    fn data(components: &str) -> StackData {
+        let patch = horizon_core::nbt::parse_snbt(components).unwrap().0;
+        Arc::unwrap_or_clone(decode_components(Some(&patch)).1.expect("components"))
+    }
+
+    /// The codecs read identifiers, which take `minecraft` when none is given.
+    #[test]
+    fn ids_without_a_namespace_are_minecrafts() {
+        for (short, full) in [
+            (
+                r#"{"minecraft:potion_contents":"water"}"#,
+                r#"{"minecraft:potion_contents":{potion:"minecraft:water"}}"#,
+            ),
+            (
+                r#"{"minecraft:potion_contents":{potion:"water"}}"#,
+                r#"{"minecraft:potion_contents":{potion:"minecraft:water"}}"#,
+            ),
+            (
+                r#"{"minecraft:suspicious_stew_effects":[{id:"speed",duration:5}]}"#,
+                r#"{"minecraft:suspicious_stew_effects":[{id:"minecraft:speed",duration:5}]}"#,
+            ),
+            (
+                r#"{"minecraft:trim":{material:"iron",pattern:"coast"}}"#,
+                r#"{"minecraft:trim":{material:"minecraft:iron",pattern:"minecraft:coast"}}"#,
+            ),
+        ] {
+            assert_eq!(data(short), data(full), "{short}");
+        }
+        let water = data(r#"{"minecraft:potion_contents":"water"}"#);
+        assert_eq!(water.potion.as_deref(), Some("minecraft:water"));
+    }
+
+    /// `ItemStackTemplate.CODEC` also reads a bare item id, as one of that item.
+    #[test]
+    fn a_bare_item_id_is_a_charged_projectile() {
+        let bow = data(r#"{"minecraft:charged_projectiles":["minecraft:arrow"]}"#);
+        assert_eq!(bow.charged, [ItemStack::new("minecraft:arrow", 1)]);
     }
 }
 

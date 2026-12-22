@@ -111,8 +111,8 @@ impl Cx<'_> {
     /// Every item stack whose id passes `filter`.
     pub fn item(&mut self, filter: impl Fn(&str) -> bool, mut f: impl FnMut(&mut Tag)) {
         self.each(Ty::ItemStack, |s| {
-            if let Some(id) = as_str(s.get("id"))
-                && filter(&dynamic::namespaced(&id))
+            if let Some(id) = dynamic::as_namespaced(s.get("id"))
+                && filter(&id)
             {
                 f(s);
             }
@@ -211,7 +211,18 @@ fn strip_last_read(v: &mut Tag) {
 
 /// The entity or block entity `id` field, namespaced.
 pub fn id_is(v: &Tag, id: &str) -> bool {
-    as_str(v.get("id")).is_some_and(|s| dynamic::namespaced_eq(&s, id))
+    let Some(Tag::String(s)) = v.get("id") else {
+        return false;
+    };
+    // Namespacing only adds a prefix, so a value that `id` does not end with cannot
+    // match: nearly all of them, and none of those needs decoding.
+    s.0.len() <= id.len()
+        && s.0
+            .iter()
+            .rev()
+            .zip(id.bytes().rev())
+            .all(|(&unit, byte)| unit == u16::from(byte))
+        && dynamic::namespaced_eq(&s.to_string_lossy(), id)
 }
 
 /// `createRenamer`: the id namespaced, looked up in a table.
@@ -257,9 +268,9 @@ pub fn update(root: Ty, data: &mut Tag, from: i32, to: i32) {
     let from_key = key(from.max(0) as u32, 0);
     let to_version = to as u32;
     // The data is read once with the schema of its version (its read hooks)...
+    schema::flat::mark_untyped(root, data, from_key);
     walk(root, data, from_key, Ty::BlockEntity, &mut mark_read);
     walk(root, data, from_key, Ty::Entity, &mut mark_read);
-    schema::flat::mark_untyped(root, data, from_key);
     read_hooks(root, data, from_key);
     // ...then every fix above that key, up to the target version...
     let mut refreshed = from_key >= schema::flat::END;

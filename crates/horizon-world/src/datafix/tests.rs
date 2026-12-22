@@ -34,6 +34,60 @@ fn item_stacks_of_1_20_take_components() {
     );
 }
 
+/// `V99.addNames` runs as the stack is read, so the entity it names is upgraded.
+#[test]
+fn the_entity_of_a_1_13_item_is_upgraded_without_an_id_of_its_own() {
+    let mut stack = snbt(
+        "{id: \"minecraft:zombie_spawn_egg\", Count: 1b, tag: {EntityTag: {CustomName: '\"x\"', \
+         HandItems: [{id: \"minecraft:grass\", Count: 1b}, {}]}}}",
+    );
+    update(Ty::ItemStack, &mut stack, 1631, 5141);
+    let entity = stack
+        .get("components")
+        .and_then(|c| c.get("minecraft:entity_data"))
+        .expect("entity data");
+    assert_eq!(entity.get("CustomName"), Some(&dynamic::string("x")));
+    assert_eq!(
+        entity.get("equipment"),
+        Some(&snbt(
+            "{mainhand: {id: \"minecraft:short_grass\", count: 1}}"
+        ))
+    );
+}
+
+/// `ExtraDataFixUtils.fixComponentsIds` renames components where only their ids are saved.
+#[test]
+fn renamed_components_stay_removed_and_hidden() {
+    let mut stack = snbt(
+        "{id: \"minecraft:stone\", count: 1, components: {\"!minecraft:fire_resistant\": {}, \
+         \"!minecraft:swing_animation\": {}, \"!minecraft:map_color\": {}}}",
+    );
+    update(Ty::ItemStack, &mut stack, 3955, 5141);
+    assert_eq!(
+        stack.get("components"),
+        Some(&snbt(
+            "{\"!minecraft:damage_resistant\": {}, \"!minecraft:attack_animation\": {}, \
+             \"!minecraft:interact_animation\": {}}"
+        ))
+    );
+
+    let mut stack = snbt(
+        "{id: \"minecraft:stone\", count: 1, components: {\"minecraft:tooltip_display\": \
+         {hidden_components: [\"minecraft:map_color\", \"minecraft:swing_animation\", \
+         \"minecraft:lore\"]}}}",
+    );
+    update(Ty::ItemStack, &mut stack, 4903, 5141);
+    assert_eq!(
+        stack
+            .get("components")
+            .and_then(|c| c.get("minecraft:tooltip_display")),
+        Some(&snbt(
+            "{hidden_components: [\"minecraft:attack_animation\", \
+             \"minecraft:interact_animation\", \"minecraft:lore\"]}"
+        ))
+    );
+}
+
 #[test]
 fn level_data_of_1_20_moves_to_the_new_fields() {
     let mut level = snbt(
