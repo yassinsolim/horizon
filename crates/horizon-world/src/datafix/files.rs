@@ -10,7 +10,7 @@ use super::schema::Ty;
 use super::world_upgrader::worker_threads;
 use super::{CURRENT, update};
 use crate::compression::Compression;
-use crate::region::{ChunkRecord, RegionFile, RegionWriter};
+use crate::region::{ChunkRecord, RegionFile, RegionWriter, position_from_path};
 use horizon_core::position::ChunkPos;
 use horizon_core::{
     nbt,
@@ -937,6 +937,14 @@ fn files_with_suffix(folder: &Path, suffix: &str) -> Vec<PathBuf> {
     out
 }
 
+/// The region files of a folder: a name without region coordinates (a copy
+/// made by hand) is not one, as in vanilla's `WorldUpgrader`.
+fn region_files(folder: &Path) -> Vec<PathBuf> {
+    let mut files = files_with_suffix(folder, ".mca");
+    files.retain(|path| position_from_path(path).is_ok());
+    files
+}
+
 /// Rewrite every chunk of the region files of a folder with `fix`, the files
 /// spread over [`worker_threads`] workers. Each file is read, fixed and
 /// written whole by one worker, so its bytes do not depend on the thread count.
@@ -961,7 +969,7 @@ fn upgrade_regions_with_threads(
     fix: impl Fn(&mut Tag) + Sync,
     threads: usize,
 ) -> io::Result<()> {
-    let files = files_with_suffix(folder, ".mca");
+    let files = region_files(folder);
     if files.is_empty() {
         return Ok(());
     }
@@ -1238,31 +1246,76 @@ fn set_aside(folder: &Path, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// One file of [`upgrade_regions`]: every chunk fixed, then the file written
-/// anew in `staging` and moved over the old one, its oversized chunks'
-/// `c.X.Z.mcc` files first. A file without chunks (most of a large world's
-/// are empty) has nothing to fix and is left as it is.
-fn upgrade_region_file(path: &Path, staging: &Path, fix: &impl Fn(&mut Tag)) -> io::Result<()> {
+/// `result`, or `None` with a warning when what was read is damaged. One bad
+/// file or chunk must not keep the whole world from opening, at every open:
+/// it is left as it is, as vanilla's `WorldUpgrader` logs and passes over it
+/// and as the readers treat it later. Any other error stops the upgrade.
+fn or_leave<T>(what: &dyn std::fmt::Display, result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        // What the decoders and parsers report for bad bytes.
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::InvalidData
+                    | io::ErrorKind::InvalidInput
+                    | io::ErrorKind::UnexpectedEof
+            ) =>
+        {
+            log::warn!("World upgrade: {what} is damaged and stays as it is: {e}");
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// `fix` run on one file's or chunk's data; one that panics on malformed data
+/// is an error of that data. Missing prepared tables are not: they would fail
+/// every old chunk, so that panic goes on.
+fn run_fix<T>(fix: impl FnOnce() -> T) -> io::Result<T> {
+    super::tables::take_load_failure();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(fix)).map_err(|panic| {
+        if super::tables::take_load_failure() {
+            std::panic::resume_unwind(panic);
+        }
+        invalid("a data fix failed on it")
+    })
+}
+
+/// Every chunk of a region file with `fix` run on it. A chunk that is damaged
+/// keeps its stored bytes.
+fn fixed_records(path: &Path, fix: &impl Fn(&mut Tag)) -> io::Result<Vec<(ChunkPos, ChunkRecord)>> {
     // Vanilla reads chunk records without a size cap: a world with a chunk past `Limits::saved`'s 32 MiB opens there.
     let limits = Limits::chunks();
     let mut region = RegionFile::open(path)?;
     let positions: Vec<_> = region.chunks().map(|(p, _)| p).collect();
-    if positions.is_empty() {
-        return Ok(());
-    }
     let mut records = Vec::with_capacity(positions.len());
     for pos in positions {
         let Some(record) = region.read(pos)? else {
             continue;
         };
-        let mut root = record.nbt(limits)?;
-        fix(&mut root.tag);
-        records.push((
-            pos,
-            ChunkRecord::from_nbt(&root, record.compression, record.timestamp, limits)?,
-        ));
+        let fixed = record.nbt(limits).and_then(|mut root| {
+            run_fix(|| fix(&mut root.tag))?;
+            ChunkRecord::from_nbt(&root, record.compression, record.timestamp, limits)
+        });
+        let what = format!("chunk {} {} of {}", pos.x, pos.z, path.display());
+        records.push((pos, or_leave(&what, fixed)?.unwrap_or(record)));
     }
-    drop(region);
+    Ok(records)
+}
+
+/// One file of [`upgrade_regions`]: every chunk fixed, then the file written
+/// anew in `staging` and moved over the old one, its oversized chunks'
+/// `c.X.Z.mcc` files first. A file without chunks (most of a large world's
+/// are empty) has nothing to fix and is left as it is, and so is one with a
+/// chunk whose record cannot be read: writing it anew would lose that chunk.
+fn upgrade_region_file(path: &Path, staging: &Path, fix: &impl Fn(&mut Tag)) -> io::Result<()> {
+    let Some(records) = or_leave(&path.display(), fixed_records(path, fix))? else {
+        return Ok(());
+    };
+    if records.is_empty() {
+        return Ok(());
+    }
     let temporary = staging.join(path.file_name().unwrap_or_default());
     // `clear_staging` removed a plain file here. A link is unlinked (its
     // target is not touched); anything else is reported.
@@ -1366,9 +1419,12 @@ fn upgrade_saved_data(data: &Path, progress: &Progress) -> io::Result<()> {
             .to_string_lossy()
             .replace('\\', "/");
         if let Some(ty) = super::saved_data_type(&relative)
-            && let Some(mut tag) = read_saved_dat(&file)?
+            && let Some(Some(mut tag)) = or_leave(&file.display(), read_saved_dat(&file))?
+            && let Some(()) = or_leave(
+                &file.display(),
+                run_fix(|| super::update_saved_data(ty, &mut tag)),
+            )?
         {
-            super::update_saved_data(ty, &mut tag);
             set(&mut tag, "DataVersion", Tag::Int(CURRENT));
             write_dat(&file, &tag)?;
         }
@@ -1408,17 +1464,23 @@ fn tag_to_json(t: &Tag) -> Json {
 }
 
 fn upgrade_json(path: &Path, ty: Ty) -> io::Result<()> {
-    upgrade_json_to(path, ty, CURRENT)
+    match or_leave(&path.display(), read_upgraded_json(path, ty, CURRENT))? {
+        Some(out) => write_via_temporary(path, out.as_bytes()),
+        None => Ok(()),
+    }
 }
 
 fn upgrade_json_to(path: &Path, ty: Ty, to: i32) -> io::Result<()> {
+    write_via_temporary(path, read_upgraded_json(path, ty, to)?.as_bytes())
+}
+/// The JSON file's text brought to `to`. The callers write it through a
+/// temporary file: in place, a stopped write leaves a truncated file, which
+/// does not parse at any later open (#18771).
+fn read_upgraded_json(path: &Path, ty: Ty, to: i32) -> io::Result<String> {
     let text = fs::read_to_string(path)?;
     let parsed =
         parse_json(&text).ok_or_else(|| invalid(format!("bad JSON in {}", path.display())))?;
-    let out = upgraded_json(&parsed, ty, to);
-    // In place, a truncated file would not parse, the upgrade would fail before
-    // level.dat is stamped and the world would not open, at every open (#18771).
-    write_via_temporary(path, out.as_bytes())
+    run_fix(|| upgraded_json(&parsed, ty, to))
 }
 fn parse_json(text: &str) -> Option<Json> {
     let units: Vec<u16> = text.encode_utf16().collect();
@@ -1515,7 +1577,7 @@ pub fn upgrade_world_data_with(
             .into_iter()
             .filter(|_| regions)
         {
-            total += files_with_suffix(&dim.join(folder), ".mca").len();
+            total += region_files(&dim.join(folder)).len();
         }
         total += saved_data_files(&dim.join("data"))?.len();
     }
@@ -1545,8 +1607,9 @@ pub fn upgrade_world_data_with(
     upgrade_saved_data(&base.join("data"), &run)?;
     for file in players {
         run.check()?;
-        if let Some(mut tag) = read_dat(&file)? {
-            super::update_player(&mut tag);
+        if let Some(Some(mut tag)) = or_leave(&file.display(), read_dat(&file))?
+            && let Some(()) = or_leave(&file.display(), run_fix(|| super::update_player(&mut tag)))?
+        {
             set(&mut tag, "DataVersion", Tag::Int(CURRENT));
             write_dat(&file, &tag)?;
         }
@@ -1848,15 +1911,58 @@ mod upgrade_tests {
         write_dat(&base.join("level.dat"), &level).unwrap();
         let region = base.join("dimensions/minecraft/overworld/region");
         fs::create_dir_all(&region).unwrap();
-        // Not a valid region file name, so opening it fails mid-upgrade.
-        fs::write(region.join("broken.mca"), b"x").unwrap();
+        fs::write(region.join("r.0.0.mca"), b"").unwrap();
+        // A file where the staging folder goes: the regions cannot be written.
+        fs::write(region.join(".datafix"), b"x").unwrap();
 
         assert!(upgrade_world(&base).is_err());
         assert_eq!(level_version(&base), old);
 
-        fs::remove_file(region.join("broken.mca")).unwrap();
+        fs::remove_file(region.join(".datafix")).unwrap();
         assert_eq!(upgrade_world(&base).unwrap(), old);
         assert_eq!(level_version(&base), CURRENT);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// One damaged file must not keep an older world from opening: it is left
+    /// as it is and everything else is upgraded. Horizon itself writes the
+    /// first kind, the unreadable player file it copies aside at a join.
+    #[test]
+    fn damaged_files_do_not_stop_the_upgrade() {
+        let base = std::env::temp_dir().join(format!("horizon-damaged-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let level = Tag::compound([("Data", Tag::compound([("DataVersion", Tag::Int(4899))]))]);
+        write_dat(&base.join("level.dat"), &level).unwrap();
+        let player = Tag::compound([("DataVersion", Tag::Int(4899))]);
+        write_dat(&base.join("players/data/b.dat"), &player).unwrap();
+        let damaged: [(&str, &[u8]); 6] = [
+            ("players/data/a_corrupted_1.dat", b""),
+            ("players/data/c.dat", b"not gzip"),
+            ("players/stats/a.json", b"{"),
+            ("players/advancements/a.json", b"\xff\xfe"),
+            ("data/minecraft/raids.dat", b"\x0a\x00"),
+            (
+                "dimensions/minecraft/overworld/region/r.0.0 - Copy.mca",
+                b"x",
+            ),
+        ];
+        for (name, bytes) in damaged {
+            let path = base.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        assert!(super::super::saved_data_type("minecraft/raids.dat").is_some());
+
+        let progress = UpgradeProgress::new();
+        assert_eq!(upgrade_world_with(&base, &progress).unwrap(), 4899);
+        assert_eq!(level_version(&base), CURRENT);
+        let b = read_dat(&base.join("players/data/b.dat")).unwrap().unwrap();
+        assert_eq!(data_version(&b, -1), CURRENT);
+        for (name, bytes) in damaged {
+            assert_eq!(fs::read(base.join(name)).unwrap(), bytes, "{name}");
+        }
+        let stats = progress.total_file_fix_stats();
+        assert_eq!(stats.finished_operations(), stats.total_operations());
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -1920,12 +2026,13 @@ mod upgrade_tests {
         .unwrap();
         let region = base.join("dimensions/minecraft/overworld/region");
         fs::create_dir_all(&region).unwrap();
-        // Not a valid region file: opening it would fail the upgrade (see `failed_upgrade_keeps_old_data_version`).
-        fs::write(region.join("broken.mca"), b"x").unwrap();
+        // The region files cannot be upgraded (see `failed_upgrade_keeps_old_data_version`).
+        fs::write(region.join("r.0.0.mca"), b"").unwrap();
+        fs::write(region.join(".datafix"), b"x").unwrap();
         assert!(data_files_need_upgrade(&base));
 
         upgrade_world_with(&base, &UpgradeProgress::new()).unwrap();
-        assert_eq!(fs::read(region.join("broken.mca")).unwrap(), b"x");
+        assert_eq!(fs::read(region.join(".datafix")).unwrap(), b"x");
         assert!(!data_files_need_upgrade(&base));
         let _ = fs::remove_dir_all(&base);
     }
@@ -2063,6 +2170,41 @@ mod upgrade_tests {
 
     fn upgrade(dir: &Path) -> io::Result<()> {
         upgrade_regions_with_threads(dir, &Progress::none(), Some(CURRENT), stamp, 1)
+    }
+
+    /// A chunk that does not decode, or whose fix panics, keeps its bytes; the
+    /// other chunks of its region are upgraded.
+    #[test]
+    fn a_damaged_chunk_keeps_its_bytes_and_the_rest_is_upgraded() {
+        let dir = std::env::temp_dir().join(format!("horizon-bad-chunk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (good, garbage, panics) = (
+            ChunkPos::new(0, 0),
+            ChunkPos::new(1, 0),
+            ChunkPos::new(2, 0),
+        );
+        for pos in [good, panics] {
+            region_with_chunk(&dir, pos, 4000, Tag::Int(1), Compression::Zlib);
+        }
+        let mut bad = chunk_record(garbage, 4000, Tag::Int(1), Compression::Zlib);
+        bad.compressed = b"not zlib".to_vec();
+        let mut region = RegionFile::open_writable(dir.join("r.0.0.mca"), true).unwrap();
+        region.write(garbage, &bad).unwrap();
+        let before = region.read(panics).unwrap().unwrap();
+        drop(region);
+
+        let fix = |tag: &mut Tag| {
+            stamp(tag);
+            assert_ne!(tag.get("xPos"), Some(&Tag::Int(2)), "a fix that panics");
+        };
+        upgrade_regions_with_threads(&dir, &Progress::none(), Some(CURRENT), fix, 1).unwrap();
+
+        assert_eq!(data_version(&read_chunk(&dir, good), -1), CURRENT);
+        let mut region = RegionFile::open(dir.join("r.0.0.mca")).unwrap();
+        let mut bytes = |pos| region.read(pos).unwrap().unwrap().compressed;
+        assert_eq!(bytes(garbage), bad.compressed);
+        assert_eq!(bytes(panics), before.compressed);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The chunk at `pos` at DataVersion `version`, carrying `payload`.

@@ -1,6 +1,6 @@
 //! Per-level mutable simulation state: scheduled block and fluid ticks plus the
 //! in-flight neighbour-update queue and the random-tick position generator.
-use super::{states::BlockId, update::NeighborUpdater};
+use super::{states::BlockId, torch_toggles::TorchToggles, update::NeighborUpdater};
 use crate::fluid::FluidKind;
 use horizon_core::fast_hash::FxHashMap;
 use horizon_core::{
@@ -26,7 +26,7 @@ pub struct Ticks {
     /// state owned by the level; persist it with the chunk if desired).
     pub comparator_outputs: FxHashMap<BlockPos, i32>,
     /// `RedstoneTorchBlock.RECENT_TOGGLES` (position, game time).
-    pub torch_toggles: Vec<(BlockPos, i64)>,
+    pub torch_toggles: TorchToggles,
     /// Moving-piston block entities in ticker order (render and collide
     /// moving blocks from these; see `piston_shape`).
     pub moving_pistons: Vec<(BlockPos, super::pistons::MovingPiston)>,
@@ -92,7 +92,7 @@ impl Ticks {
             random_tick_value: random_tick_seed,
             updater: NeighborUpdater::default(),
             comparator_outputs: Default::default(),
-            torch_toggles: Vec::new(),
+            torch_toggles: Default::default(),
             moving_pistons: Vec::new(),
             moving_piston_ids: FxHashMap::default(),
             piston_pushes: Vec::new(),
@@ -328,11 +328,8 @@ impl Ticks {
                 .comparator_outputs
                 .insert(pos, output);
         }
-        for (pos, time) in self.torch_toggles.extract_if(.., |(p, _)| of(p).is_some()) {
-            out[of(&pos).expect("extracted for its region")]
-                .torch_toggles
-                .push((pos, time));
-        }
+        self.torch_toggles
+            .lend(of, |r, pos, time| out[r].torch_toggles.push(pos, time));
         // Moving pistons and queued block events at the region's blocks go with it, in their order: the server's
         // tick would find their chunks gone, and the blocks they move or the events they carry would be lost.
         for (pos, piston) in std::mem::take(&mut self.moving_pistons) {
@@ -369,7 +366,7 @@ impl Ticks {
         }
         self.sub_tick = self.sub_tick.max(region.sub_tick & ((1 << 40) - 1));
         self.comparator_outputs.extend(region.comparator_outputs);
-        self.torch_toggles.extend(region.torch_toggles);
+        self.torch_toggles.append(region.torch_toggles);
         for (pos, piston) in region.moving_pistons {
             self.moving_piston_ids.insert(pos, piston.id);
             self.moving_pistons.push((pos, piston));

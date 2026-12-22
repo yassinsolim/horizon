@@ -130,6 +130,7 @@ pub mod classes;
 pub mod data;
 pub mod states;
 pub mod ticks;
+pub mod torch_toggles;
 
 mod block_maps;
 mod bonemeal;

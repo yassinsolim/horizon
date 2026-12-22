@@ -2481,3 +2481,23 @@ fn a_missing_path_changes_no_suggestion() {
     assert_eq!(offered_at(&pruned, ""), ["pay", "warp"]);
     assert_eq!(offered_at(&pruned, "warp "), ["set"]);
 }
+
+/// `HexColorArgument` parses each channel on its own, so each can have a sign,
+/// and `ARGB.color` keeps its low eight bits.
+#[test]
+fn a_hex_color_is_read_channel_by_channel() {
+    for (text, rgb) in [
+        ("F0a", 0xFF00AA),
+        ("12aBeF", 0x12ABEF),
+        ("00+1ff", 0x0001FF),
+        ("+1+2+3", 0x010203),
+        ("-1ffff", 0xFFFFFF),
+    ] {
+        let mut reader = Reader::new(text);
+        let color = ArgType::HexColor.parse(&mut reader, &reg());
+        assert!(
+            matches!(color, Ok(Arg::Int(v)) if v == rgb),
+            "{text}: {color:?}"
+        );
+    }
+}
