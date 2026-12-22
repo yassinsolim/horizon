@@ -1534,16 +1534,20 @@ fn repairable_component(t: &Tag, reg: &Registries) -> Result<(), String> {
     holder_set(items, "minecraft:item", reg)
 }
 
+/// `ItemStackTemplate.CODEC`: the record, or a bare item id.
 fn item_template_component(t: &Tag, reg: &Registries, depth: usize) -> Result<(), String> {
     if depth > 16 {
         return Err("Item template nested too deeply".into());
     }
-    let Tag::Compound(c) = t else {
-        return Err(not_map(t));
+    let (id, record) = match t {
+        Tag::String(_) => (t, None),
+        Tag::Compound(c) => (
+            c.get(&"id".into())
+                .ok_or_else(|| format!("No key id in {}", snbt(t)))?,
+            Some(c),
+        ),
+        _ => return Err(not_map(t)),
     };
-    let id = c
-        .get(&"id".into())
-        .ok_or_else(|| format!("No key id in {}", snbt(t)))?;
     let Tag::String(norm_id) = identifier_value(id)? else {
         unreachable!("identifier_value returns string")
     };
@@ -1557,6 +1561,9 @@ fn item_template_component(t: &Tag, reg: &Registries, depth: usize) -> Result<()
             "Failed to get element {norm_str} from registry minecraft:item"
         ));
     }
+    let Some(c) = record else {
+        return Ok(());
+    };
     if let Some(count) = c.get(&"count".into()) {
         let v = int_of(count).ok_or("Not a number")?;
         if !(1..=99).contains(&v) {
