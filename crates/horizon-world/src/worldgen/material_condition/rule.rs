@@ -1,7 +1,7 @@
 //! Compiled material rule composition, sharing the condition worker's context.
 use super::{
     CachedNoise, Compiled, Context, Facts, MaterialCondition, MaterialConditions,
-    MaterialSurfaceQueries, PossibleBiomes, density::MaterialDensitySources,
+    MaterialSurfaceQueries, PossibleBiomes, StoneDepth, density::MaterialDensitySources,
 };
 use crate::{registry::BlockStateId, worldgen::DecodeError};
 use horizon_core::{
@@ -285,17 +285,17 @@ impl<R: RandomSource> CompiledRule<R> {
         }
     }
     /// The first y of each band in which this rule specialises differently
-    /// from the band below, unordered, and whether the preliminary surface is
-    /// asked for.
-    fn inputs(&self, starts: &mut Vec<i32>, surface: &mut bool) {
+    /// from the band below, unordered, the stone depths it measures, and
+    /// whether the preliminary surface is asked for.
+    fn inputs(&self, starts: &mut Vec<i32>, depths: &mut Vec<StoneDepth>, surface: &mut bool) {
         match self {
             Self::Condition { condition, rule } => {
-                condition.inputs(starts, surface);
-                rule.inputs(starts, surface);
+                condition.inputs(starts, depths, surface);
+                rule.inputs(starts, depths, surface);
             }
             Self::Sequence(children) => {
                 for child in children {
-                    child.inputs(starts, surface);
+                    child.inputs(starts, depths, surface);
                 }
             }
             Self::OreVein {
@@ -367,6 +367,16 @@ where
                         continue;
                     }
                     let last = child.always_produces();
+                    // A block given when a condition holds, and by the next
+                    // child in any case, does not depend on the condition.
+                    if let Self::Block(block) = child {
+                        while let Some(Self::Condition { condition, rule }) = result.last()
+                            && matches!(**rule, Self::Block(given) if given == block)
+                            && condition.skippable()
+                        {
+                            result.pop();
+                        }
+                    }
                     result.push(child);
                     if last {
                         break;
@@ -522,15 +532,35 @@ pub struct SurfaceVariants {
     base: usize,
     /// The first y of each band after the first, ascending.
     starts: Box<[i32]>,
+    /// The stone depths the rule measures.
+    depths: Box<[StoneDepth]>,
     /// Per band (two per band, below then above the surface, when
-    /// `surface`): the variant once made, `Some(None)` when it gives no block.
-    rules: Box<[Option<Option<BandRule>>]>,
+    /// `surface`): the variants once made.
+    rules: Box<[Option<Variant>]>,
     /// The run fills the variants' `BandRule::Fill` refer to.
     fills: Vec<SurfaceFill>,
     /// Retained budget units across `base` and every materialized band variant
     /// (AST nodes plus owned biome-mask / biome-name storage).
     retained_units: usize,
     pub surface: bool,
+}
+/// One band's specialised rules, each `None` when it gives no block.
+#[derive(Clone, Copy, Debug)]
+struct Variant {
+    rule: Option<BandRule>,
+    /// `rule` where every stone-depth condition is false.
+    deep: Option<BandRule>,
+}
+/// The part of a descending column one band's rules cover.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ColumnBand {
+    /// The lowest y covered.
+    pub low: i32,
+    /// The rule, `None` when it gives no block.
+    pub rule: Option<BandRule>,
+    /// The rule where `stone_above` and `stone_below` are both past the
+    /// column's `MaterialConditions::deep_past`.
+    pub deep: Option<BandRule>,
 }
 /// One band's specialised rule, as `build_surface_shared` applies it.
 #[derive(Clone, Copy, Debug)]
@@ -572,8 +602,8 @@ impl SurfaceFill {
 }
 impl SurfaceVariants {
     fn from_rule<R: RandomSource>(base: usize, rule: &CompiledRule<R>) -> Self {
-        let (mut starts, mut surface) = (Vec::new(), false);
-        rule.inputs(&mut starts, &mut surface);
+        let (mut starts, mut depths, mut surface) = (Vec::new(), Vec::new(), false);
+        rule.inputs(&mut starts, &mut depths, &mut surface);
         starts.sort_unstable();
         starts.dedup();
         let starts = starts.into_boxed_slice();
@@ -583,6 +613,7 @@ impl SurfaceVariants {
             rules: vec![None; (starts.len() + 1) * sides].into_boxed_slice(),
             fills: Vec::new(),
             starts,
+            depths: depths.into_boxed_slice(),
             retained_units: rule.retained_cost(),
             surface,
         }
@@ -593,6 +624,7 @@ impl SurfaceVariants {
     fn retained_cost(&self, key_words: usize) -> usize {
         self.retained_units
             .saturating_add(self.starts.len())
+            .saturating_add(self.depths.len())
             .saturating_add(self.rules.len())
             .saturating_add(self.fills.len())
             .saturating_add(key_words)
@@ -640,13 +672,22 @@ where
         band: usize,
         above: bool,
     ) -> Option<BandRule> {
+        self.band_variant(variants, band, above).rule
+    }
+    #[inline]
+    fn band_variant(
+        &mut self,
+        variants: &mut SurfaceVariants,
+        band: usize,
+        above: bool,
+    ) -> Variant {
         let slot = if variants.surface {
             band * 2 + usize::from(above)
         } else {
             band
         };
-        if let Some(rule) = variants.rules[slot] {
-            return rule;
+        if let Some(variant) = variants.rules[slot] {
+            return variant;
         }
         self.make_surface_variant(variants, band, above, slot)
     }
@@ -657,43 +698,64 @@ where
         band: usize,
         above: bool,
         slot: usize,
-    ) -> Option<BandRule> {
+    ) -> Variant {
         let [low, high] = variants.band_bounds(band);
         let facts = Facts {
             low,
             high,
             above_surface: variants.surface.then_some(above),
+            deep: false,
         };
-        let rule = match self.rules[variants.base].specialize(facts) {
-            CompiledRule::Empty => None,
-            rule => {
-                variants.retained_units =
-                    variants.retained_units.saturating_add(rule.retained_cost());
-                let index = self.rules.len();
-                let fill = rule.fill().map(|fill| {
-                    variants.fills.push(fill);
-                    variants.fills.len() - 1
-                });
-                self.rules.push(rule);
-                Some(match fill {
-                    Some(fill) => BandRule::Fill(index, fill),
-                    None => BandRule::Rule(index),
-                })
-            }
+        let base = &self.rules[variants.base];
+        let rule = base.specialize(facts);
+        let mut depths = Vec::new();
+        rule.inputs(&mut Vec::new(), &mut depths, &mut false);
+        let deep = (!depths.is_empty()).then(|| {
+            base.specialize(Facts {
+                deep: true,
+                ..facts
+            })
+        });
+        let rule = self.keep_variant(variants, rule);
+        let deep = match deep {
+            Some(deep) => self.keep_variant(variants, deep),
+            None => rule,
         };
-        variants.rules[slot] = Some(rule);
-        rule
+        let variant = Variant { rule, deep };
+        variants.rules[slot] = Some(variant);
+        variant
     }
-    /// A descending column can use this rule down to the returned inclusive
-    /// Y. Keep the general rule until it actually asks for the preliminary
-    /// surface: unreachable branches must not cause a new sampler call.
-    pub(crate) fn descending_band(
+    fn keep_variant(
         &mut self,
         variants: &mut SurfaceVariants,
-        y: i32,
-    ) -> (i32, Option<BandRule>) {
+        rule: CompiledRule<R>,
+    ) -> Option<BandRule> {
+        if matches!(rule, CompiledRule::Empty) {
+            return None;
+        }
+        variants.retained_units = variants.retained_units.saturating_add(rule.retained_cost());
+        let index = self.rules.len();
+        let fill = rule.fill();
+        self.rules.push(rule);
+        Some(match fill {
+            Some(fill) => {
+                variants.fills.push(fill);
+                BandRule::Fill(index, variants.fills.len() - 1)
+            }
+            None => BandRule::Rule(index),
+        })
+    }
+    /// A descending column can use these rules down to `ColumnBand::low`.
+    /// Keep the general rule until it actually asks for the preliminary
+    /// surface: unreachable branches must not cause a new sampler call.
+    pub(crate) fn descending_band(&mut self, variants: &mut SurfaceVariants, y: i32) -> ColumnBand {
         if variants.surface && self.context.minimum_revision != self.context.column_revision {
-            return (y, Some(BandRule::Rule(variants.base)));
+            let rule = Some(BandRule::Rule(variants.base));
+            return ColumnBand {
+                low: y,
+                rule,
+                deep: rule,
+            };
         }
         let band = variants.band(y);
         let mut low = variants.band_bounds(band)[0];
@@ -701,7 +763,19 @@ where
         if above {
             low = low.max(self.context.minimum);
         }
-        (low, self.surface_variant(variants, band, above))
+        let Variant { rule, deep } = self.band_variant(variants, band, above);
+        ColumnBand { low, rule, deep }
+    }
+    /// The most stone above, and below, a block of the current column at which
+    /// one of the rule's stone-depth conditions can still hold: past both,
+    /// none does.
+    pub(crate) fn deep_past(&mut self, variants: &SurfaceVariants) -> [i32; 2] {
+        let mut past = [0; 2];
+        for &depth in &variants.depths {
+            let side = &mut past[usize::from(depth.ceiling)];
+            *side = (*side).max(self.context.stone_depth_limit(depth));
+        }
+        past
     }
     /// Whether every ore vein of `fill` places nothing at `position`: each
     /// begins with a density test, and a density that is not positive returns
@@ -1171,6 +1245,65 @@ mod tests {
         worker
             .try_apply(rule.rule(), BlockPos::new(x, y, z))
             .unwrap()
+    }
+
+    /// A surface three blocks deep whose secondary depth is halfway.
+    struct DepthSurface;
+    impl MaterialSurfaceQueries for DepthSurface {
+        fn surface_depth(&mut self, _: i32, _: i32) -> i32 {
+            3
+        }
+        fn surface_secondary(&mut self, _: i32, _: i32) -> f64 {
+            0.0
+        }
+    }
+
+    /// Past `deep_past` the deep rule is one block, and gives the block the
+    /// whole rule gives there; at the limits themselves a stone depth holds.
+    #[test]
+    fn the_deep_rule_gives_the_whole_rules_block_past_every_stone_depth() {
+        let mut worker = MaterialConditions::<LegacyRandom, _>::new(
+            WorldGenerationContext::new(0, 64, 32),
+            LegacyRandom::new(7).fork_positional(),
+            DepthSurface,
+        );
+        let depth = |offset, add_surface_depth, secondary_depth_range, ceiling, block| {
+            MaterialRule::Condition {
+                if_true: MaterialCondition::StoneDepth {
+                    offset,
+                    add_surface_depth,
+                    secondary_depth_range,
+                    ceiling,
+                },
+                then_run: Box::new(MaterialRule::Block(BlockStateId(block))),
+            }
+        };
+        let rule = worker
+            .add_rule(MaterialRule::Sequence(vec![
+                depth(0, false, 0, false, 1),
+                depth(0, true, 6, false, 2),
+                depth(1, false, 0, true, 3),
+                MaterialRule::Block(BlockStateId(4)),
+            ]))
+            .unwrap();
+        let mut variants = worker.surface_variants(rule).unwrap();
+        worker.update_xz(1, 2, 0, 0);
+        // Floor: 1 + surface depth 3 + half of 6. Ceiling: 1 + offset 1.
+        assert_eq!(worker.deep_past(&variants), [7, 2]);
+        let deep = worker.descending_band(&mut variants, 20).deep.unwrap();
+        assert!(matches!(deep, BandRule::Fill(..)));
+        let at = BlockPos::new(1, 20, 2);
+        for above in 1..12 {
+            for below in 1..6 {
+                worker.update_y(above, below, i32::MIN, 20);
+                let whole = worker.try_apply(rule, at).unwrap();
+                let past = above > 7 && below > 2;
+                assert_eq!(whole == Some(BlockStateId(4)), past, "{above} {below}");
+                if past {
+                    assert_eq!(worker.try_apply(deep.rule(), at).unwrap(), whole);
+                }
+            }
+        }
     }
 
     #[test]
