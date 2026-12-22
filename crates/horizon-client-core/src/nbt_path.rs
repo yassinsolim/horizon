@@ -324,8 +324,11 @@ impl NbtPath {
         f: &mut dyn FnMut(&mut Tag),
     ) -> Result<(), PathError> {
         self.descend(0, self.nodes.len().saturating_sub(1), root, create, None, f)
+            .map_err(|node| self.not_found(node))
     }
-    /// Walk `nodes[from..to]` from `tag`, calling `f` on every tag reached.
+    /// Walk `nodes[from..to]` from `tag`, calling `f` on every tag reached. A tag without the
+    /// rest of the path does not stop its siblings; when no tag has it, the error is the
+    /// furthest node that matched nothing, as vanilla walks all tags one node at a time.
     fn descend(
         &self,
         from: usize,
@@ -334,7 +337,7 @@ impl NbtPath {
         create: bool,
         last_value: Option<&dyn Fn() -> Tag>,
         f: &mut dyn FnMut(&mut Tag),
-    ) -> Result<(), PathError> {
+    ) -> Result<(), usize> {
         if from >= to {
             f(tag);
             return Ok(());
@@ -350,29 +353,20 @@ impl NbtPath {
                 _ => Tag::Compound(Compound::new()),
             }
         };
-        let mut found = false;
-        let mut error = None;
-        let mut visit = |child: &mut Tag| {
-            found = true;
-            if error.is_none()
-                && let Err(e) = self.descend(from + 1, to, child, create, last_value, f)
-            {
-                error = Some(e);
-            }
-        };
+        let mut reached = false;
+        let mut missing = from;
+        let mut visit =
+            |child: &mut Tag| match self.descend(from + 1, to, child, create, last_value, f) {
+                Ok(()) => reached = true,
+                Err(node) => missing = missing.max(node),
+            };
         step_mut(
             node,
             tag,
             create.then_some(&default_child as &dyn Fn() -> Tag),
             &mut visit,
         );
-        if let Some(e) = error {
-            return Err(e);
-        }
-        if !found {
-            return Err(self.not_found(from));
-        }
-        Ok(())
+        if reached { Ok(()) } else { Err(missing) }
     }
     /// `getOrCreate`: the tags at the path, creating missing ones as
     /// `new_value` (used for the last node).
@@ -383,6 +377,7 @@ impl NbtPath {
         f: &mut dyn FnMut(&mut Tag),
     ) -> Result<(), PathError> {
         self.descend(0, self.nodes.len(), root, true, Some(new_value), f)
+            .map_err(|node| self.not_found(node))
     }
     /// `set`: returns how many tags changed.
     pub fn set(&self, root: &mut Tag, value: &Tag) -> Result<usize, PathError> {
@@ -989,6 +984,26 @@ mod tests {
         let mut root = tag("{}");
         assert_eq!(path("x[].y").set(&mut root, &tag("1")).unwrap(), 1);
         assert_eq!(crate::snbt::to_snbt(&root), "{x:[{y:1}]}");
+    }
+
+    /// `NbtPath.getOrCreateParents` walks level by level over every match and gives up only
+    /// where a whole level is empty, so a sibling without the path does not end the walk.
+    #[test]
+    fn a_sibling_without_the_path_does_not_stop_the_others() {
+        let mut root = tag("{l:[{},{a:{b:1}},{a:{b:2}}]}");
+        assert_eq!(path("l[].a.b").remove(&mut root), 2);
+        assert_eq!(crate::snbt::to_snbt(&root), "{l:[{},{a:{}},{a:{}}]}");
+
+        let mut root = tag("{l:[{a:[]},{a:[{}]}]}");
+        assert_eq!(path("l[].a[0].b").set(&mut root, &tag("1")).unwrap(), 1);
+        assert_eq!(crate::snbt::to_snbt(&root), "{l:[{a:[]},{a:[{b:1}]}]}");
+
+        // No sibling gets there: the error names the first level nothing matched.
+        let mut root = tag("{l:[{a:[]},{a:[{b:[]}]}]}");
+        let e = path("l[].a[0].b[0].c")
+            .set(&mut root, &tag("1"))
+            .unwrap_err();
+        assert_eq!(e.args, ["l[].a[0].b[0]"]);
     }
 
     #[test]
