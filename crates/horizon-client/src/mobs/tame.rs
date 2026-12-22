@@ -1532,12 +1532,9 @@ fn has_tag(w: &MobWorld, p: [i32; 3], tag: &str) -> bool {
     let name = w.facts.get(w.world.block(p[0], p[1], p[2])).name.clone();
     w.block_tags.get(tag).is_some_and(|t| t.contains(&*name))
 }
+/// `Level.isEmptyBlock(pos.above())`: any air, cave air too.
 fn empty_above(w: &MobWorld, p: [i32; 3]) -> bool {
-    w.facts
-        .get(w.world.block(p[0], p[1] + 1, p[2]))
-        .name
-        .as_ref()
-        == "minecraft:air"
+    w.facts.is_air(w.world.block(p[0], p[1] + 1, p[2]))
 }
 /// Whether `p` is the player that owns `m` (a cat without a recorded owner
 /// belongs to whoever it sees).
@@ -2175,6 +2172,30 @@ mod tests {
     use crate::mobs::{Damage, sensor_scan_tests::kind};
     use horizon_core::geometry::Vec3;
     use std::sync::Arc;
+
+    /// `CatLieOnBlockGoal.isValidTarget`: the block above is `isEmptyBlock`,
+    /// which cave air is as much as air.
+    #[test]
+    fn a_cat_lies_on_a_warm_block_under_cave_air() {
+        let mut fixture = crate::mobs::villager_brain::test_world::Fixture::new();
+        let tags = [(
+            "minecraft:cats_can_lie_on".to_owned(),
+            ["minecraft:stone".to_owned()].into(),
+        )]
+        .into();
+        for (above, lies) in [
+            ("minecraft:air", true),
+            ("minecraft:cave_air", true),
+            ("minecraft:stone", false),
+        ] {
+            fixture.set(0, 64, 0, above);
+            let w = MobWorld {
+                block_tags: &tags,
+                ..fixture.mob_world(&[], 0, 0)
+            };
+            assert_eq!(can_lie_on(&w, [0, 63, 0]), lies, "{above}");
+        }
+    }
 
     /// The cat bed check answers the same through the grid as by a full scan.
     #[test]
