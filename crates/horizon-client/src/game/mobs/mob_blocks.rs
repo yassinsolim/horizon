@@ -102,6 +102,7 @@ fn custom_head_transforms(mob: &Mob) -> Option<HeadTransforms> {
         Species::Zombie
         | Species::Husk
         | Species::Drowned
+        | Species::Frostbite
         | Species::Skeleton
         | Species::Stray
         | Species::Bogged

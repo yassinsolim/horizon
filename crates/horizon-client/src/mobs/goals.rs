@@ -2069,6 +2069,12 @@ impl Goal for NearestTarget {
         m.set_ai_target(cx.w, None);
     }
 }
+/// `HurtByTargetGoal.alertOthers`: `getEntitiesOfClass(mob.getClass())` also
+/// finds subclasses. `Husk`, `Drowned`, `ZombieVillager`, `Frostbite` and
+/// `ZombifiedPiglin` all extend `Zombie`.
+fn alerts_class(own: Species, other: Species) -> bool {
+    own == other || own == Species::Zombie && super::doors::is_zombie(other)
+}
 /// HurtByTargetGoal (optionally alerting others of the same species).
 #[derive(Clone, Debug)]
 pub struct HurtByTarget {
@@ -2207,7 +2213,7 @@ impl Goal for HurtByTarget {
                     .filter(|s| {
                         s.id != id
                             && s.alive
-                            && s.species == species
+                            && alerts_class(species, s.species)
                             && s.target.is_none()
                             && (s.position.x - pos.x).abs() <= range + 1.0
                             && (s.position.y - pos.y).abs() <= 11.0
@@ -4674,6 +4680,29 @@ mod within_home_tests {
         assert!(!within_home([0, 0, 0], 65_536, [0, 0, 0]));
         assert!(!within_home([0, 0, 0], 46_341, [0, 0, 0]));
         assert!(within_home([0, 0, 0], 46_340, [46_339, 0, 0]));
+    }
+}
+
+#[cfg(test)]
+mod alert_class_tests {
+    use super::{Species, alerts_class};
+
+    /// `HurtByTargetGoal.alertOthers`: a plain zombie calls every subclass of
+    /// `Zombie`; a subclass calls only its own kind.
+    #[test]
+    fn a_zombie_alerts_its_subclasses_but_not_the_other_way_round() {
+        for other in [
+            Species::Zombie,
+            Species::Husk,
+            Species::Drowned,
+            Species::ZombieVillager,
+            Species::Frostbite,
+        ] {
+            assert!(alerts_class(Species::Zombie, other), "{other:?}");
+        }
+        assert!(!alerts_class(Species::Husk, Species::Zombie));
+        assert!(alerts_class(Species::Husk, Species::Husk));
+        assert!(!alerts_class(Species::Zombie, Species::Skeleton));
     }
 }
 

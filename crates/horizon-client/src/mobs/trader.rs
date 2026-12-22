@@ -57,13 +57,7 @@ pub fn register(m: &mut Mob) {
     ] {
         // `Zombie.class` covers the zombie family.
         let list = if species == Species::Zombie {
-            vec![
-                Species::Zombie,
-                Species::Husk,
-                Species::Drowned,
-                Species::ZombieVillager,
-                Species::ZombifiedPiglin,
-            ]
+            super::doors::ZOMBIES.to_vec()
         } else {
             vec![species]
         };

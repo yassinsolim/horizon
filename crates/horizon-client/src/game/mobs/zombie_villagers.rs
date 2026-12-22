@@ -8,23 +8,12 @@ use horizon_client::{
     gossip::GossipType,
     items::ItemStack,
     lan::playerdata,
-    mobs::{Mob, Species, drops, finalize, villager, zombie_villager},
+    mobs::{Mob, Species, doors::is_zombie, drops, finalize, villager, zombie_villager},
 };
 use horizon_core::random::RandomSource;
 use horizon_items::enchant::Enchantments;
 use horizon_world::food::Difficulty;
 
-/// The `Zombie` subclasses that convert the villagers they kill.
-fn is_zombie(s: Species) -> bool {
-    matches!(
-        s,
-        Species::Zombie
-            | Species::Husk
-            | Species::Drowned
-            | Species::ZombieVillager
-            | Species::ZombifiedPiglin
-    )
-}
 /// Whether a zombie turns the villager it killed: always on Hard, half the
 /// time on Normal (`Zombie.killedEntity`).
 fn infects(difficulty: Difficulty, coin: impl FnOnce() -> bool) -> bool {
@@ -594,6 +583,7 @@ mod tests {
             Species::Zombie,
             Species::Husk,
             Species::Drowned,
+            Species::Frostbite,
             Species::ZombieVillager,
             Species::ZombifiedPiglin,
         ] {

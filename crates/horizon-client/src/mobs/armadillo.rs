@@ -392,6 +392,7 @@ fn undead(s: Species) -> bool {
             | Species::ZombifiedPiglin
             | Species::Zoglin
             | Species::Drowned
+            | Species::Frostbite
             | Species::Husk
             | Species::ZombieNautilus
             | Species::Wither
@@ -816,6 +817,13 @@ mod tests {
         let mut m = Mob::new(1, kind, Vec3::ZERO, 0.0);
         m.on_ground = true;
         m
+    }
+
+    /// `EntityTypeTags.UNDEAD` holds `#zombies`, and that holds the frostbite.
+    #[test]
+    fn a_frostbite_scares_an_armadillo_as_undead() {
+        assert!(undead(Species::Frostbite));
+        assert!(!undead(Species::Creeper));
     }
 
     /// ArmadilloBallUp's peek sends only entity event 64; the sound is each
