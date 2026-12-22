@@ -1010,23 +1010,31 @@ impl Goal for LocateHive {
 /// `findNearbyHivesWithSpace`: the bee homes (`PoiTypeTags.BEE_HOME`)
 /// within 20 blocks whose hive has room, nearest first.
 fn hives_with_space(m: &Mob, w: &MobWorld) -> Vec<[i32; 3]> {
+    const RADIUS: i32 = 20;
     let here = block_pos(m);
     let dist = |p: &[i32; 3]| {
         let d = |i: usize| i64::from(p[i] - here[i]);
         d(0) * d(0) + d(1) * d(1) + d(2) * d(2)
     };
-    let mut hives: Vec<[i32; 3]> = w
-        .world
-        .block_entities
-        .iter()
-        .filter_map(|(&(x, y, z), e)| match e {
-            crate::containers::BlockEntity::Beehive(h) if !h.full() => Some([x, y, z]),
-            _ => None,
-        })
-        .filter(|p| {
-            dist(p) <= 20 * 20 && w.has_tag("minecraft:beehives", w.block_name(p[0], p[1], p[2]))
-        })
-        .collect();
+    let entities = &w.world.block_entities;
+    let mut hives = Vec::new();
+    // The chunks holding a block within the radius, not every loaded block entity.
+    for cz in (here[2] - RADIUS) >> 4..=(here[2] + RADIUS) >> 4 {
+        for cx in (here[0] - RADIUS) >> 4..=(here[0] + RADIUS) >> 4 {
+            for &(x, y, z) in entities.in_chunk((cx, cz)) {
+                let p = [x, y, z];
+                if dist(&p) <= i64::from(RADIUS * RADIUS)
+                    && matches!(
+                        entities.get(&(x, y, z)),
+                        Some(crate::containers::BlockEntity::Beehive(h)) if !h.full()
+                    )
+                    && w.has_tag("minecraft:beehives", w.block_name(x, y, z))
+                {
+                    hives.push(p);
+                }
+            }
+        }
+    }
     hives.sort_by_key(|p| (dist(p), *p));
     hives
 }
@@ -1450,6 +1458,58 @@ mod tests {
         k.species = Species::Bee;
         k.attack_damage = 2.0;
         Mob::new(3, kind, Vec3::ZERO, 0.0)
+    }
+
+    /// `BeeLocateHiveGoal.findNearbyHivesWithSpace`: the hives with room
+    /// within 20 blocks, nearest first, whichever chunks they lie in.
+    #[test]
+    #[ignore = "daily"]
+    fn the_hives_with_room_within_twenty_blocks_come_nearest_first() {
+        use crate::beehive::{Beehive, Occupant};
+        use crate::containers::BlockEntity;
+        let mut m = bee();
+        m.position = Vec3::new(0.5, 64.0, 0.5);
+        let mut found = Vec::new();
+        assert!(crate::mobs::world::with_built_test_world(
+            &[],
+            |world, registry| {
+                let nest = registry.default_state("minecraft:bee_nest").unwrap();
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                for cx in -2..3 {
+                    for cz in -2..3 {
+                        world.chunks.insert(
+                            (cx, cz),
+                            std::sync::Arc::new(crate::chunk::Chunk::empty(cx, cz)),
+                        );
+                    }
+                }
+                let full = vec![
+                    Occupant {
+                        entity_data: horizon_core::nbt::Tag::Compound(Default::default()),
+                        ticks_in_hive: 0,
+                        min_ticks_in_hive: 600,
+                    };
+                    3
+                ];
+                for (pos, state, bees) in [
+                    ((-20, 64, 0), nest, Vec::new()),
+                    ((17, 64, 0), nest, Vec::new()),
+                    ((0, 64, 19), nest, Vec::new()),
+                    // Full, out of range, and an entry whose block is no hive.
+                    ((-3, 64, 0), nest, full),
+                    ((21, 64, 0), nest, Vec::new()),
+                    ((2, 64, 0), stone, Vec::new()),
+                ] {
+                    world.set(pos.0, pos.1, pos.2, state).unwrap();
+                    let hive = Beehive { bees, flower: None };
+                    world
+                        .block_entities
+                        .insert(pos, BlockEntity::Beehive(Box::new(hive)));
+                }
+            },
+            |w, _| found = super::hives_with_space(&m, w),
+        ));
+        assert_eq!(found, [[17, 64, 0], [0, 64, 19], [-20, 64, 0]]);
     }
 
     /// `NeutralMob.updatePersistentAnger`: anger at the player ends on
