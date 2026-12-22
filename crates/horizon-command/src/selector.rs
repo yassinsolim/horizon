@@ -650,7 +650,7 @@ impl<'r, 'a> SelectorParser<'r, 'a> {
                     r.expect('=')?;
                     r.skip_whitespace();
                     let value = read_int_bounds(r)?;
-                    expected.push((name, value));
+                    put(&mut expected, name, value);
                     r.skip_whitespace();
                     if r.can_read() && r.peek() == ',' {
                         r.skip();
@@ -683,7 +683,7 @@ impl<'r, 'a> SelectorParser<'r, 'a> {
                             r.expect('=')?;
                             r.skip_whitespace();
                             let value = r.read_boolean()?;
-                            progress.push((criterion, value));
+                            put(&mut progress, criterion, value);
                             r.skip_whitespace();
                             if r.can_read() && r.peek() == ',' {
                                 r.skip();
@@ -692,10 +692,10 @@ impl<'r, 'a> SelectorParser<'r, 'a> {
                         r.skip_whitespace();
                         r.expect('}')?;
                         r.skip_whitespace();
-                        expected.push((name, AdvCondition::Criteria(progress)));
+                        put(&mut expected, name, AdvCondition::Criteria(progress));
                     } else {
                         let value = r.read_boolean()?;
-                        expected.push((name, AdvCondition::Done(value)));
+                        put(&mut expected, name, AdvCondition::Done(value));
                     }
                     r.skip_whitespace();
                     if r.can_read() && r.peek() == ',' {
@@ -834,6 +834,14 @@ impl<'r, 'a> SelectorParser<'r, 'a> {
     }
 }
 
+/// `Map.put`: a repeated key keeps only its last value.
+fn put<K: PartialEq, V>(entries: &mut Vec<(K, V)>, key: K, value: V) {
+    match entries.iter_mut().find(|(k, _)| *k == key) {
+        Some((_, old)) => *old = value,
+        None => entries.push((key, value)),
+    }
+}
+
 /// Parse a selector from `reader` (EntitySelectorParser.parse).
 pub fn parse(reader: &mut Reader, reg: &Registries, allow_selectors: bool) -> CmdResult<Selector> {
     SelectorParser::new(reader, reg, allow_selectors).into_parsed()
@@ -852,4 +860,31 @@ pub fn suggest(
     let mut parser = SelectorParser::new(&mut reader, reg, reg.permission >= 2);
     let _ = parser.parse_internal();
     parser.fill_suggestions(builder, names);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_repeated_score_or_advancement_keeps_its_last_value() {
+        let parsed = |text: &str| {
+            let selector = parse(&mut Reader::new(text), &Registries::default(), true);
+            let selector = selector.unwrap_or_else(|e| panic!("{text}: {}", e.message.plain()));
+            format!("{:?} {:?}", selector.scores, selector.advancements)
+        };
+        for (repeated, last) in [
+            ("@a[scores={a=1,b=3,a=2}]", "@a[scores={a=2,b=3}]"),
+            (
+                "@a[advancements={x:y=true,x:y=false}]",
+                "@a[advancements={x:y=false}]",
+            ),
+            (
+                "@a[advancements={x:y={c=true,c=false}}]",
+                "@a[advancements={x:y={c=false}}]",
+            ),
+        ] {
+            assert_eq!(parsed(repeated), parsed(last), "{repeated}");
+        }
+    }
 }
