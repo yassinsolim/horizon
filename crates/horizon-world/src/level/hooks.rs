@@ -607,7 +607,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     /// `IceBlock.playerDestroy` (after the drops): mined ice turns into water
     /// when it sits over a solid block or a liquid, unless the tool prevents
     /// ice melting (silk touch). In the nether, where water evaporates, the
-    /// block stays air.
+    /// block stays air, as brittle ice always does (`meltsInto` is air).
     pub(crate) fn ice_destroyed_by_player(
         &mut self,
         pos: BlockPos,
@@ -616,6 +616,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     ) {
         let b = self.b;
         if !b.data(destroyed).is(Class::Ice)
+            || b.is_block(destroyed, b.named.brittle_ice)
             || prevents_melting
             || self.level.dimension_type().water_evaporates
         {
@@ -783,7 +784,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     /// `IceBlock.melt`.
     pub(crate) fn ice_melt(&mut self, pos: BlockPos, state: BlockStateId) {
         let b = self.b;
-        let target = if self.level.dimension_type().water_evaporates {
+        let evaporates = self.level.dimension_type().water_evaporates;
+        let target = if evaporates {
             b.air()
         } else {
             b.default_of(b.named.water)
@@ -791,12 +793,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         if !self.level.allow_block_fade(pos, state, target) {
             return;
         }
-        if self.level.dimension_type().water_evaporates {
+        self.game_event_state(pos, "minecraft:block_destroy", state);
+        if evaporates {
             self.remove_block(pos, false);
         } else {
             self.set_block_and_update(pos, target);
             self.neighbor_changed_at(pos, b.named.water);
-            self.game_event_state(pos, "minecraft:block_destroy", state);
         }
     }
     /// `BigDripleafBlock.entityInside` on a server level: an entity standing on

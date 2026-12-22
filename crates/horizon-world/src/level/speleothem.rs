@@ -118,7 +118,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 if stalagmite
                     || (self.speleothem_is_tip(state, true) && !b.is_air(self.state(below(pos))))
                 {
-                    self.destroy_block(pos, false, 512);
+                    self.destroy_block(pos, true, 512);
                 } else {
                     self.spawn_falling_stalactite(pos, state);
                 }
