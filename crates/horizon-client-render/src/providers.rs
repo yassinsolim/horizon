@@ -1,6 +1,7 @@
 //! Vanilla's `context_int_provider` and `context_float_provider` values (furnace
 //! fuel times, brewing times), evaluated from the data pack's JSON.
 use crate::items::{ItemStack, Items};
+use horizon_core::nbt::Tag;
 use horizon_world::loot::PackOverlay;
 use serde_json::Value;
 use std::{collections::HashMap, fs, path::Path};
@@ -244,6 +245,32 @@ pub enum FuelSpeed {
     Provider(Value),
 }
 
+/// A number provider kept in a stack's own component. Named and structured
+/// providers keep their JSON form.
+fn provider(tag: &Tag) -> Option<Value> {
+    match tag {
+        Tag::Byte(n) => Some(Value::from(*n)),
+        Tag::Short(n) => Some(Value::from(*n)),
+        Tag::Int(n) => Some(Value::from(*n)),
+        Tag::Long(n) => Some(Value::from(*n)),
+        other => horizon_core::json_nbt::tag_to_json(other).ok(),
+    }
+}
+
+/// `ItemStack.get(COMPOSTABLE)`: the stack's layers provider, respecting
+/// component patches before falling back to the item's default.
+pub fn compostable(items: &Items, stack: &ItemStack) -> Option<Value> {
+    if let Some(data) = stack.data() {
+        if data.other("!minecraft:compostable").is_some() {
+            return None;
+        }
+        if let Some(own) = data.other("minecraft:compostable") {
+            return provider(own.get("layers")?);
+        }
+    }
+    items.get(&stack.item)?.compostable.clone()
+}
+
 /// `ItemStack.get(COOKING_FUEL)`: the stack's (burn_time, speed_multiplier) providers,
 /// respecting component patches before falling back to the item's defaults.
 pub fn cooking_fuel(items: &Items, stack: &ItemStack) -> Option<(Value, FuelSpeed)> {
@@ -252,17 +279,6 @@ pub fn cooking_fuel(items: &Items, stack: &ItemStack) -> Option<(Value, FuelSpee
             return None;
         }
         if let Some(own) = data.other("minecraft:cooking_fuel") {
-            use horizon_core::nbt::Tag;
-            fn provider(tag: &Tag) -> Option<Value> {
-                match tag {
-                    Tag::Byte(n) => Some(Value::from(*n)),
-                    Tag::Short(n) => Some(Value::from(*n)),
-                    Tag::Int(n) => Some(Value::from(*n)),
-                    Tag::Long(n) => Some(Value::from(*n)),
-                    // Named and structured providers remain supported.
-                    other => horizon_core::json_nbt::tag_to_json(other).ok(),
-                }
-            }
             fn speed_provider(tag: &Tag) -> Option<FuelSpeed> {
                 match tag {
                     Tag::Byte(n) => Some(FuelSpeed::Literal(f32::from(*n))),
@@ -565,9 +581,41 @@ mod tests {
         std::fs::remove_dir_all(scratch).unwrap();
     }
 
+    /// `ComposterBlock` reads `COMPOSTABLE` from the stack: a component patch
+    /// adds, replaces or removes what the item has by default.
+    #[test]
+    fn a_stacks_own_compostable_component_wins_over_the_items() {
+        let mut items = Items::empty();
+        std::sync::Arc::make_mut(&mut items.items).insert(
+            "test:leaf".into(),
+            crate::items::ItemInfo {
+                compostable: Some(json!(0.3)),
+                ..Default::default()
+            },
+        );
+        let patched = |id: &str| {
+            let mut stack = ItemStack::new(id, 1);
+            stack.data_mut().set_other(
+                "minecraft:compostable",
+                Some(Tag::compound([("layers", Tag::Int(2))])),
+            );
+            stack
+        };
+        let mut removed = ItemStack::new("test:leaf", 1);
+        removed.data_mut().set_other(
+            "!minecraft:compostable",
+            Some(Tag::Compound(Default::default())),
+        );
+        let plain = ItemStack::new("test:leaf", 1);
+        assert_eq!(compostable(&items, &plain), Some(json!(0.3)));
+        assert_eq!(compostable(&items, &patched("test:leaf")), Some(json!(2)));
+        assert_eq!(compostable(&items, &patched("test:rock")), Some(json!(2)));
+        assert_eq!(compostable(&items, &removed), None);
+        assert_eq!(compostable(&items, &ItemStack::new("test:rock", 1)), None);
+    }
+
     #[test]
     fn stack_cooking_fuel_governs_burn_time_and_speed() {
-        use horizon_core::nbt::Tag;
         let mut items = Items::empty();
         std::sync::Arc::make_mut(&mut items.items).insert(
             "test:coal".into(),
