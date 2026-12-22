@@ -4,8 +4,8 @@ use super::{
     anchor::WorldGenerationContext,
     carving::CarvingBlocks,
     material_condition::{
-        BandRule, CompiledSurfaceRule, MaterialConditions, MaterialDensitySources, MaterialRule,
-        MaterialRuleError, MaterialSurfaceQueries,
+        BandRule, ColumnBand, CompiledSurfaceRule, MaterialConditions, MaterialDensitySources,
+        MaterialRule, MaterialRuleError, MaterialSurfaceQueries,
     },
     material_extensions::{ExtensionError, MaterialColumn, MaterialExtensions, NoiseCellView},
     terrain::{ColumnBounds, TerrainAquifer, TerrainBlockStates, TerrainChunk, TerrainError},
@@ -1073,7 +1073,8 @@ where
                     let mut ceiling = i32::MAX;
                     // Re-resolve after crossing a band boundary, including
                     // when air or fluid has skipped several bands at once.
-                    let mut band: Option<(i32, Option<BandRule>)> = None;
+                    let mut band: Option<ColumnBand> = None;
+                    let mut deep_past = None;
                     let mut found_surface = false;
                     let mut next = top_index;
                     while next >= 0 {
@@ -1122,10 +1123,23 @@ where
                                     continue;
                                 }
                                 let depth = i.wrapping_sub(ceiling).wrapping_add(1);
-                                let (band_low, band_rule) = match band {
-                                    Some(active) if y >= active.0 => active,
+                                let active = match band {
+                                    Some(active) if y >= active.low => active,
                                     _ => *band.insert(worker.descending_band(&mut variants, y)),
                                 };
+                                let (mut band_low, mut band_rule) = (active.low, active.rule);
+                                // Past every stone depth the rule measures, its
+                                // deep variant gives the same block.
+                                if let Some(BandRule::Rule(_)) = band_rule {
+                                    let [floor, roof] = *deep_past
+                                        .get_or_insert_with(|| worker.deep_past(&variants));
+                                    if above > floor && depth > roof {
+                                        band_rule = active.deep;
+                                        band_low = band_low.max(
+                                            by0.saturating_add(ceiling.saturating_add(roof).max(0)),
+                                        );
+                                    }
+                                }
                                 // A fill is a fixed block preceded only by possible
                                 // ore veins. Stay inside this solid span and stop
                                 // before any mask entry, even if the filter might

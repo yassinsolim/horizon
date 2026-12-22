@@ -1,0 +1,6 @@
+# Dispensers' equip_sulfur_cube and ice ball, /clone's block ticks between
+# levels, and the sweeping_damage_ratio attribute.
+horizon-client game::commands::clone_writes_tests::a_clone_between_levels_copies_the_source_levels_block_ticks lib daily resources
+horizon-client game::dispenser::tests::a_dispensed_ice_ball_is_thrown lib daily resources
+horizon-client game::dispenser::tests::a_sulfur_cube_swallows_a_dispensed_pumpkin_and_glowstone lib daily resources
+horizon-client game::mace::tests::a_sweep_reads_the_players_sweeping_damage_ratio lib daily resources

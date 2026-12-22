@@ -173,6 +173,11 @@ impl<T: Clone> BiomeChunk<T> {
     pub fn section(&self, index: usize) -> Option<&[T; 64]> {
         Some(&self.values[usize::from(*self.slots.get(index)?)])
     }
+    /// Every different section of the chunk once, in no particular order:
+    /// between them they hold exactly the biomes the chunk's sections hold.
+    pub(crate) fn distinct_sections(&self) -> &[[T; 64]] {
+        &self.values
+    }
     pub fn set_section(&mut self, index: usize, values: [T; 64]) -> bool
     where
         T: PartialEq,
