@@ -268,9 +268,9 @@ pub fn update(root: Ty, data: &mut Tag, from: i32, to: i32) {
     let from_key = key(from.max(0) as u32, 0);
     let to_version = to as u32;
     // The data is read once with the schema of its version (its read hooks)...
+    schema::flat::mark_untyped(root, data, from_key);
     walk(root, data, from_key, Ty::BlockEntity, &mut mark_read);
     walk(root, data, from_key, Ty::Entity, &mut mark_read);
-    schema::flat::mark_untyped(root, data, from_key);
     read_hooks(root, data, from_key);
     // ...then every fix above that key, up to the target version...
     let mut refreshed = from_key >= schema::flat::END;

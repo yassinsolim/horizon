@@ -883,6 +883,7 @@ impl Walker<'_> {
             self.field(Ty::DataComponents, v, "components");
             return;
         }
+        flat::read_item_names(v, self.k);
         self.field(Ty::ItemName, v, "id");
         let Some(tag) = child_mut(v, "tag") else {
             return;

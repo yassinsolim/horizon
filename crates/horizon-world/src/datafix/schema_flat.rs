@@ -45,6 +45,14 @@ fn mark(tree: &mut Tag) {
     }
 }
 
+/// The read hook of an item stack names the entity in it before that entity is read, so
+/// one without an `id` of its own is typed after all.
+pub(super) fn read_item_names(stack: &mut Tag, k: Key) {
+    if MARKING.with(Cell::get) {
+        crate::datafix::items::add_names_at(stack, k);
+    }
+}
+
 /// Whether every tree of a list reads as typed (a list reads only if all its elements do);
 /// while the data is read, the trees of a list that does not are marked.
 pub(in crate::datafix) fn all_trees_typed(trees: &mut [Tag], k: Key) -> bool {
