@@ -1305,7 +1305,7 @@ fn block_age(
     resources: &StructureResources,
 ) -> Option<BlockInfo> {
     let registry = resources.registry;
-    let state = registry.state(info.state)?.clone();
+    let state = registry.state(info.state)?;
     let default = |n: &str| registry.default_state(n).unwrap();
     let with_props = |n: &str| {
         let mut target = registry.state(default(n)).unwrap().clone();
@@ -1316,9 +1316,12 @@ fn block_age(
         }
         registry.id(&target).unwrap_or(default(n))
     };
-    let random_stairs = |r: &mut dyn ProcessorRandom, n: &str| {
+    // The stairs' facing and half are drawn whether or not the stairs are picked.
+    let turn = |r: &mut dyn ProcessorRandom| {
         let facing = ["north", "east", "south", "west"][r.int(4) as usize];
-        let half = ["top", "bottom"][r.int(2) as usize];
+        (facing, ["top", "bottom"][r.int(2) as usize])
+    };
+    let stairs = |n: &str, (facing, half): (&str, &str)| {
         let mut target = registry.state(default(n)).unwrap().clone();
         target.properties.insert("facing".into(), facing.into());
         target.properties.insert("half".into(), half.into());
@@ -1333,13 +1336,6 @@ fn block_age(
             .is_some_and(|set| set.contains(name))
     };
     let new_state = settings.with_random(info.pos, |r| -> Option<BlockStateId> {
-        let pick = |r: &mut dyn ProcessorRandom, non: &[BlockStateId], mossy: &[BlockStateId]| {
-            if r.float() < mossiness {
-                mossy[r.int(mossy.len() as i32) as usize]
-            } else {
-                non[r.int(non.len() as i32) as usize]
-            }
-        };
         if matches!(
             name,
             "minecraft:stone_bricks" | "minecraft:stone" | "minecraft:chiseled_stone_bricks"
@@ -1347,28 +1343,35 @@ fn block_age(
             if r.float() >= 0.5 {
                 return None;
             }
-            let non = [
-                default("minecraft:cracked_stone_bricks"),
-                random_stairs(r, "minecraft:stone_brick_stairs"),
-            ];
-            let mossy = [
-                default("minecraft:mossy_stone_bricks"),
-                random_stairs(r, "minecraft:mossy_stone_brick_stairs"),
-            ];
-            Some(pick(r, &non, &mossy))
+            let (plain, mossy) = (turn(r), turn(r));
+            let (bricks, turned, turn) = if r.float() < mossiness {
+                (
+                    "minecraft:mossy_stone_bricks",
+                    "minecraft:mossy_stone_brick_stairs",
+                    mossy,
+                )
+            } else {
+                (
+                    "minecraft:cracked_stone_bricks",
+                    "minecraft:stone_brick_stairs",
+                    plain,
+                )
+            };
+            Some(match r.int(2) {
+                0 => default(bricks),
+                _ => stairs(turned, turn),
+            })
         } else if is_tag("minecraft:stairs") {
             if r.float() >= 0.5 {
                 return None;
             }
-            let non = [
-                default("minecraft:stone_slab"),
-                default("minecraft:stone_brick_slab"),
-            ];
-            let mossy = [
-                with_props("minecraft:mossy_stone_brick_stairs"),
-                default("minecraft:mossy_stone_brick_slab"),
-            ];
-            Some(pick(r, &non, &mossy))
+            let mossy = r.float() < mossiness;
+            Some(match (mossy, r.int(2)) {
+                (true, 0) => with_props("minecraft:mossy_stone_brick_stairs"),
+                (true, _) => default("minecraft:mossy_stone_brick_slab"),
+                (false, 0) => default("minecraft:stone_slab"),
+                (false, _) => default("minecraft:stone_brick_slab"),
+            })
         } else if is_tag("minecraft:slabs") {
             (r.float() < mossiness).then(|| with_props("minecraft:mossy_stone_brick_slab"))
         } else if is_tag("minecraft:walls") {
@@ -1400,6 +1403,8 @@ fn process_infos<W: PlacementContext>(
         .processors
         .iter()
         .any(|p| p.evaluates_entire_piece());
+    let processors = settings.processors.clone();
+    // Where each processed block is in the template, for the capped pass.
     let mut original = Vec::new();
     let mut processed = Vec::new();
     for info in template.palettes()[palette].blocks() {
@@ -1418,8 +1423,7 @@ fn process_infos<W: PlacementContext>(
             state: info.state,
             nbt: info.nbt.clone(),
         });
-        let processors = settings.processors.clone();
-        for processor in processors {
+        for &processor in &processors {
             let Some(value) = current.take() else { break };
             current = process_block(
                 processor, world, resources, position, reference, info.pos, value, settings,
@@ -1427,10 +1431,9 @@ fn process_infos<W: PlacementContext>(
         }
         if let Some(value) = current {
             processed.push(value);
-            original.push(info.clone());
+            original.push(info.pos);
         }
     }
-    let processors = settings.processors.clone();
     for processor in processors {
         let Processor::Capped { delegate, limit } = processor else {
             continue;
@@ -1468,7 +1471,7 @@ fn process_infos<W: PlacementContext>(
                 resources,
                 position,
                 reference,
-                original[index].pos,
+                original[index],
                 before.clone(),
                 settings,
             )?;
