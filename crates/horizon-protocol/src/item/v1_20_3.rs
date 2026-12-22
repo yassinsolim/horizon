@@ -2030,8 +2030,7 @@ fn legacy_predicates(r: &mut Reader) -> Result<Vec<String>> {
             if n == 0 {
                 blocks.push(format!("#{}", r.string(32767)?));
             } else {
-                let count =
-                    usize::try_from(n - 1).map_err(|_| Error::new("negative holder set"))?;
+                let count = usize::try_from(n).map_err(|_| Error::new("negative holder set"))? - 1;
                 if count > r.remaining() {
                     return Err(Error::new("holder set past end"));
                 }

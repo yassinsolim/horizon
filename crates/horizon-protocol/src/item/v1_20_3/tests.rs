@@ -1123,3 +1123,12 @@ fn vanilla_1_20_2_slots_match_datafix_3578_and_current_component_encoder() {
         );
     }
 }
+
+#[test]
+fn a_block_predicate_with_a_negative_holder_set_is_refused() {
+    let mut w = Writer::new();
+    w.varint(1); // predicates
+    w.bool(true); // names blocks
+    w.varint(i32::MIN);
+    assert!(legacy_predicates(&mut Reader::new(&w.data)).is_err());
+}
