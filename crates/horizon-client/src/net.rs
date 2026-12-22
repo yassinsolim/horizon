@@ -1666,7 +1666,9 @@ fn login_once(
                     c.enable_encryption(&secret);
                 }
                 horizon_protocol::ids::login::clientbound::SETUP_COMPRESSION => {
-                    c.set_compression(r.varint().map_err(e)?);
+                    let threshold = r.varint().map_err(e)?;
+                    c.set_compression_inbound(threshold);
+                    c.set_compression_outbound(threshold);
                 }
                 horizon_protocol::ids::login::clientbound::LOGIN_FINISHED => {
                     let profile = login::GameProfile::read(&mut r).map_err(e)?;

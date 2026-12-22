@@ -2,7 +2,10 @@
 //! apart near a village 32 blocks from a player standing in it.
 use crate::custom_spawner::{CustomSpawnerLevel, section, sections_to_village};
 use horizon_client::mobs::{Species, spawn_rules};
-use horizon_core::{geometry::Vec3, random::RandomSource};
+use horizon_core::{
+    geometry::{Vec3, trig},
+    random::RandomSource,
+};
 use std::collections::HashSet;
 
 /// `VillageSiege`: whether tonight is a siege, whether the spot is chosen,
@@ -142,11 +145,8 @@ pub fn try_to_setup<L: SiegeLevel + ?Sized>(l: &mut L) -> bool {
         }
         for _ in 0..10 {
             let angle = l.parts().world.random.next_float() * std::f32::consts::TAU;
-            let spot = [
-                center[0] + (angle.cos() * 32.0).floor() as i32,
-                center[1],
-                center[2] + (angle.sin() * 32.0).floor() as i32,
-            ];
+            let [dx, dz] = spot_offset(angle);
+            let spot = [center[0] + dx, center[1], center[2] + dz];
             if let Some(attempted_pos) = l.find_siege_spawn_pos(&centers, spot) {
                 if l.village_siege_cancelled(player.uuid, attempted_pos) {
                     return false;
@@ -161,6 +161,13 @@ pub fn try_to_setup<L: SiegeLevel + ?Sized>(l: &mut L) -> bool {
         return true;
     }
     false
+}
+
+/// `Mth.floor(Mth.cos(angle) * 32.0F)` and its sine twin: the table's values,
+/// which sit exactly on 0 around the axes where the standard ones fall just short.
+fn spot_offset(angle: f32) -> [i32; 2] {
+    let angle = f64::from(angle);
+    [trig::cos(angle), trig::sin(angle)].map(|v| (v * 32.0).floor() as i32)
 }
 
 /// `VillageSiege.trySpawn`: one zombie, finalized where `new Zombie` stands
@@ -211,4 +218,16 @@ pub fn find_spawn_pos<L: SiegeLevel + ?Sized>(
 
 fn block_of(p: Vec3) -> [i32; 3] {
     [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32]
+}
+
+#[cfg(test)]
+mod tests {
+    /// `nextFloat()` 0.25 is a quarter turn: `Mth.cos` answers 0, where the
+    /// cosine of the float just past pi/2 is -4.4e-8 and floors to -1.
+    #[test]
+    fn a_quarter_turn_puts_the_siege_on_the_axis() {
+        let quarter = 0.25 * std::f32::consts::TAU;
+        assert_eq!(super::spot_offset(quarter), [0, 32]);
+        assert_eq!(super::spot_offset(0.0), [32, 0]);
+    }
 }

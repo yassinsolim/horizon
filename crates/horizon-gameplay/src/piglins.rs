@@ -1,8 +1,7 @@
 //! The game side of piglins (`PiglinAi`): spotting and picking up gold,
 //! bartering when the admiring is over, and the hand-over of currency.
-use crate::piglin_level::PiglinLevel;
+use crate::{nearest_item::nearest_visible, piglin_level::PiglinLevel};
 use horizon_client::{
-    entities::ItemEntity,
     first_person::SwingAnimation,
     items::ItemStack,
     mobs::{
@@ -285,26 +284,16 @@ pub fn piglin_pickups<L: PiglinLevel + ?Sized>(l: &mut L) {
         let nearest = if brain_turn {
             let w = l.mob_world();
             let eye = Vec3::new(pos.x, m.eye_y(), pos.z);
-            dropped
-                .iter()
-                .enumerate()
-                .map(|(j, e)| (j, e.position.distance_squared(pos)))
-                .filter(|(_, d)| *d < 32.0 * 32.0)
-                .filter(|&(j, _)| l.piglin_wants(m, &dropped[j].stack))
-                .filter(|&(j, _)| {
-                    // ItemEntity's eye height is 0.2125.
-                    // Pass the piglin's feet Y so `CollisionContext.of(piglin)` treats
-                    // scaffolding occupied by the piglin as open rather than its stable top slab.
-                    // Position-only context is sufficient because piglins never hold scaffolding.
-                    let e = &dropped[j];
-                    let at = Vec3::new(
-                        e.position.x,
-                        e.position.y + ItemEntity::EYE_HEIGHT,
-                        e.position.z,
-                    );
-                    w.line_of_sight_for(Some(pos.y), eye, at)
-                })
-                .min_by(|a, b| a.1.total_cmp(&b.1))
+            // Pass the piglin's feet Y so `CollisionContext.of(piglin)` treats
+            // scaffolding occupied by the piglin as open rather than its stable top slab.
+            // Position-only context is sufficient because piglins never hold scaffolding.
+            nearest_visible(
+                dropped,
+                m.bounds(),
+                pos,
+                |e| l.piglin_wants(m, &e.stack),
+                |at| w.line_of_sight_for(Some(pos.y), eye, at),
+            )
         } else {
             None
         };
