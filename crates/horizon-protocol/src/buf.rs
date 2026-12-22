@@ -2,7 +2,7 @@
 //! VarLong, ByteBufCodecs) and the `Codec` building blocks packets are
 //! composed from, mirroring `StreamCodec.composite`.
 use crate::{Error, Result};
-use horizon_core::{identifier::Identifier, nbt, nbt::Tag};
+use horizon_core::{identifier::Identifier, nbt, nbt::Tag, number_bytes::extend_number_bytes};
 use std::marker::PhantomData;
 
 /// Vanilla's default NBT quota for network tags (NbtAccounter.defaultQuota), in accounted
@@ -522,9 +522,7 @@ impl Writer {
     }
     pub fn long_array(&mut self, v: &[i64]) {
         self.varint(v.len() as i32);
-        for &l in v {
-            self.i64(l);
-        }
+        extend_number_bytes(&mut self.data, v, i64::to_be_bytes);
     }
 }
 pub fn write_varint(out: &mut Vec<u8>, v: i32) {

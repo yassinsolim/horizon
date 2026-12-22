@@ -13,6 +13,7 @@ use horizon_client_lib::{
 };
 use horizon_core::{
     nbt::{self, Tag},
+    number_bytes::extend_number_bytes,
     paletted::{PalettedContainer, Strategy, ceil_log2},
     position::BlockPos,
     provenance,
@@ -663,9 +664,7 @@ fn put_container(
         put_varint(out, id);
     }
     put_varint(out, words.len() as u32);
-    for word in words.iter() {
-        out.extend(word.to_le_bytes());
-    }
+    extend_number_bytes(out, &words, u64::to_le_bytes);
     Ok(())
 }
 

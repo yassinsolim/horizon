@@ -6,7 +6,7 @@ use crate::{
     buf::{BitSet, Bytes, Codec, Longs, Reader, VarInt, Writer},
     packet,
 };
-use horizon_core::nbt::Tag;
+use horizon_core::{nbt::Tag, number_bytes::extend_number_bytes};
 
 /// Blocks and 26.4's biomes: 16^3 entries per section; noise biomes (every
 /// biome container before 26.4): 4^3.
@@ -201,9 +201,7 @@ impl Paletted {
                 w.varint(p);
             }
         }
-        for &l in &self.data {
-            w.i64(l);
-        }
+        extend_number_bytes(&mut w.data, &self.data, i64::to_be_bytes);
     }
     /// The bytes [`Self::write`] emits, so a writer can reserve them once.
     pub fn wire_size(&self) -> usize {
@@ -510,6 +508,8 @@ impl ChunkData {
     }
     pub fn from_sections(sections: &[Section]) -> Vec<u8> {
         let mut w = Writer::new();
+        w.data
+            .reserve(sections.iter().map(Section::wire_size).sum());
         for s in sections {
             s.write(&mut w);
         }

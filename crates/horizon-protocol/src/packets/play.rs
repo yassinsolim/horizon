@@ -151,7 +151,7 @@ impl Codec<i32> for HolderId {
         }
     }
     fn write(v: &i32, w: &mut Writer) {
-        w.varint(v + 1)
+        w.varint(v.wrapping_add(1))
     }
 }
 /// `Holder<Dialog>` as Dialog.STREAM_CODEC sends it: an entry of the
@@ -171,7 +171,7 @@ impl Codec<DialogHolder> for DialogHolder {
     }
     fn write(v: &Self, w: &mut Writer) {
         match v {
-            Self::Registry(id) => w.varint(id + 1),
+            Self::Registry(id) => w.varint(id.wrapping_add(1)),
             Self::Direct(tag) => {
                 w.varint(0);
                 w.nbt(tag);
@@ -288,7 +288,7 @@ impl Codec<ChatTypeHolder> for ChatTypeHolder {
     }
     fn write(v: &Self, w: &mut Writer) {
         match v {
-            Self::Registry(id) => w.varint(id + 1),
+            Self::Registry(id) => w.varint(id.wrapping_add(1)),
             Self::Direct(inline) => {
                 w.varint(0);
                 InlineChatType::write(inline, w);
@@ -801,7 +801,7 @@ impl Codec<(i32, Option<(String, Option<f32>)>)> for SoundHolder {
     }
     fn write(v: &(i32, Option<(String, Option<f32>)>), w: &mut Writer) {
         match &v.1 {
-            None if v.0 >= 0 => w.varint(v.0 + 1),
+            None if v.0 >= 0 => w.varint(v.0.wrapping_add(1)),
             // A sound the other side's registry lacks (26.4 dropped `intentionally_empty`): the
             // silent location inline, not a bare 0 with no location after it.
             None => {

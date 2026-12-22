@@ -1974,3 +1974,20 @@ fn game_rules_follow_the_prepared_registry_in_order() {
         "the registry has more rules than GAME_RULES"
     );
 }
+
+/// Readers take a holder id less one the way Java's `int` wraps, so writing it back has to wrap too: a
+/// relayed `Integer.MIN_VALUE` must not overflow.
+#[test]
+fn an_out_of_range_registry_holder_is_written_back_as_it_was_read() {
+    fn relayed<T, C: Codec<T>>(bytes: &[u8]) -> Vec<u8> {
+        let value = C::read(&mut Reader::new(bytes)).unwrap();
+        let mut w = Writer::new();
+        C::write(&value, &mut w);
+        w.data
+    }
+    let min = [0x80, 0x80, 0x80, 0x80, 0x08];
+    assert_eq!(relayed::<_, HolderId>(&min), min);
+    assert_eq!(relayed::<_, DialogHolder>(&min), min);
+    assert_eq!(relayed::<_, ChatTypeHolder>(&min), min);
+    assert_eq!(relayed::<_, SoundHolder>(&min), min);
+}
