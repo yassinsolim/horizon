@@ -9,6 +9,7 @@
 //! vanilla's `register` calls (see `block_state_data.rs`).
 
 use serde::Deserialize;
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -208,6 +209,16 @@ fn load(path: &Path) -> std::io::Result<Tables> {
     })
 }
 
+thread_local! {
+    static LOAD_FAILED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether [`tables`] panicked on this thread for want of the prepared tables
+/// since this was last asked: no fix can go on then, whatever data it was given.
+pub(super) fn take_load_failure() -> bool {
+    LOAD_FAILED.take()
+}
+
 /// The tables, read on first use. Upgrading data from before 1.13 without them would
 /// silently lose blocks and items, so a missing or damaged file stops here.
 pub fn tables() -> &'static Tables {
@@ -215,6 +226,7 @@ pub fn tables() -> &'static Tables {
     TABLES.get_or_init(|| {
         let path = path();
         load(&path).unwrap_or_else(|e| {
+            LOAD_FAILED.set(true);
             panic!(
                 "{e} ({}): upgrading data saved before Minecraft 1.13 needs the data fixers' \
                  tables of the prepared resources; prepare them again (horizon-prepare --prepare)",
