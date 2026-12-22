@@ -3662,6 +3662,21 @@ pub(crate) mod tests {
         });
     }
 
+    /// `ResultSlot.safeClone`: a middle click on a crafted map extension runs
+    /// `MapItem.onCraftedPostProcess`, which consumes the copy's directive.
+    #[test]
+    fn a_cloned_map_extension_is_processed_as_a_taken_one() {
+        with_bare_menu(Kind::Crafting, |env, menu| {
+            let mut map = ItemStack::new("minecraft:filled_map", 1);
+            map.data_mut().map_id = Some(3);
+            map.data_mut().map_post_processing = Some(1);
+            menu.load_slot(0, Some(map));
+            menu.click(env, 0, 2, Input::Clone).unwrap();
+            let copy = menu.carried.as_ref().unwrap();
+            assert_eq!(copy.data().and_then(|d| d.map_post_processing), None);
+        });
+    }
+
     /// `BrewingStandMenu.FuelSlot` and `quickMoveStack` use the same component.
     #[test]
     fn brewing_fuel_slot_and_quick_move_use_stack_components() {

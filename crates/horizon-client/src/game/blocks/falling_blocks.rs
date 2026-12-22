@@ -315,6 +315,8 @@ impl Game<'_> {
                     Inside::Cobweb
                 } else if name == "minecraft:lava_cauldron" {
                     Inside::LavaCauldron
+                } else if name == "minecraft:frogspawn" {
+                    Inside::Frogspawn
                 } else if let Some(column) =
                     horizon_client::motion::bubble_column_at(world, registry, facts, collision, p)
                 {
@@ -326,6 +328,14 @@ impl Game<'_> {
         );
         if let Some(multiplier) = effects.stuck {
             f.stuck = multiplier;
+        }
+        // `FrogspawnBlock.entityInside`: broken without a drop.
+        if self.remote.is_none() {
+            for pos in effects.frogspawn {
+                self.with_level(|b, level, ticks| b.destroy_block(level, ticks, pos, false));
+                let _ = self.process_level_events();
+                self.world.mark_dirty((pos.x >> 4, pos.z >> 4));
+            }
         }
         // `LavaCauldronBlock.entityInside`: ignite before hurt. A falling
         // block skips baseTick; `FallingBlockEntity.hurtServer` always

@@ -868,6 +868,14 @@ impl Default for Scoreboard {
         }
     }
 }
+/// `items` in the order their hash map streams them.
+fn streamed<'a, T>(items: &'a [T], order: &OpenOrder, name: impl Fn(&T) -> &str) -> Vec<&'a T> {
+    let by_name: std::collections::HashMap<&str, &T> = items.iter().map(|t| (name(t), t)).collect();
+    order
+        .stream()
+        .filter_map(|n| by_name.get(n.as_str()).copied())
+        .collect()
+}
 fn ranked<T>(items: &mut [T], order: &OpenOrder, name: impl Fn(&T) -> &str) {
     // A hash map, not a tree: this runs per peer add, and a board built from
     // thousands of teams must not pay a log factor per entry per add.
@@ -914,10 +922,7 @@ impl Scoreboard {
     }
     /// `getObjectives().stream()` (what saving uses).
     pub fn objectives_streamed(&self) -> Vec<&Objective> {
-        self.objective_order
-            .stream()
-            .filter_map(|n| self.objective(n))
-            .collect()
+        streamed(&self.objectives, &self.objective_order, |o| &o.name)
     }
     /// Uncapped for the local simulation and save loading (the operator's
     /// own boards, which must round-trip as saved). False when the name is
@@ -1135,12 +1140,19 @@ impl Scoreboard {
         self.teams.iter_mut().find(|t| t.name == name)
     }
     pub fn add_team(&mut self, name: &str) -> &mut Team {
-        if self.team(name).is_none() {
-            self.teams.push(Team::new(name));
-            self.team_order.insert(name);
+        if self.append_team(name) {
             self.reorder_teams();
         }
         self.team_mut(name).expect("just added")
+    }
+    /// Adds a team without ranking `teams` again: false when it is kept already.
+    fn append_team(&mut self, name: &str) -> bool {
+        if self.team(name).is_some() {
+            return false;
+        }
+        self.teams.push(Team::new(name));
+        self.team_order.insert(name);
+        true
     }
     /// [`Self::add_team`] for state a peer builds: `None` past
     /// [`MAX_SCOREBOARD_BYTES`] charged bytes, so the caller can refuse the
@@ -1171,10 +1183,7 @@ impl Scoreboard {
     }
     /// `getPlayerTeams().stream()` (what saving uses).
     pub fn teams_streamed(&self) -> Vec<&Team> {
-        self.team_order
-            .stream()
-            .filter_map(|n| self.team(n))
-            .collect()
+        streamed(&self.teams, &self.team_order, |t| &t.name)
     }
     /// `removePlayerTeam`: its members no longer have a team.
     pub fn remove_team(&mut self, name: &str) {
@@ -1233,9 +1242,9 @@ impl Scoreboard {
     /// `ScoreboardSaveData.Packed.CODEC` encoding of `ServerScoreboard.store`:
     /// fields equal to their codec default are left out.
     pub fn pack(&self) -> Tag {
-        let objectives: Vec<Tag> = self
-            .objectives_streamed()
-            .into_iter()
+        let streamed_objectives = self.objectives_streamed();
+        let objectives: Vec<Tag> = streamed_objectives
+            .iter()
             .map(|o| {
                 let mut c = vec![
                     ("Name", Tag::String(o.name.as_str().into())),
@@ -1261,7 +1270,7 @@ impl Scoreboard {
             let Some(per) = self.scores.get(owner) else {
                 continue;
             };
-            for o in self.objectives_streamed() {
+            for o in &streamed_objectives {
                 let Some(s) = per.get(&o.name) else { continue };
                 let mut c = vec![
                     ("Name", Tag::String(owner.into())),
@@ -1415,7 +1424,9 @@ impl Scoreboard {
             let Some(name) = string_of(t.get("Name")) else {
                 continue;
             };
-            let team = sb.add_team(&name);
+            // Ranked once, below: once for each team is quadratic.
+            sb.append_team(&name);
+            let team = sb.team_mut(&name).expect("just added");
             if let Some(d) = t.get("DisplayName") {
                 team.display_name = tag_to_json(d);
             }
@@ -1445,6 +1456,7 @@ impl Scoreboard {
                 }
             }
         }
+        sb.reorder_teams();
         sb
     }
 }
@@ -1771,6 +1783,30 @@ mod tests {
         .unwrap();
         let (named, _) = horizon_core::nbt::read_named(&bytes, Default::default()).unwrap();
         assert_eq!(Scoreboard::unpack(&named.tag), sb);
+    }
+
+    /// Loading a board gives its teams the order that adding each of them in the saved order
+    /// gives, however many there are.
+    #[test]
+    fn a_board_of_many_teams_loads_in_the_order_of_its_hash_table() {
+        let mut sb = board();
+        for i in 0..100 {
+            sb.add_team(&format!("t{i}"));
+            sb.add_to_team(&format!("p{i}"), &format!("t{i}"));
+        }
+        for i in (0..100).step_by(3) {
+            sb.remove_team(&format!("t{i}"));
+        }
+        let order = |sb: &Scoreboard| sb.teams.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+        let mut added = Scoreboard::default();
+        for t in sb.teams_streamed() {
+            added.add_team(&t.name);
+        }
+        assert_eq!(added.teams.len(), 66);
+        let back = Scoreboard::unpack(&sb.pack());
+        assert_eq!(order(&back), order(&added));
+        assert_eq!(back.players_team("p1").unwrap().name, "t1");
+        assert!(back.players_team("p3").is_none());
     }
 
     #[test]

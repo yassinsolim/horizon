@@ -37,12 +37,17 @@ pub trait TimeHost: CommandHost {
     fn timeline_period(&self, clock: &str, timeline: &str) -> Option<Option<i64>>;
 }
 
+/// `TimeCommand.wrapTime`: a time as a command result.
+fn wrap_time(ticks: i64) -> i32 {
+    (ticks % i64::from(i32::MAX)) as i32
+}
+
 /// `/time`: `id` is the command node, such as `time.set` or `time.query.gametime`.
 pub fn time(host: &mut dyn TimeHost, id: &str, ctx: &Context) -> R<i32> {
     if id == "time.query.gametime" {
         let t = host.game_time();
         host.feedback_unbroadcast(Text::tr("commands.time.query.gametime", &[&t]));
-        return Ok((t % i64::from(i32::MAX)) as i32);
+        return Ok(wrap_time(t));
     }
     // `time of <clock>` names the clock; otherwise the dimension's default clock.
     let clock = match ctx.get("clock") {
@@ -89,7 +94,7 @@ pub fn time(host: &mut dyn TimeHost, id: &str, ctx: &Context) -> R<i32> {
                 "commands.time.set.time_marker",
                 &[&clock, &marker],
             ));
-            Ok((host.clock_time(&clock) % i64::from(i32::MAX)) as i32)
+            Ok(wrap_time(host.clock_time(&clock)))
         }
         "time.add" => {
             let t = i64::from(int(ctx, "time").unwrap_or(0));
@@ -99,7 +104,7 @@ pub fn time(host: &mut dyn TimeHost, id: &str, ctx: &Context) -> R<i32> {
             }
             let now = host.clock_time(&clock);
             host.feedback(Text::tr("commands.time.set.absolute", &[&clock, &now]));
-            Ok((now % i64::from(i32::MAX)) as i32)
+            Ok(wrap_time(now))
         }
         "time.pause" | "time.resume" => {
             let pause = id == "time.pause";
@@ -144,7 +149,7 @@ pub fn time(host: &mut dyn TimeHost, id: &str, ctx: &Context) -> R<i32> {
         }
         "time.query.time" => {
             host.feedback_unbroadcast(Text::tr("commands.time.query.absolute", &[&clock, &total]));
-            Ok((total % i64::from(i32::MAX)) as i32)
+            Ok(wrap_time(total))
         }
         "time.query.timeline" | "time.query.repetition" => {
             let Some(Arg::Resource(timeline)) = ctx.get("timeline").cloned() else {
@@ -162,16 +167,85 @@ pub fn time(host: &mut dyn TimeHost, id: &str, ctx: &Context) -> R<i32> {
                     "commands.time.query.timeline",
                     &[&timeline, &ticks],
                 ));
-                Ok(ticks as i32)
+                Ok(wrap_time(ticks))
             } else {
                 let reps = period.map_or(0, |p| total / p);
                 host.feedback_unbroadcast(Text::tr(
                     "commands.time.query.timeline.repetitions",
                     &[&timeline, &reps],
                 ));
-                Ok(reps as i32)
+                Ok(wrap_time(reps))
             }
         }
         _ => Ok(0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horizon_client::command::{CommandError, ParsedArg};
+
+    /// A clock 4294967299 (2 * 2147483647 + 5) ticks in, with a timeline that never repeats.
+    struct Host;
+    impl CommandHost for Host {
+        fn error(&self, key: &str, _: &[&dyn std::fmt::Display]) -> CommandError {
+            CommandError::tr(key, &[])
+        }
+        fn feedback(&mut self, _: Text) {}
+        fn feedback_unbroadcast(&mut self, _: Text) {}
+    }
+    impl TimeHost for Host {
+        fn game_time(&self) -> i64 {
+            0
+        }
+        fn default_clock(&self) -> Option<String> {
+            Some("minecraft:overworld".into())
+        }
+        fn dimension_id(&self) -> &'static str {
+            "minecraft:overworld"
+        }
+        fn clock_time(&self, _: &str) -> i64 {
+            4_294_967_299
+        }
+        fn set_clock_time(&mut self, _: &str, _: i64) {}
+        fn clock_paused(&mut self, _: &str) -> bool {
+            false
+        }
+        fn set_clock_paused(&mut self, _: &str, _: bool) {}
+        fn clock_rate(&mut self, _: &str) -> f32 {
+            1.0
+        }
+        fn set_clock_rate(&mut self, _: &str, _: f32) {}
+        fn reset_clock_partial(&mut self, _: &str) {}
+        fn time_skip_canceled(&mut self, _: i64, _: i64) -> bool {
+            false
+        }
+        fn time_marker(&self, _: &str, _: &str, _: i64) -> Option<(i64, bool)> {
+            None
+        }
+        fn timeline_period(&self, _: &str, _: &str) -> Option<Option<i64>> {
+            Some(None)
+        }
+    }
+
+    #[test]
+    fn a_timeline_query_wraps_its_result_as_every_other_time_query_does() {
+        let ctx = Context {
+            root: 0,
+            nodes: Vec::new(),
+            args: vec![ParsedArg {
+                name: "timeline".into(),
+                value: Arg::Resource("minecraft:day".into()),
+                range: (0, 0),
+            }],
+            command: None,
+            range: (0, 0),
+            child: None,
+            literals: Vec::new(),
+        };
+        let result = |id| time(&mut Host, id, &ctx).ok();
+        assert_eq!(result("time.query.timeline"), Some(5));
+        assert_eq!(result("time.query.time"), Some(5));
     }
 }

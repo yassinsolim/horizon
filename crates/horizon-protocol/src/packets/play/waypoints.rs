@@ -47,10 +47,8 @@ pub struct TrackedWaypoint {
 impl Codec<TrackedWaypoint> for TrackedWaypoint {
     /// `TrackedWaypoint.read`: the id and icon precede the target's type and contents.
     fn read(r: &mut Reader) -> Result<TrackedWaypoint> {
-        let operation = r.varint()?;
-        if !(0..=2).contains(&operation) {
-            return Err(Error::new(format!("waypoint operation {operation}")));
-        }
+        // `Operation.STREAM_CODEC`: `OutOfBoundsStrategy.WRAP` over the three operations.
+        let operation = r.varint()?.rem_euclid(3);
         let id = if r.bool()? {
             WaypointId::Uuid(r.uuid()?)
         } else {
@@ -167,3 +165,32 @@ impl crate::retained::OwnedHeap for TrackedWaypoint {
     }
 }
 // End generated retained traversals.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_operation_past_the_last_wraps() {
+        for (wire, operation) in [
+            (0, waypoint_operation::TRACK),
+            (2, waypoint_operation::UPDATE),
+            (3, waypoint_operation::TRACK),
+            (7, waypoint_operation::UNTRACK),
+            (-1, waypoint_operation::UPDATE),
+        ] {
+            let mut w = Writer::new();
+            w.varint(wire);
+            w.bool(false);
+            w.string("a");
+            w.string("minecraft:default");
+            w.bool(false);
+            w.varint(0);
+            let mut r = Reader::new(&w.data);
+            let read = TrackedWaypoint::read(&mut r).unwrap();
+            assert_eq!(read.operation, operation, "{wire}");
+            assert_eq!(read.target, WaypointTarget::Empty);
+            assert_eq!(r.remaining(), 0);
+        }
+    }
+}

@@ -1258,7 +1258,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         };
         let dampening = i32::from(b.facts(above_state).dampening);
         let from_full = occluding(state) && b.collision_face_full(state, Direction::Up);
-        let to_full = occluding(above_state) && b.collision_face_full(above_state, Direction::Down);
+        // `SnowLayerBlock.getCollisionShape` is one layer lower than its occlusion shape, so a
+        // single layer has no collision face although it covers the whole block below.
+        let to_full = occluding(above_state)
+            && (b.is_block(above_state, b.named.snow)
+                || b.collision_face_full(above_state, Direction::Down));
         let into = if !occluding(state) && !occluding(above_state) {
             dampening
         } else if from_full || to_full {
@@ -2379,6 +2383,10 @@ impl RandomTickMask {
 #[cfg(test)]
 #[path = "fire_tick_tests.rs"]
 mod fire_tick_tests;
+
+#[cfg(test)]
+#[path = "nylium_tick_tests.rs"]
+mod nylium_tick_tests;
 
 #[cfg(test)]
 #[path = "block_maps_tests.rs"]

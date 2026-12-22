@@ -257,7 +257,7 @@ impl Parser<'_> {
 
 /// `Util.parseAndValidateUntrustedUri` as `ExtraCodecs.UNTRUSTED_URI` reports
 /// it: `Err` holds the exception's message.
-pub(crate) fn parse_untrusted_uri(uri: &str) -> Result<(), String> {
+pub fn parse_untrusted_uri(uri: &str) -> Result<(), String> {
     let parser = Parser {
         input: uri,
         chars: uri.chars().collect(),

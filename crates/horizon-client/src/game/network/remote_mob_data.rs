@@ -305,8 +305,7 @@ pub(super) fn apply(
             // AbstractHorse's flags take 18. Horse.DATA_ID_TYPE_VARIANT: the
             // colour in the low byte, the markings in the next.
             (Species::Horse, 19, Value::Int(v)) => {
-                m.extra.variant = (v & 0xFF).clamp(0, 6) as u8;
-                m.extra.variant2 = ((v >> 8) & 0xFF).clamp(0, 4) as u8;
+                (m.extra.variant, m.extra.variant2) = equine::horse_look(*v);
             }
             // AbstractChestedHorse.DATA_ID_CHEST, then Llama.DATA_STRENGTH_ID
             // and DATA_VARIANT_ID.
@@ -325,9 +324,13 @@ pub(super) fn apply(
             // (after TamableAnimal's flags and owner).
             (Species::Axolotl, 18, Value::Int(v)) => m.extra.variant = (*v).clamp(0, 4) as u8,
             (Species::Parrot, 20, Value::Int(v)) => m.extra.variant = (*v).clamp(0, 4) as u8,
-            // Rabbit.DATA_TYPE_ID: the killer bunny's 99 has no model here.
-            (Species::Rabbit, 18, Value::Int(t)) if (0..=5).contains(t) => {
-                m.extra.variant = *t as u8;
+            // Rabbit.DATA_TYPE_ID: `Variant.byId` knows 0 to 5 and the killer
+            // bunny's 99; any other id is the brown default.
+            (Species::Rabbit, 18, Value::Int(t)) => {
+                m.extra.variant = match *t {
+                    known @ (0..=5 | 99) => known as u8,
+                    _ => 0,
+                };
             }
             // Bee.DATA_FLAGS_ID and DATA_ANGER_END_TIME (after Animal's).
             (Species::Bee, 18, Value::Byte(flags)) => bee::set_synced(m, Some(*flags as u8), None),
@@ -608,6 +611,8 @@ mod tests {
             "minecraft:wolf" => Species::Wolf,
             "minecraft:cat" => Species::Cat,
             "minecraft:parrot" => Species::Parrot,
+            "minecraft:horse" => Species::Horse,
+            "minecraft:rabbit" => Species::Rabbit,
             "minecraft:nautilus" => Species::Nautilus,
             "minecraft:zombie_nautilus" => Species::ZombieNautilus,
             "minecraft:mannequin" => Species::Mannequin,
@@ -1442,6 +1447,32 @@ mod tests {
             assert_eq!(m.ai.target, None);
             assert_eq!(m.extra.counter2, 0);
             assert!(beam(&m, 0.0).is_none());
+        }
+    }
+
+    /// `Rabbit.Variant.STREAM_CODEC` is sparse: 99 is the killer bunny and an
+    /// id no variant has is brown.
+    #[test]
+    fn a_rabbit_takes_the_killer_bunny_type_and_reads_unknown_types_as_brown() {
+        let mut m = fixture_mob("minecraft:rabbit");
+        for (synced, shown) in [(5, 5), (99, 99), (42, 0), (3, 3), (-1, 0)] {
+            apply(&mut m, &[(18, s::INT, Value::Int(synced))]);
+            assert_eq!(m.extra.variant, shown, "type {synced}");
+        }
+    }
+
+    /// `Variant.byId` and `Markings.byId` wrap over 7 coats and 5 markings.
+    #[test]
+    fn a_horse_wraps_a_coat_or_marking_past_the_last() {
+        let mut m = fixture_mob("minecraft:horse");
+        for (synced, shown) in [
+            (6 | 4 << 8, (6, 4)),
+            (7 | 5 << 8, (0, 0)),
+            (9, (2, 0)),
+            (255 | 255 << 8, (3, 0)),
+        ] {
+            apply(&mut m, &[(19, s::INT, Value::Int(synced))]);
+            assert_eq!((m.extra.variant, m.extra.variant2), shown, "{synced:#x}");
         }
     }
 
