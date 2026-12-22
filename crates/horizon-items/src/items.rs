@@ -3224,24 +3224,27 @@ impl<R: RandomSource> LootContext<'_, R> {
     /// next stack is created, as vanilla's stream does. A table already
     /// rolling further out adds nothing.
     fn nested(&self, entry: &Value, random: &mut R, sink: &mut LootSink<'_, R>) -> bool {
+        // An inline table has no name and cannot hold itself.
         let (name, table) = match &entry["value"] {
-            Value::String(name) => (name.as_str(), self.items.loot.get(name.as_str())),
-            inline @ Value::Object(_) => ("<inline>", Some(inline)),
+            Value::String(name) => (Some(name), self.items.loot.get(name.as_str())),
+            inline @ Value::Object(_) => (None, Some(inline)),
             _ => return false,
         };
         let Some(table) = table else {
             return false;
         };
-        let entered = NESTED_ROLLS.with(|v| {
-            let mut v = v.borrow_mut();
-            let fresh = !v.iter().any(|n| n == name);
-            if fresh {
-                v.push(name.to_owned());
+        if let Some(name) = name {
+            let entered = NESTED_ROLLS.with(|v| {
+                let mut v = v.borrow_mut();
+                let fresh = !v.contains(name);
+                if fresh {
+                    v.push(name.clone());
+                }
+                fresh
+            });
+            if !entered {
+                return false;
             }
-            fresh
-        });
-        if !entered {
-            return false;
         }
         // Stacks the nested roll emitted before throwing stay emitted
         // (each already took the entry's and downstream modifiers as it
@@ -3254,7 +3257,9 @@ impl<R: RandomSource> LootContext<'_, R> {
             sink(random, stack, true)
         };
         let aborted = self.evaluate_inner(table, random, &mut entry_sink);
-        NESTED_ROLLS.with(|v| v.borrow_mut().pop());
+        if name.is_some() {
+            NESTED_ROLLS.with(|v| v.borrow_mut().pop());
+        }
         aborted
     }
     /// An enchantment function's `options` (`HolderSet`): a tag, a list or
@@ -3466,12 +3471,14 @@ impl<R: RandomSource> LootContext<'_, R> {
                 }
                 "minecraft:limit_count" => {
                     let limit = &f["limit"];
-                    if let Some(min) = limit["min"].as_i64() {
-                        stack.count = stack.count.max(min as u32);
+                    let mut count = stack.count as i32;
+                    if !limit["min"].is_null() {
+                        count = count.max(Self::int_number(&limit["min"], random));
                     }
-                    if let Some(max) = limit["max"].as_i64() {
-                        stack.count = stack.count.min(max as u32);
+                    if !limit["max"].is_null() {
+                        count = count.min(Self::int_number(&limit["max"], random));
                     }
+                    stack.count = count.max(0) as u32;
                 }
                 // SetNameFunction.run: the component the target names
                 // (custom_name by default), set as a chest's roll sets it. As in
@@ -3575,8 +3582,15 @@ impl<R: RandomSource> LootContext<'_, R> {
                 "minecraft:copy_custom_data" => {
                     use horizon_core::nbt::Tag;
                     let provider = &f["source"];
-                    let target = provider["target"].as_str().unwrap_or("");
-                    let source_tag: Option<Tag> = match provider["type"].as_str().unwrap_or("") {
+                    // `NbtProviders.CODEC`: a context provider may be its bare target.
+                    let (kind, target) = match provider.as_str() {
+                        Some(target) => ("minecraft:context", target),
+                        None => (
+                            provider["type"].as_str().unwrap_or(""),
+                            provider["target"].as_str().unwrap_or(""),
+                        ),
+                    };
+                    let source_tag: Option<Tag> = match kind {
                         "minecraft:context" | "context" => {
                             if target == "block_entity" {
                                 horizon_world::loot::current_native_loot_place()
@@ -6937,6 +6951,68 @@ mod tests {
         let data = drops[0].data().expect("components");
         assert_eq!(data.custom_name_plain().as_deref(), Some("Loot"));
         assert!(data.other("minecraft:custom_data").is_some(), "{data:?}");
+    }
+
+    /// `NbtProviders.CODEC` reads a context provider written as its bare target.
+    #[test]
+    fn copy_custom_data_reads_a_source_written_as_its_target() {
+        use horizon_core::nbt::Tag;
+        let items = Items::for_tests(HashMap::new());
+        let props = horizon_world::chunk::BlockProperties::new();
+        let table = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:chest",
+            "modifier":{"type":"minecraft:copy_custom_data","source":"block_entity",
+                "ops":[{"source":"x","target":"y","op":"replace"}]}}]}]});
+        let place = horizon_world::loot::LootPlace {
+            block_entity: Some(Tag::compound([("x", Tag::Int(7))])),
+            ..horizon_world::loot::LootPlace::default()
+        };
+        let drops = horizon_world::loot::with_native_loot_place(place, || {
+            ctx(&items, None, &props, "").evaluate(&table, &mut LegacyRandom::new(1))
+        });
+        assert_eq!(
+            drops[0]
+                .data()
+                .and_then(|data| data.other("minecraft:custom_data")),
+            Some(&Tag::compound([("y", Tag::Int(7))]))
+        );
+    }
+
+    /// `LootContext.VisitedEntry` holds the table itself: one inline table inside another is no
+    /// loop.
+    #[test]
+    fn an_inline_table_inside_another_still_rolls() {
+        let items = Items::for_tests(HashMap::new());
+        let props = horizon_world::chunk::BlockProperties::new();
+        let mut table = json!({"pools":[{"rolls":1,"entries":[
+            {"type":"minecraft:item","name":"minecraft:diamond"}]}]});
+        for _ in 0..2 {
+            table = json!({"pools":[{"rolls":1,"entries":[
+                {"type":"minecraft:loot_table","value":table}]}]});
+        }
+        let drops = ctx(&items, None, &props, "").evaluate(&table, &mut LegacyRandom::new(1));
+        assert_eq!(drops.len(), 1);
+        assert_eq!(&*drops[0].item, "minecraft:diamond");
+    }
+
+    /// `IntLimit`'s bounds are number providers, and a negative one is no huge count.
+    #[test]
+    fn limit_count_evaluates_its_bounds() {
+        let items = Items::for_tests(HashMap::new());
+        let props = horizon_world::chunk::BlockProperties::new();
+        for (limit, want) in [
+            (
+                json!({"max":{"type":"minecraft:uniform","min":5,"max":5}}),
+                5,
+            ),
+            (json!({"min":-1,"max":30}), 30),
+            (json!({"min":-1}), 40),
+        ] {
+            let table = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stick",
+                "modifier":[{"type":"minecraft:set_count","count":40},
+                    {"type":"minecraft:limit_count","limit":limit}]}]}]});
+            let drops = ctx(&items, None, &props, "").evaluate(&table, &mut LegacyRandom::new(1));
+            assert_eq!(drops.iter().map(|d| d.count).sum::<u32>(), want, "{limit}");
+        }
     }
 
     /// `SetContainerContentsFunction` fills the named container component
