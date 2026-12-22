@@ -31,6 +31,7 @@ pub use args::{
     Registries, modify_custom_completions,
 };
 use horizon_client_core::text::Text;
+pub use uri::parse_untrusted_uri;
 
 /// The command id of a mod's command (`Dispatcher::with_mod_commands`).
 pub const MOD_COMMAND: &str = "mod";
