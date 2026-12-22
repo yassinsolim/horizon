@@ -1,0 +1,5 @@
+# Blocks acting on what is near or put in them: beacons and bees with spectators, inline songs, crafter criteria.
+horizon-client game::beacon::tests::a_beacon_gives_its_power_to_players_but_not_to_spectators lib daily resources
+horizon-client game::beehives::changed_tests::bees_are_angered_at_a_player_but_not_at_a_spectator lib daily resources
+horizon-client game::jukebox::jukebox_component_tests::a_hoppered_disc_with_an_inline_song_gives_the_jukebox_its_record lib daily resources
+horizon-client game::machines::crafter::tests::a_crafter_criterion_tests_the_ingredients_used lib daily resources
