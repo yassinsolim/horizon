@@ -62,6 +62,19 @@ fn in_viewer_box(bolt: [f64; 3], p: [f64; 3]) -> bool {
         && p[1] <= bolt[1] + 21.0
 }
 
+/// `Entity.thunderHit`'s damage source for a bolt at `at`
+/// (`DamageSources.lightningBolt`).
+fn thunder_damage(at: [f64; 3]) -> Damage {
+    Damage {
+        kind: DamageKind::LightningBolt,
+        attacker: None,
+        from: Some(at),
+        attacker_species: None,
+        direct: false,
+        direct_on_fire: false,
+    }
+}
+
 /// `ServerLevel.tickThunder` -> `Level.getBlockRandomPos(minX, 0, minZ, 15)`:
 /// picks the strike column from the level's separate `randValue` LCG.
 fn thunder_strike_column(ticks: &mut Ticks, cx: i32, cz: i32) -> (i32, i32) {
@@ -651,14 +664,7 @@ impl Game<'_> {
                 Vec3::new(p[0] + w, p[1] + h, p[2] + w),
             ))
         };
-        let damage = Damage {
-            kind: DamageKind::Generic,
-            attacker: None,
-            from: Some(b.at),
-            attacker_species: None,
-            direct: false,
-            direct_on_fire: false,
-        };
+        let damage = thunder_damage(b.at);
         let bolt = b.id;
         let mut struck = Vec::new();
         let mut powered = Vec::new();
@@ -934,6 +940,16 @@ mod tests {
     use horizon_core::random::LegacyRandom;
     use mod_api::{self, ServerHost};
     use std::sync::Arc;
+
+    /// `Entity.thunderHit` hurts with `DamageSources.lightningBolt`:
+    /// `minecraft:lightning_bolt` is in `panic_environmental_causes` and not
+    /// in `bypasses_armor`, where `minecraft:generic` is the reverse.
+    #[test]
+    fn a_bolts_damage_is_reduced_by_armor_and_panics_its_victim() {
+        let damage = thunder_damage([0.5, 64.0, 0.5]);
+        assert!(!damage.bypasses_armor());
+        assert!(damage.causes_panic());
+    }
 
     /// `LightningBolt.spawnFire` places nothing, and draws no extra sources,
     /// unless `canSpreadFireAround` passes at the bolt (#11376).

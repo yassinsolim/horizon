@@ -1445,12 +1445,14 @@ pub fn entity(v: &Value, e: &EntityView, w: &dyn World, origin: [f64; 3]) -> boo
                 let slots = [
                     "mainhand", "offhand", "head", "chest", "legs", "feet", "body",
                 ];
+                // `EquipmentSlot.SADDLE` is slot 106 of `LivingEntity.getSlot`.
+                let saddle = &p["saddle"];
                 slots.iter().enumerate().all(|(i, s)| {
                     p[*s].is_null()
                         || e.equipment[i]
                             .as_ref()
                             .is_some_and(|it| item(&p[*s], it, w))
-                })
+                }) && (saddle.is_null() || e.slots.get(&106).is_some_and(|it| item(saddle, it, w)))
             }
             "minecraft:slots" => slots(p, e, w),
             "minecraft:vehicle" => e

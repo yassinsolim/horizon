@@ -54,9 +54,29 @@ fn float(tag: Option<&Tag>) -> Option<f32> {
         other => int(Some(other))? as f32,
     })
 }
+/// `NumericTag.byteValue`: a whole-number tag keeps its low byte; `FloatTag`
+/// and `DoubleTag` floor and saturate (`SignedBytes.saturatedCast`).
+fn byte_value(tag: Option<&Tag>) -> Option<i8> {
+    Some(match tag? {
+        Tag::Float(_) | Tag::Double(_) => {
+            long(tag)?.clamp(i64::from(i8::MIN), i64::from(i8::MAX)) as i8
+        }
+        _ => int(tag)? as i8,
+    })
+}
+/// `NumericTag.shortValue`: a whole-number tag keeps its low 16 bits; `FloatTag`
+/// and `DoubleTag` floor and saturate (`Shorts.saturatedCast`).
+pub fn short_value(tag: Option<&Tag>) -> Option<i16> {
+    Some(match tag? {
+        Tag::Float(_) | Tag::Double(_) => {
+            long(tag)?.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16
+        }
+        _ => int(tag)? as i16,
+    })
+}
 /// `TagValueInput.getBooleanOr`: a number is true when its byte value is not 0.
 fn flag(tag: Option<&Tag>) -> Option<bool> {
-    Some(int(tag)? as i8 != 0)
+    Some(byte_value(tag)? != 0)
 }
 /// `Codec.BOOL` through `NbtOps.getBooleanValue`: a number is true when it
 /// is not 0 as a whole (`doubleValue() != 0`), unlike `getBooleanOr`.
@@ -111,7 +131,13 @@ impl<'a> Fields<'a> {
         let v = int(self.input.get(key)).unwrap_or(default).clamp(min, max);
         self.put(key, Tag::Int(v));
     }
+    /// `getShortOr`, saved with `putShort`.
     fn short(&mut self, key: &str, default: i16) {
+        let v = short_value(self.input.get(key)).unwrap_or(default);
+        self.put(key, Tag::Short(v));
+    }
+    /// `getIntOr`, saved with `putShort` of its low 16 bits.
+    fn int_as_short(&mut self, key: &str, default: i16) {
         let v = int(self.input.get(key)).map_or(default, |v| v as i16);
         self.put(key, Tag::Short(v));
     }
@@ -636,12 +662,12 @@ pub fn canonical(tag: &Tag) -> Option<Tag> {
         }
         "minecraft:mob_spawner" => {
             f.short("Delay", 20);
-            f.short("MinSpawnDelay", 200);
-            f.short("MaxSpawnDelay", 800);
-            f.short("SpawnCount", 4);
-            f.short("MaxNearbyEntities", 6);
-            f.short("RequiredPlayerRange", 16);
-            f.short("SpawnRange", 4);
+            f.int_as_short("MinSpawnDelay", 200);
+            f.int_as_short("MaxSpawnDelay", 800);
+            f.int_as_short("SpawnCount", 4);
+            f.int_as_short("MaxNearbyEntities", 6);
+            f.int_as_short("RequiredPlayerRange", 16);
+            f.int_as_short("SpawnRange", 4);
             f.keep_compound("SpawnData");
             let potentials = match tag.get("SpawnPotentials") {
                 Some(t @ Tag::List(_)) => t.clone(),
@@ -1037,6 +1063,32 @@ mod tests {
     }
     fn canon(s: &str) -> Tag {
         canonical(&snbt(s)).expect("known type")
+    }
+
+    /// `FloatTag.shortValue` and `byteValue` floor and saturate, where the
+    /// whole-number tags keep their low bits: `BaseSpawner.load` reads `Delay`
+    /// as a short and `SignBlockEntity` reads `is_waxed` as a byte.
+    #[test]
+    fn a_float_read_as_a_short_or_a_byte_saturates() {
+        let delay = |value: &str| {
+            canon(&format!(
+                r#"{{id:"minecraft:mob_spawner",x:0,y:0,z:0,Delay:{value}}}"#
+            ))
+            .get("Delay")
+            .cloned()
+        };
+        assert_eq!(delay("40000.0f"), Some(Tag::Short(32767)));
+        assert_eq!(delay("-40000.5d"), Some(Tag::Short(-32768)));
+        assert_eq!(delay("40000"), Some(Tag::Short(-25536)));
+        let waxed = |value: &str| {
+            canon(&format!(
+                r#"{{id:"minecraft:sign",x:0,y:0,z:0,is_waxed:{value}}}"#
+            ))
+            .get("is_waxed")
+            .cloned()
+        };
+        assert_eq!(waxed("256.0f"), Some(Tag::Byte(1)));
+        assert_eq!(waxed("256"), Some(Tag::Byte(0)));
     }
 
     #[test]

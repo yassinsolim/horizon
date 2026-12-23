@@ -97,8 +97,9 @@ pub(super) fn snap_to_surface(w: &MobWorld, p: Vec3) -> Option<[i32; 3]> {
     }
     w.clip_block(p, Vec3::new(p.x, p.y + 10.0, p.z)).map(above)
 }
-/// `EntityType.isBlockDangerous` for the breeze (not fire immune).
-pub(super) fn dangerous_block(name: &str) -> bool {
+/// `EntityType.isBlockDangerous` for the breeze (not fire immune); `lit` is
+/// the state's `lit` property (`CampfireBlock.isLitCampfire`).
+pub(super) fn dangerous_block(name: &str, lit: bool) -> bool {
     matches!(
         name,
         "minecraft:fire"
@@ -110,7 +111,7 @@ pub(super) fn dangerous_block(name: &str) -> bool {
             | "minecraft:sweet_berry_bush"
             | "minecraft:cactus"
             | "minecraft:powder_snow"
-    )
+    ) || lit && matches!(name, "minecraft:campfire" | "minecraft:soul_campfire")
 }
 /// `LongJumpUtil.calculateJumpVectorForAngle`; with a world, the arc is
 /// checked for collisions (`checkCollision`).
@@ -369,6 +370,16 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses, animations: &HashMap<String, Anim
 }
 #[cfg(test)]
 mod tests {
+    /// `NodeEvaluator.isBurningBlock` counts a campfire only while it burns.
+    #[test]
+    fn a_campfire_is_dangerous_to_a_breeze_only_while_lit() {
+        for campfire in ["minecraft:campfire", "minecraft:soul_campfire"] {
+            assert!(super::dangerous_block(campfire, true));
+            assert!(!super::dangerous_block(campfire, false));
+        }
+        assert!(super::dangerous_block("minecraft:magma_block", false));
+        assert!(!super::dangerous_block("minecraft:stone", false));
+    }
     #[test]
     fn the_highest_arc_reaches_a_target_within_range() {
         // Angle 80 degrees: v0^2 = r^2 g / (r sin 2a - 2 y cos^2 a).

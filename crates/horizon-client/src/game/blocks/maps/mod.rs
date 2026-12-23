@@ -485,6 +485,15 @@ impl MapData {
             }
         }
     }
+    /// `MapItemSavedData.tickCarriedBy`'s marker of `who`, a player carrying
+    /// the map at `x`, `z` in `dimension`: placed while the map tracks
+    /// positions and they are in its dimension. Elsewhere the marker they had
+    /// stays where it was, until they stop carrying the map.
+    fn mark_carrier(&mut self, who: u32, now: i64, dimension: &str, x: f64, z: f64, yaw: f64) {
+        if self.tracking && self.dimension == dimension {
+            self.add_decoration(PLAYER, Some(now), Key::Player(who), x, z, yaw, None);
+        }
+    }
     /// `MapItemSavedData.tickCarriedBy`'s check on every holder but `who`, the
     /// player ticking: one wearing map invisibility gear has no marker.
     fn hide_invisible(&mut self, who: u32) {
@@ -504,7 +513,17 @@ impl MapData {
     /// `invisible` whether they wear map invisibility gear. Without a carried
     /// copy the player has no marker; the frame gets its own, which replaces
     /// the marker of another frame entity remembered at the same block.
-    fn tick_framed(&mut self, who: u32, now: i64, carries: bool, invisible: bool, frame: Framed) {
+    /// `targets` are the framed item's `minecraft:map_decorations`, added
+    /// where missing whether or not the map tracks positions.
+    fn tick_framed(
+        &mut self,
+        who: u32,
+        now: i64,
+        carries: bool,
+        invisible: bool,
+        frame: Framed,
+        targets: Vec<StaticDecoration>,
+    ) {
         let h = self.holder(who);
         h.framed = now;
         h.invisible = invisible;
@@ -512,9 +531,14 @@ impl MapData {
             self.remove_decoration(Key::Player(who));
         }
         self.hide_invisible(who);
-        if !self.tracking {
-            return;
+        if self.tracking {
+            self.mark_frame(now, frame);
         }
+        self.add_item_decorations(targets, now);
+    }
+    /// `tickCarriedBy`'s marker of `frame`, the item frame holding the map: it
+    /// replaces the marker of another frame entity remembered at its block.
+    fn mark_frame(&mut self, now: i64, frame: Framed) {
         let pos = frame.pos;
         if let Some(old) = self.frames.iter().find(|f| f.pos == pos).copied()
             && old.entity_id != frame.id
@@ -1620,20 +1644,7 @@ impl Game<'_> {
             h.carried = game_time;
             h.invisible = invisible;
             m.drop_holders(game_time);
-            // tickCarriedBy: the player marker while tracking in this dimension.
-            if m.tracking && m.dimension == dim {
-                m.add_decoration(
-                    PLAYER,
-                    Some(game_time),
-                    Key::Player(me),
-                    p.x,
-                    p.z,
-                    f64::from(yaw),
-                    None,
-                );
-            } else if m.decorations.iter().any(|d| d.key == Key::Player(me)) {
-                m.remove_decoration(Key::Player(me));
-            }
+            m.mark_carrier(me, game_time, dim, p.x, p.z, f64::from(yaw));
             m.hide_invisible(me);
             m.add_item_decorations(targets, game_time);
         }
@@ -1679,7 +1690,7 @@ impl Game<'_> {
             .collect();
         let now = self.world.game_time;
         if now % 10 == 0 && host.hub.here(g) {
-            let framed: Vec<(i32, Framed, bool)> = self
+            let framed: Vec<(i32, Framed, bool, Vec<StaticDecoration>)> = self
                 .item_frames
                 .iter()
                 // ServerEntity.sendChanges: only a framed MapItem (a filled
@@ -1701,13 +1712,13 @@ impl Game<'_> {
                         .chain(std::iter::once(&g.offhand))
                         .flatten()
                         .any(|s| s.item == item.item && map_id(s) == Some(id));
-                    Some((id, frame, carries))
+                    Some((id, frame, carries, static_decorations(item)))
                 })
                 .collect();
             let invisible = self.map_invisibility_worn(&g.armor);
-            for (id, frame, carries) in framed {
+            for (id, frame, carries, targets) in framed {
                 if let Some(mut m) = self.map(id) {
-                    m.tick_framed(conn, now, carries, invisible, frame);
+                    m.tick_framed(conn, now, carries, invisible, frame, targets);
                     ids.push(id);
                 }
             }
@@ -2341,6 +2352,31 @@ mod tests {
         assert_eq!(map.decorations[0].sprite, "map/decorations/red_x");
         assert_eq!((map.decorations[0].x, map.decorations[0].y), (40, 60));
     }
+    /// `MapItemSavedData.tickCarriedBy` ends by adding the item's
+    /// `minecraft:map_decorations` whether the map is carried or framed, and
+    /// whether or not it tracks positions: a framed treasure map shows its
+    /// red X, 20 blocks east and 30 south of the centre.
+    #[test]
+    fn a_framed_map_shows_its_items_target_decorations() {
+        let target = || vec![("+".into(), "map/decorations/red_x", 20.0, 30.0, 180.0)];
+        let frame = Framed {
+            pos: [3, 64, 5],
+            facing: 2,
+            id: 7,
+        };
+        for tracking in [true, false] {
+            let mut map = MapData::fresh(0.0, 0.0, 0, "minecraft:overworld");
+            map.tracking = tracking;
+            map.tick_framed(HOST, 100, false, false, frame, target());
+            let x: Vec<(i8, i8)> = map
+                .decorations
+                .iter()
+                .filter(|d| d.key == Key::Item("+".into()))
+                .map(|d| (d.x, d.y))
+                .collect();
+            assert_eq!(x, [(40, 60)], "tracking {tracking}");
+        }
+    }
     #[test]
     fn named_map_targets_are_added_once_without_replacing_other_targets() {
         let mut map = MapData::fresh(0.0, 0.0, 0, "minecraft:overworld");
@@ -2354,6 +2390,26 @@ mod tests {
         // Both entries are off the map: neither may remove an existing target.
         map.add_item_decorations(vec![target("absent".into(), 200.0)], 2);
         assert_eq!(map.decorations.len(), 2);
+    }
+
+    /// `MapItemSavedData.tickCarriedBy` places a carrier's marker only in the
+    /// map's dimension and removes it only once they stop carrying the map:
+    /// taken to the Nether, an overworld map keeps the arrow where its
+    /// player left, 20 blocks east and 10 north of the centre.
+    #[test]
+    fn a_carried_map_keeps_its_players_marker_in_another_dimension() {
+        let mut map = MapData::fresh(0.0, 0.0, 0, "minecraft:overworld");
+        let marker = |map: &MapData| -> Vec<(&'static str, i8, i8)> {
+            map.decorations
+                .iter()
+                .filter(|d| d.key == Key::Player(HOST))
+                .map(|d| (d.sprite, d.x, d.y))
+                .collect()
+        };
+        map.mark_carrier(HOST, 100, "minecraft:overworld", 20.0, -10.0, 0.0);
+        assert_eq!(marker(&map), [("map/decorations/player", 40, -19)]);
+        map.mark_carrier(HOST, 101, "minecraft:the_nether", 2.5, -1.25, 90.0);
+        assert_eq!(marker(&map), [("map/decorations/player", 40, -19)]);
     }
 
     /// `ItemStack.useOn` / `MapItem.useOn`: in adventure mode, a map whose

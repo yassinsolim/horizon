@@ -694,11 +694,13 @@ impl Minecart {
     pub fn horizontal(&self) -> f64 {
         self.velocity.horizontal_distance()
     }
-    /// `AbstractContainerMenu.getRedstoneSignalFromContainer` of `slots`.
+    /// `AbstractContainerMenu.getRedstoneSignalFromContainer` of `slots`. Each
+    /// stack is measured against `Container.getMaxStackSize(ItemStack)`: its
+    /// own `max_stack_size`, at most the container's 99.
     pub fn container_signal(slots: &[Option<ItemStack>], items: &Items) -> i32 {
         let mut total = 0.0f32;
         for s in slots.iter().flatten() {
-            let max = items.get(&s.item).map_or(64, |i| i.max_stack).min(64);
+            let max = s.max_stack_size(items).min(99);
             total += s.count as f32 / max as f32;
         }
         total /= slots.len().max(1) as f32;
@@ -1026,5 +1028,31 @@ mod horizontal_speed_tests {
             (x * x + z * z).sqrt().to_bits()
         );
         assert_eq!(cart.horizontal(), 1.5538481772378294);
+    }
+}
+
+#[cfg(test)]
+mod container_signal_tests {
+    use super::{ItemStack, Items, Minecart};
+    use horizon_core::nbt::Tag;
+
+    /// A chest cart's 27 slots, each holding `count` stone whose own
+    /// `max_stack_size` component is `max`.
+    fn slots(count: u32, max: i32) -> Vec<Option<ItemStack>> {
+        let mut stack = ItemStack::new("minecraft:stone", count);
+        stack
+            .data_mut()
+            .set_other("minecraft:max_stack_size", Some(Tag::Int(max)));
+        vec![Some(stack); 27]
+    }
+
+    /// `Container.getMaxStackSize(ItemStack)` is the stack's size, at most 99:
+    /// 64 of a stack that holds 99 fill 64/99 of a slot, so the signal is
+    /// `floor(64/99 * 14) + 1`, and single items that stack to 1 fill the cart.
+    #[test]
+    fn a_cart_signal_measures_each_stack_against_its_own_max_stack_size() {
+        let items = Items::empty();
+        assert_eq!(Minecart::container_signal(&slots(64, 99), &items), 10);
+        assert_eq!(Minecart::container_signal(&slots(1, 1), &items), 15);
     }
 }

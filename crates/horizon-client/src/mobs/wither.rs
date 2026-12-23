@@ -14,7 +14,10 @@ use super::{
 };
 use crate::projectiles::{Projectile, ProjectileKind};
 use horizon_core::geometry::trig::Mth;
-use horizon_core::{geometry::Vec3, random::RandomSource};
+use horizon_core::{
+    geometry::{Aabb, Vec3},
+    random::RandomSource,
+};
 
 // Wither state: `counter` the invulnerable ticks, `counter2` the block
 // breaking clock, `point` the main target's position. `ints`: the side
@@ -405,20 +408,18 @@ pub fn custom_server_ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEven
                 _ => m.extra.ints[k] = 0,
             }
         } else {
-            // A random living thing within 20 (8 up or down), none of its friends
+            // A random living thing in the box, none of its friends
             // (`TARGETING_CONDITIONS`' `LIVING_ENTITY_SELECTOR`).
             let p = m.position;
+            let own = m.bounds();
             // WitherBoss.TARGETING_CONDITIONS.forCombat().range(20):
             // the bounding box is only a broad phase; the target must also
             // be within the sphere `TargetingConditions.test` scales by its
             // `getVisibilityPercent` (sneaking, invisibility by armour cover),
             // never under 2 blocks.
-            let near = |q: Vec3, reach_sqr: f64| {
+            let near = |q: Vec3, bounds: Aabb, reach_sqr: f64| {
                 let (dx, dy, dz) = (q.x - p.x, q.y - p.y, q.z - p.z);
-                dx * dx + dy * dy + dz * dz <= reach_sqr
-                    && dx.abs() <= 20.0
-                    && dy.abs() <= 8.0
-                    && dz.abs() <= 20.0
+                dx * dx + dy * dy + dz * dz <= reach_sqr && in_head_search_box(own, bounds)
             };
             let mut found: Vec<i32> = w
                 .others
@@ -427,7 +428,7 @@ pub fn custom_server_ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEven
                     s.alive
                         && s.id != m.id
                         && !friend(w.items, &s.kind.id)
-                        && near(s.position, w.reach_sqr(s.id, m, 20.0))
+                        && near(s.position, s.bounds, w.reach_sqr(s.id, m, 20.0))
                         && m.sees(w, Who::Mob(s.id))
                 })
                 .map(|s| s.id as i32)
@@ -444,7 +445,7 @@ pub fn custom_server_ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEven
                     && !pl.creative
                     && !pl.spectator
                     && !pl.hidden
-                    && near(pl.position, {
+                    && near(pl.position, pl.bounds, {
                         let visibility =
                             w.player_visibility(pl, m.id, pl.visibility_percent(Species::Wither));
                         (20.0 * visibility).max(2.0).powi(2)
@@ -582,6 +583,14 @@ pub fn texture(m: &Mob) -> &'static str {
         "entity/wither/wither"
     }
 }
+/// The broad phase of a side head's search in `WitherBoss.customServerAiStep`:
+/// `getNearbyEntities` over `getBoundingBox().inflate(20.0, 8.0, 20.0)` keeps
+/// the entities whose bounding box intersects that box.
+fn in_head_search_box(wither: Aabb, target: Aabb) -> bool {
+    wither
+        .inflate(Vec3::new(20.0, 8.0, 20.0))
+        .intersects(target)
+}
 /// `WitherBossRenderer.scale`: twice the model, smaller while charging.
 pub fn scale(m: &Mob, alpha: f32) -> f32 {
     let mut s = 2.0;
@@ -593,6 +602,25 @@ pub fn scale(m: &Mob, alpha: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A wither's box at y 64 is 3.5 tall, so the search box reaches from
+    /// y 56 up to 75.5: a player standing 10 blocks above the wither's feet
+    /// is in it, one whose feet are at 75.5 only touches it (`AABB.intersects`
+    /// is strict).
+    #[test]
+    fn a_side_head_searches_eight_blocks_past_the_withers_own_box() {
+        let boxed = |x: f64, y: f64, half: f64, height: f64| {
+            Aabb::new(
+                Vec3::new(x - half, y, 0.5 - half),
+                Vec3::new(x + half, y + height, 0.5 + half),
+            )
+        };
+        let wither = boxed(0.5, 64.0, 0.45, 3.5);
+        assert!(in_head_search_box(wither, boxed(3.5, 74.0, 0.3, 1.8)));
+        assert!(!in_head_search_box(wither, boxed(3.5, 75.5, 0.3, 1.8)));
+        // Below: a player's head at 56.3 is in the box, though their feet
+        // are 9.5 under the wither's.
+        assert!(in_head_search_box(wither, boxed(3.5, 54.5, 0.3, 1.8)));
+    }
     /// `TargetingConditions.test` scales a side head's 20-block range by the
     /// player's `getVisibilityPercent`: a sneaking player is found within 16
     /// blocks, an invisible one with no armour only within the 2-block floor.

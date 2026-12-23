@@ -73,6 +73,7 @@ pub enum BlockPredicate {
     MatchingBiomes(Arc<BTreeSet<super::biome::BiomeId>>),
     MatchingFluids {
         fluids: super::fluid_predicate::BoundFluidSet,
+        state: super::fluid_predicate::FluidStateProperties,
         offset: [i32; 3],
     },
     MatchingBlocks {
@@ -188,6 +189,10 @@ impl BlockPredicate {
                 fluids: blocks
                     .ok_or(DecodeError::Field("predicate fluid registry"))?
                     .predicate_fluid_set(required(&object, "fluids")?.get())?,
+                state: optional(&object, "state")
+                    .map(|raw| super::fluid_predicate::FluidStateProperties::from_json(raw.get()))
+                    .transpose()?
+                    .unwrap_or_default(),
                 offset: optional(&object, "offset")
                     .map(offset)
                     .transpose()?
@@ -306,10 +311,14 @@ impl BlockPredicate {
             ),
             Self::Unobstructed => world.unobstructed_block(position),
             Self::MatchingBiomes(biomes) => Ok(biomes.contains(&world.biome_identity(position)?)),
-            Self::MatchingFluids { fluids, offset } => {
+            Self::MatchingFluids {
+                fluids,
+                state: properties,
+                offset,
+            } => {
                 let state = world
                     .block_state(std::array::from_fn(|i| position[i].wrapping_add(offset[i])))?;
-                Ok(fluids.contains(state))
+                Ok(fluids.contains_matching(state, properties))
             }
             Self::MatchingBlocks { states, offset } => {
                 let state = world
@@ -389,4 +398,75 @@ fn offset(raw: &RawValue) -> Result<[i32; 3], DecodeError> {
         return Err(DecodeError::Field("predicate offset"));
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        registry::BlockRegistry,
+        worldgen::{anchor::WorldGenerationContext, fluid_predicate::FluidPredicateBindings},
+    };
+    struct Fluids(FluidPredicateBindings);
+    impl PredicateBlockResolver for Fluids {
+        fn predicate_fluid_set(
+            &self,
+            json: &str,
+        ) -> Result<crate::worldgen::fluid_predicate::BoundFluidSet, DecodeError> {
+            self.0.resolve(json)
+        }
+        fn predicate_block_set(&self, _: &str) -> Result<Arc<BTreeSet<BlockStateId>>, DecodeError> {
+            Err(DecodeError::Field("predicate block registry"))
+        }
+    }
+    /// Every position holds the one state.
+    struct Filled(BlockStateId);
+    impl PlacementContext for Filled {
+        fn generation(&self) -> WorldGenerationContext {
+            WorldGenerationContext::new(0, 16, 8)
+        }
+        fn min_y(&mut self) -> Result<i32, PlacementQueryError> {
+            Ok(0)
+        }
+        fn height(&mut self, _: HeightmapType, _: i32, _: i32) -> Result<i32, PlacementQueryError> {
+            Ok(0)
+        }
+        fn block_state(&mut self, _: [i32; 3]) -> Result<BlockStateId, PlacementQueryError> {
+            Ok(self.0)
+        }
+    }
+    /// `disk_sand`'s filter asks for source water (`"state": {"source": "true"}`):
+    /// flowing water is the same fluid in 26.4 and only the state tells them
+    /// apart. `level` is the fluid's amount, 8 minus the block's level.
+    #[test]
+    fn matching_fluids_tests_the_fluid_state_properties() {
+        let facts = br#"{"states":[
+            ["minecraft:air", true, false, "x", {"id": "minecraft:air"}],
+            ["minecraft:water", true, false, "x", {"id": "minecraft:water", "properties": {"level": "0"}}],
+            ["minecraft:water", true, false, "x", {"id": "minecraft:water", "properties": {"level": "3"}}]
+        ], "defaults": {"minecraft:air": 0, "minecraft:water": 1}}"#;
+        let (registry, _) = BlockRegistry::from_facts_json_bytes(facts).unwrap();
+        let fluids = Fluids(FluidPredicateBindings::new(&registry).unwrap());
+        let matches = |state: &str, block: u32| {
+            let json = format!(
+                r#"{{"type":"minecraft:matching_fluids","fluids":"minecraft:water"{state}}}"#
+            );
+            BlockPredicate::from_json_with_blocks(&json, &fluids)
+                .unwrap()
+                .test(&mut Filled(BlockStateId(block)), [0; 3])
+                .unwrap()
+        };
+        let (source, flowing) = (1, 2);
+        assert!(matches("", source) && matches("", flowing));
+        assert!(matches(r#","state":{"source":"true"}"#, source));
+        assert!(!matches(r#","state":{"source":"true"}"#, flowing));
+        assert!(matches(r#","state":{"source":"false"}"#, flowing));
+        assert!(matches(
+            r#","state":{"level":{"min":"5","max":"7"}}"#,
+            flowing
+        ));
+        assert!(!matches(r#","state":{"level":{"max":"4"}}"#, flowing));
+        assert!(!matches(r#","state":{"level":{"min":"9"}}"#, source));
+        assert!(!matches(r#","state":{"waterlogged":"true"}"#, source));
+    }
 }

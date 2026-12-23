@@ -551,6 +551,39 @@ fn passenger_predicate_needs_a_matching_passenger() {
     boat.passengers.push(entity("minecraft:goat"));
     assert!(super::entity(&want, &boat, &Flat, [0.0; 3]));
 }
+/// `EntityEquipmentPredicate.matches`: `saddle` tests the stack in the
+/// entity's saddle slot, an empty one included.
+#[test]
+fn an_equipment_predicate_tests_the_saddle_slot() {
+    let want = serde_json::json!({
+        "minecraft:equipment": {"saddle": {"items": "minecraft:saddle"}}
+    });
+    let pig = |saddle: &str, count: u32| EntityView {
+        kind: "minecraft:pig".into(),
+        slots: [(
+            106,
+            ItemView {
+                id: saddle.into(),
+                count,
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    assert!(!super::entity(
+        &want,
+        &pig("minecraft:air", 0),
+        &Flat,
+        [0.0; 3]
+    ));
+    assert!(super::entity(
+        &want,
+        &pig("minecraft:saddle", 1),
+        &Flat,
+        [0.0; 3]
+    ));
+}
 /// `EntityNbtPredicate.matches`: the entity's saved compound holds the
 /// pattern (`NbtUtils.compareNbt(…, true)`); without one it fails.
 #[test]

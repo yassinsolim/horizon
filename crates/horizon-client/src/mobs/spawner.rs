@@ -330,7 +330,8 @@ pub trait SpawnerExt: Sized {
 impl SpawnerExt for Spawner {
     fn load(tag: &Tag) -> Self {
         let mut s = Self {
-            spawn_delay: number(tag.get("Delay")).map_or(20, |v| i32::from(v as i16)),
+            spawn_delay: crate::block_entity_nbt::short_value(tag.get("Delay"))
+                .map_or(20, i32::from),
             ..Self::default()
         };
         s.next = tag
@@ -773,6 +774,14 @@ mod tests {
 
     fn tag(snbt: &str) -> Tag {
         horizon_core::nbt::parse_snbt(snbt).expect("snbt").0
+    }
+
+    /// `BaseSpawner.load` reads `Delay` with `getShortOr`: `FloatTag.shortValue`
+    /// saturates and `IntTag.shortValue` keeps the low 16 bits.
+    #[test]
+    fn a_float_delay_past_a_short_saturates() {
+        assert_eq!(Spawner::load(&tag("{Delay:40000.0f}")).spawn_delay, 32767);
+        assert_eq!(Spawner::load(&tag("{Delay:40000}")).spawn_delay, -25536);
     }
 
     #[test]
