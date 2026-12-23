@@ -1,0 +1,12 @@
+horizon-client game::potions::potion_contents_tests::a_players_harming_obeys_pvp_and_friendly_fire lib daily resources
+horizon-client game::potions::potion_contents_tests::a_drunk_potion_leaves_its_remainder_and_starts_its_cooldown lib daily resources
+horizon-client game::potions::potion_contents_tests::food_with_potion_contents_gives_their_effects lib daily resources
+horizon-client game::potions::potion_contents_tests::a_splash_gives_an_infinite_effect lib daily resources
+horizon-client game::potions::potion_contents_tests::a_lingering_potion_keeps_its_custom_effects_flags lib daily resources
+horizon-client game::lan_actions::admin_feedback::tests::every_operator_hears_a_game_rule_set_from_the_screen lib daily resources
+horizon-client game::commands::fill_note_instrument_tests::a_filled_fence_connects_unless_strict_or_told_otherwise lib daily resources
+horizon-client game::functions::recursion_tests::only_a_known_function_or_tag_is_scheduled lib daily resources
+horizon-client game::functions::recursion_tests::return_run_returns_what_its_one_command_reports lib daily resources
+horizon-client game::offhand_use_tests::an_entity_item_that_does_not_fit_ends_the_click lib daily game-boot
+horizon-client game::offhand_use_tests::the_prediction_ends_the_click_on_an_entity_item lib daily game-boot
+horizon-client game::creatures::entity_sound_source_tests::an_armor_stand_needs_a_cell_without_entities lib daily resources

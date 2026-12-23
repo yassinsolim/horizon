@@ -1228,6 +1228,8 @@ impl Game<'_> {
         // Its lines' own `store`s are called as they run, wherever its caller's results go.
         let held = self.exec.held_stores.take();
         let elsewhere = std::mem::take(&mut self.exec.stores_elsewhere);
+        // A `return run` that called the function runs one command; its lines run as usual.
+        let return_run = std::mem::take(&mut self.exec.return_run);
         let level = std::mem::replace(&mut self.ui.registries.permission, self.fns.command_level());
         let inner = Source {
             silent: true,
@@ -1254,6 +1256,7 @@ impl Game<'_> {
         self.exec.pins = pins;
         self.exec.held_stores = held;
         self.exec.stores_elsewhere = elsewhere;
+        self.exec.return_run = return_run;
         self.exec.functions.pop();
         Ok(match returned {
             None => Outcome::NoReturn,
@@ -1440,14 +1443,20 @@ impl Game<'_> {
         };
         self.feedback(message);
     }
-    /// `FunctionCommand.decorateOutputIfNeeded`: retain body, result and callback delivery.
+    /// `FunctionCommand.decorateOutputIfNeeded`: retain body, result and callback delivery. Under `return run`
+    /// (`FunctionCommand.queueFunctionsAsReturn`) the first function that returns ends the frame.
     fn execute_function_call(&mut self, call: FunctionCall) -> R<i32> {
         let FunctionCall { functions, args } = call;
         let source = self.command_source.unwrap_or_else(|| self.player_source());
         let mut sum: i32 = 0;
         let mut any = false;
         let mut failed = false;
+        // `queueFunctionsNoReturn`: several functions succeed with their sum once any of them returned.
+        let single = functions.len() == 1 || self.exec.return_run;
         for f in functions {
+            if any && self.exec.return_run {
+                break;
+            }
             match self.run_function(&f, args.as_ref(), source)? {
                 Outcome::NoReturn => {}
                 Outcome::Value(v) => {
@@ -1469,7 +1478,7 @@ impl Game<'_> {
                 }
             }
         }
-        self.exec.callback = Some(if failed && sum == 0 {
+        self.exec.callback = Some(if failed && single {
             Some((false, 0))
         } else {
             any.then_some((true, sum))
@@ -1562,28 +1571,20 @@ impl Game<'_> {
             Some(Arg::Int(t)) => *t,
             _ => 0,
         };
+        // `FunctionArgument.getFunctionOrTag` comes before `ScheduleCommand.schedule` looks at the time.
+        let functions = self.functions_named(&name)?;
         if time == 0 {
             return Err(err("commands.schedule.same_tick", &[]));
         }
+        if !name.starts_with('#') && functions.iter().any(Function::is_macro) {
+            return Err(err("commands.schedule.macro", &[]));
+        }
         let replace = !ctx.has("append");
         let tick_time = self.world.game_time + i64::from(time);
-        let schedule_id = match name.strip_prefix('#') {
-            // An unknown tag is empty, and scheduling it is allowed.
-            Some(_) => name.clone(),
-            None => {
-                let Some(f) = self.fns.store.functions.get(&name) else {
-                    return Err(err("arguments.function.unknown", &[&name]));
-                };
-                if f.is_macro() {
-                    return Err(err("commands.schedule.macro", &[]));
-                }
-                name.clone()
-            }
-        };
         if replace {
-            self.fns.schedule.remove(&schedule_id);
+            self.fns.schedule.remove(&name);
         }
-        self.fns.schedule.schedule(&schedule_id, tick_time);
+        self.fns.schedule.schedule(&name, tick_time);
         let key = if name.starts_with('#') {
             "commands.schedule.created.tag"
         } else {

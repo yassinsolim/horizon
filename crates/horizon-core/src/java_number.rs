@@ -36,15 +36,55 @@ impl Write for NumberBuffer {
     }
 }
 
+/// The digits and exponent of scientific text, without trailing zeros.
+fn digits_of(scientific: &str) -> (NumberBuffer, i32) {
+    let (mantissa, exponent) = scientific.split_once('e').expect("scientific notation");
+    let mut digits = NumberBuffer::new();
+    for digit in mantissa.bytes().filter(u8::is_ascii_digit) {
+        digits.bytes[digits.len] = digit;
+        digits.len += 1;
+    }
+    while digits.len > 1 && digits.bytes[digits.len - 1] == b'0' {
+        digits.len -= 1;
+    }
+    (digits, exponent.parse().expect("scientific exponent"))
+}
+
+/// Whether Rust's shortest decimal is the one Java picks too. Both take the closest of the shortest
+/// decimals that round back, so they only differ where
+/// - `value` is halfway between two decimals of that length (Java takes the even one): its lowest set
+///   bit is then the one `10^last / 2` has, `last` being the last digit's exponent;
+/// - one digit is enough, and one of two digits is closer. A `normal` value has at least 24
+///   significant bits, which puts it far closer to the one-digit decimal.
+fn shortest_is_javas(value: f64, digits: usize, exponent: i32, normal: bool) -> bool {
+    if digits == 1 {
+        return normal;
+    }
+    let bits = value.to_bits();
+    let (biased, fraction) = ((bits >> 52) as i32, bits & 0x000f_ffff_ffff_ffff);
+    let (significand, unit) = if biased == 0 {
+        (fraction, -1074)
+    } else {
+        (fraction | 1 << 52, biased - 1075)
+    };
+    let lowest_bit = unit + significand.trailing_zeros() as i32;
+    let last = exponent - (digits as i32 - 1);
+    lowest_bit != last - 1
+}
+
 /// Java selects the decimal before either rendering it or rounding to a fixed precision.
+/// `normal`: `value` is no subnormal of its own type.
 fn nearest_decimal(
     value: f64,
     shortest: &str,
+    normal: bool,
     round_trips: impl FnOnce(&str) -> bool,
 ) -> (NumberBuffer, i32) {
-    let mantissa = shortest.split_once('e').expect("scientific notation").0;
-    let length = mantissa.bytes().filter(u8::is_ascii_digit).count();
-    let precision = length.max(2) - 1;
+    let (digits, exponent) = digits_of(shortest);
+    if shortest_is_javas(value, digits.len, exponent, normal) {
+        return (digits, exponent);
+    }
+    let precision = digits.len.max(2) - 1;
     let mut nearest = NumberBuffer::new();
     // Explicit precision rounds the exact binary value, with ties to even;
     // Rust's shortest formatting can instead choose the odd upper candidate.
@@ -62,24 +102,34 @@ fn nearest_decimal(
         // original shortest decimal is the only grid point inside it.
         shortest
     };
-    let (mantissa, exponent) = selected.split_once('e').expect("scientific notation");
-    let mut digits = NumberBuffer::new();
-    for digit in mantissa.bytes().filter(u8::is_ascii_digit) {
-        digits.bytes[digits.len] = digit;
-        digits.len += 1;
-    }
-    while digits.len > 1 && digits.bytes[digits.len - 1] == b'0' {
-        digits.len -= 1;
-    }
-    (digits, exponent.parse().expect("scientific exponent"))
+    digits_of(selected)
 }
 
 fn double_decimal(magnitude: f64) -> (NumberBuffer, i32) {
     let mut shortest = NumberBuffer::new();
     write!(&mut shortest, "{magnitude:e}").expect("scientific text fits");
-    nearest_decimal(magnitude, shortest.as_str(), |text| {
-        text.parse::<f64>().is_ok_and(|parsed| parsed == magnitude)
-    })
+    nearest_decimal(
+        magnitude,
+        shortest.as_str(),
+        magnitude.is_normal(),
+        |text| text.parse::<f64>().is_ok_and(|parsed| parsed == magnitude),
+    )
+}
+
+/// A whole number written without an exponent (below 10^7), which a double and a float both hold
+/// exactly: its digits are the integer's.
+fn small_whole(value: f64) -> Option<String> {
+    let magnitude = value.abs();
+    if magnitude >= 1.0e7 || magnitude.fract() != 0.0 {
+        return None;
+    }
+    let mut out = String::with_capacity(24);
+    if value.is_sign_negative() {
+        out.push('-');
+    }
+    write!(&mut out, "{}", magnitude as u32).expect("writing to a string");
+    out.push_str(".0");
+    Some(out)
 }
 
 fn render(negative: bool, digits: &str, exponent: i32) -> String {
@@ -127,13 +177,8 @@ pub fn double_to_string(value: f64) -> String {
     if value.is_infinite() {
         return if value < 0.0 { "-Infinity" } else { "Infinity" }.into();
     }
-    if value == 0.0 {
-        return if value.is_sign_negative() {
-            "-0.0"
-        } else {
-            "0.0"
-        }
-        .into();
+    if let Some(text) = small_whole(value) {
+        return text;
     }
     let (digits, exponent) = double_decimal(value.abs());
     render(value.is_sign_negative(), digits.as_str(), exponent)
@@ -147,20 +192,18 @@ pub fn float_to_string(value: f32) -> String {
     if value.is_infinite() {
         return if value < 0.0 { "-Infinity" } else { "Infinity" }.into();
     }
-    if value == 0.0 {
-        return if value.is_sign_negative() {
-            "-0.0"
-        } else {
-            "0.0"
-        }
-        .into();
+    if let Some(text) = small_whole(f64::from(value)) {
+        return text;
     }
     let magnitude = value.abs();
     let mut shortest = NumberBuffer::new();
     write!(&mut shortest, "{magnitude:e}").expect("scientific text fits");
-    let (digits, exponent) = nearest_decimal(f64::from(magnitude), shortest.as_str(), |text| {
-        text.parse::<f32>().is_ok_and(|parsed| parsed == magnitude)
-    });
+    let (digits, exponent) = nearest_decimal(
+        f64::from(magnitude),
+        shortest.as_str(),
+        magnitude.is_normal(),
+        |text| text.parse::<f32>().is_ok_and(|parsed| parsed == magnitude),
+    );
     render(value.is_sign_negative(), digits.as_str(), exponent)
 }
 /// `String.format(Locale.ROOT, "%.<n>f", value)`: Java rounds the shortest

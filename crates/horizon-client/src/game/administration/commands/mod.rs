@@ -2943,6 +2943,9 @@ impl Game<'_> {
             let updated = b.update_from_neighbour_shapes(level, ticks, at, state);
             if b.is_air(updated) { state } else { updated }
         });
+        if updated == state {
+            return Ok(state);
+        }
         let registry = self.pack.assets.registry;
         let mut descriptor = registry
             .state(updated)
@@ -3216,12 +3219,6 @@ impl Game<'_> {
             ctx.has("strict"),
             ctx.has("keep"),
         );
-        let normalize_note = !strict
-            && self
-                .res
-                .behaviours()
-                .data(state)
-                .is(horizon_world::level::classes::Class::Note);
         let mut count = 0;
         // What was placed, and what it replaced, for the notices after the last block.
         let mut updated: Vec<([i32; 3], BlockStateId)> = Vec::new();
@@ -3239,9 +3236,9 @@ impl Game<'_> {
                         continue;
                     }
                     // Already the block it would become: nothing to place (place_state would do nothing either).
-                    // `BlockInput.place` can change a note's instrument even
-                    // when the raw input equals the current state.
-                    if plain && current == state && !normalize_note {
+                    // Unless strict, `BlockInput.place` shapes the input to its neighbours, so a block equal to the
+                    // raw input can still change.
+                    if plain && strict && current == state {
                         continue;
                     }
                     if let Some(f) = &filter {
@@ -3285,10 +3282,10 @@ impl Game<'_> {
                     } else {
                         state
                     };
-                    let target = if normalize_note && target == state {
-                        self.block_input_state([x, y, z], &block, target, strict)?
-                    } else {
+                    let target = if core {
                         target
+                    } else {
+                        self.block_input_state([x, y, z], &block, target, strict)?
                     };
                     let previous = self.world.block(x, y, z);
                     let placed = self.place_state([x, y, z], target, strict, true)?;
@@ -5446,6 +5443,25 @@ mod fill_note_instrument_tests {
             );
             assert!(game.run_command("execute if block 4 200 4 note_block[note=0,powered=false]"));
             assert_eq!(game.world.game_time, clock);
+        });
+    }
+
+    /// `BlockInput.place` runs `Block.updateFromNeighbourShapes` for every block, then puts the command's own
+    /// properties back.
+    #[test]
+    #[ignore = "daily"]
+    fn a_filled_fence_connects_unless_strict_or_told_otherwise() {
+        with_game(|game| {
+            assert!(game.run_command("setblock 3 200 4 stone"));
+            assert!(game.run_command("fill 4 200 4 4 200 4 oak_fence strict"));
+            assert!(game.run_command("execute if block 4 200 4 oak_fence[west=false]"));
+            assert!(
+                game.run_command("fill 4 200 4 4 200 4 oak_fence"),
+                "the unconnected fence changes"
+            );
+            assert!(game.run_command("execute if block 4 200 4 oak_fence[west=true,east=false]"));
+            assert!(game.run_command("fill 4 200 4 4 200 4 oak_fence[west=false]"));
+            assert!(game.run_command("execute if block 4 200 4 oak_fence[west=false]"));
         });
     }
 

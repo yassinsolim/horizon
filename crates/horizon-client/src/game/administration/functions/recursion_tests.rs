@@ -123,3 +123,91 @@ fn a_function_tag_condition_stops_at_its_first_return() {
         [Some(1), None, Some(1)]
     );
 }
+
+/// `FunctionArgument.getFunctionOrTag` throws for an unknown function or tag before
+/// `ScheduleCommand.schedule` looks at the time; a tag without functions is still scheduled.
+#[test]
+#[ignore = "daily"]
+fn only_a_known_function_or_tag_is_scheduled() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    let source = game.player_source();
+    let error = |game: &mut Game<'_>, line: &str| {
+        game.exec = ExecState::default();
+        game.execute_line(line, source).err().map(|e| e.message)
+    };
+    assert_eq!(
+        error(&mut game, "schedule function #t:missing 5t"),
+        Some(err("arguments.function.tag.unknown", &[&"t:missing"]).message)
+    );
+    assert_eq!(
+        error(&mut game, "schedule function t:missing 0t"),
+        Some(err("arguments.function.unknown", &[&"t:missing"]).message)
+    );
+    assert_eq!(game.fns.schedule.iter().count(), 0);
+
+    game.fns
+        .store
+        .function_tags
+        .insert("t:empty".into(), Vec::new());
+    assert_eq!(error(&mut game, "schedule function #t:empty 5t"), None);
+    assert_eq!(game.fns.schedule.iter().count(), 1);
+}
+
+/// `return run` returns what its command reports: `BuildContexts.execute` runs it for the first source only and
+/// fails the frame without one, and `FunctionCommand.queueFunctionsAsReturn` for functions that do not return.
+#[test]
+#[ignore = "daily"]
+fn return_run_returns_what_its_one_command_reports() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    add_function(&mut game, "t:fail", &["return fail"]);
+    add_function(&mut game, "t:none", &["scoreboard players add #none t 1"]);
+    add_function(&mut game, "t:three", &["return 3"]);
+    add_function(
+        &mut game,
+        "t:four",
+        &["scoreboard players add #four t 1", "return 4"],
+    );
+    for (id, functions) in [
+        ("t:both", ["t:three", "t:four"]),
+        ("t:failing", ["t:fail", "t:none"]),
+    ] {
+        let functions = functions.map(|id| (id.to_owned(), true, false));
+        game.fns
+            .store
+            .function_tags
+            .insert(id.into(), functions.into());
+    }
+    let mut returns = |command: &str| {
+        add_function(&mut game, "t:f", &[&format!("return run {command}")]);
+        run(
+            &mut game,
+            "execute store success score #s t run function t:f",
+        );
+        let success = score(&game, "#s");
+        run(
+            &mut game,
+            "execute store result score #r t run function t:f",
+        );
+        (success.unwrap(), score(&game, "#r").unwrap())
+    };
+    assert_eq!(returns("function t:fail"), (0, 0));
+    assert_eq!(returns("function t:none"), (0, 0));
+    assert_eq!(
+        returns("execute if entity @e[tag=nobody] run function t:three"),
+        (0, 0)
+    );
+    assert_eq!(returns("execute if score #x t matches 1"), (0, 0));
+    assert_eq!(returns("function #t:both"), (1, 3));
+    assert_eq!(returns("return 5"), (1, 5));
+    assert_eq!(returns("scoreboard players set #x t 0"), (1, 0));
+    assert_eq!(score(&game, "#four"), None);
+
+    // Without `return run`, the functions of a tag succeed with their sum once one returned at all.
+    run(
+        &mut game,
+        "execute store success score #s t run function #t:failing",
+    );
+    assert_eq!(score(&game, "#s"), Some(1));
+}

@@ -666,18 +666,27 @@ fn stringify(tag: &Tag) -> String {
         other => crate::snbt::to_snbt(other),
     }
 }
-/// `DecimalFormat("#")` with up to 15 fraction digits.
+/// `DecimalFormat("#")` with up to 15 fraction digits: the shortest digits that read back as `v`, never an
+/// exponent, and no integer digit for a value below one (`.5`).
 fn decimal(v: f64) -> String {
     if v.is_nan() {
         return "NaN".into();
     }
-    let s = format!("{v:.15}");
-    let s = s.trim_end_matches('0').trim_end_matches('.');
-    if s == "-0" || s.is_empty() {
-        "0".into()
-    } else {
-        s.to_owned()
+    if v.is_infinite() {
+        return if v < 0.0 { "-∞" } else { "∞" }.into();
     }
+    let mut s = v.to_string();
+    if s.split_once('.')
+        .is_some_and(|(_, fraction)| fraction.len() > 15)
+    {
+        s = format!("{v:.15}");
+        s.truncate(s.trim_end_matches('0').trim_end_matches('.').len());
+    }
+    let integer = usize::from(s.starts_with('-'));
+    if s[integer..].starts_with("0.") {
+        s.remove(integer);
+    }
+    s
 }
 fn substitute(template: &str, values: &BTreeMap<&str, String>) -> String {
     let mut out = String::new();
@@ -710,7 +719,11 @@ fn macro_parameters(line: &str) -> Result<Vec<String>, String> {
             return Err(format!("Unterminated macro variable in '{line}'"));
         };
         let name = &after[..j];
-        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        // `StringTemplate.isValidVariableName`: any letter or digit, and no character at all.
+        if !name
+            .encode_utf16()
+            .all(|c| horizon_core::java_character::is_letter_or_digit(c) || c == u16::from(b'_'))
+        {
             return Err(format!("Invalid macro variable name '{name}' in '{line}'"));
         }
         out.push(name.to_owned());
@@ -2699,6 +2712,41 @@ mod tests {
         // A plain function needs no arguments.
         let plain = parse_function("a:p", "say 1").unwrap();
         assert_eq!(plain.instantiate(None).unwrap(), ["say 1"]);
+    }
+
+    /// `MacroFunction.stringify` with `DecimalFormat("#")`; the texts are JDK 25's.
+    #[test]
+    fn a_macro_writes_decimals_as_javas_decimal_format() {
+        let f = parse_function("a:b", "$say $(d)").unwrap();
+        for (value, text) in [
+            ("100.1d", "100.1"),
+            ("20.1d", "20.1"),
+            ("123.45d", "123.45"),
+            ("0.5d", ".5"),
+            ("-0.5d", "-.5"),
+            ("0.0d", "0"),
+            ("-1.0E-20d", "-0"),
+            ("0.1f", ".100000001490116"),
+            ("1.0E-20d", "0"),
+            ("0.9999999999999999d", "1"),
+            ("1.0E20d", "100000000000000000000"),
+        ] {
+            let args = parse_snbt(&format!("{{d:{value}}}")).unwrap().0;
+            assert_eq!(
+                f.instantiate(Some(&args)).unwrap(),
+                [format!("say {text}")],
+                "{value}"
+            );
+        }
+    }
+
+    /// `StringTemplate.isValidVariableName` takes every `Character.isLetterOrDigit`.
+    #[test]
+    fn a_macro_variable_may_have_letters_of_any_script() {
+        let f = parse_function("a:b", "$say $(größe)").unwrap();
+        let args = parse_snbt("{\"größe\":3}").unwrap().0;
+        assert_eq!(f.instantiate(Some(&args)).unwrap(), ["say 3"]);
+        assert!(parse_function("a:b", "$say $(a-b)").is_err());
     }
 
     /// `StringTemplate.fromString` throws "No variables in macro" for a `$`

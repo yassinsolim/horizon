@@ -914,7 +914,8 @@ impl Game<'_> {
             if self.ui.rules.set(&name, value) {
                 self.game_rule_changed(&name, value, None);
             }
-            self.system_message(Text::tr("commands.gamerule.set", &[&name, &value]));
+            let id = name.strip_prefix("minecraft:").unwrap_or(&name);
+            self.system_message(Text::tr("commands.gamerule.set", &[&id, &value]));
         }
         self.sync_rules();
     }

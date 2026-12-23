@@ -101,6 +101,10 @@ pub(in crate::game) struct ExecState {
     pub callback: Option<Option<(bool, i32)>>,
     /// The innermost function frame's `return`.
     pub returned: Option<Option<i32>>,
+    /// The chain is the command of a `return run` (`ChainModifiers.isReturn`): only its first source runs.
+    pub return_run: bool,
+    /// What the last command to run reported (`Some(None)`: nothing), for `return run`. None: no command ran.
+    pub reported: Option<Option<(bool, i32)>>,
     /// Function IDs in execution order, with the active frame last.
     pub functions: Vec<String>,
     pub prepared_function: Option<super::super::functions::PreparedFunctionCall>,
@@ -539,11 +543,13 @@ impl Game<'_> {
         // alone (region_scatter.rs).
         if let Some(home) = self.command_home(root, ctx)? {
             self.route_out(home, root, ctx);
+            self.report_elsewhere();
             return Ok(0);
         }
         // A selector that picks a few among every game's entities, or a test that counts them, waits for every
         // game's candidates; the command runs once they are in (region_scatter.rs).
         if self.ask_picks(root, ctx) {
+            self.report_elsewhere();
             return Ok(0);
         }
         // A command that works on targets other regions hold is sent to them as well, and runs here for
@@ -612,10 +618,20 @@ impl Game<'_> {
         if let Some((success, value)) = outcome {
             self.deliver(store, success, value);
         }
+        self.exec.reported = Some(outcome);
         result
+    }
+    /// The command runs in another region, which keeps its result: a `return run` here returns 0.
+    fn report_elsewhere(&mut self) {
+        self.exec.reported = Some(Some((true, 0)));
+    }
+    /// Whether a `return run` has run the one command it runs.
+    fn return_run_done(&self) -> bool {
+        self.exec.return_run && self.exec.reported.is_some()
     }
     /// `CommandResultCallback`s of a source's `store` chain, oldest first.
     fn deliver(&mut self, store: Option<u32>, success: bool, value: i32) {
+        self.exec.reported = Some(Some((success, value)));
         // The outermost source's own CommandResultCallback (harness record).
         if self.exec.functions.is_empty()
             && let Some(results) = self.cmds.results.as_mut()
@@ -815,7 +831,7 @@ impl Game<'_> {
                             Err(e) if many => self.command_failure(e.message),
                             Err(e) => failure = Some(e),
                         }
-                        if self.exec.returned.is_some() {
+                        if self.exec.returned.is_some() || self.return_run_done() {
                             break;
                         }
                     }
@@ -834,6 +850,7 @@ impl Game<'_> {
                         && let Some(home) = self.with_source(s, |g| g.test_home(c))?
                     {
                         self.with_source(s, |g| g.route_test_out(home, c));
+                        self.report_elsewhere();
                         return Ok(0);
                     }
                     if c.child.is_none() {
@@ -907,6 +924,9 @@ impl Game<'_> {
         let mut total = 0;
         let mut failure: Option<CommandError> = None;
         for s in sources {
+            if self.return_run_done() {
+                break;
+            }
             self.exec.callback = None;
             let (keep, count) = match self.with_source(s, |g| g.condition(c, want)) {
                 Ok(v) => v,
@@ -956,22 +976,29 @@ impl Game<'_> {
             None => Ok(total),
         }
     }
-    /// `return run <command>`: run it and return its result from the frame.
+    /// `return run <command>`: run it for its first source (`BuildContexts.execute`) and return what it reports
+    /// from the frame. No source, or a function that did not return, is a failure (`FallthroughTask`).
     fn run_return_run(&mut self, root: &Context) -> R<i32> {
         let Some(command) = root.child.as_deref() else {
             return Err(err("command.unknown.command", &[]));
         };
         let last = command.last_child();
+        let outer = std::mem::replace(&mut self.exec.return_run, true);
+        self.exec.reported = None;
         let result = self.run_chain(command, last);
+        self.exec.return_run = outer;
+        if let Err(e) = result {
+            self.command_failure(e.message);
+        }
+        // (`return run return ...` has already returned.)
+        if self.exec.returned.is_none() {
+            self.finish_return(match self.exec.reported {
+                Some(Some((true, value))) => Some(value),
+                _ => None,
+            });
+        }
         // The command's own callbacks do not fire; the function frame gets
         // its result instead.
-        match result {
-            Ok(v) => self.finish_return(Some(v)),
-            Err(e) => {
-                self.finish_return(None);
-                self.command_failure(e.message);
-            }
-        }
         self.exec.callback = Some(None);
         Ok(0)
     }
