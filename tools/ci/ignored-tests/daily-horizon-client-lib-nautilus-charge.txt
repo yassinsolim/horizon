@@ -1,0 +1,2 @@
+# What a charging nautilus hits: the test loads prepared game resources.
+horizon-client-lib mobs::nautilus::tests::a_charge_hits_whatever_it_runs_into_first lib daily resources

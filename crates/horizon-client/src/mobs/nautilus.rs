@@ -579,15 +579,12 @@ impl Goal for Charge {
         }
     }
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
-        let Some(who) = m.ai.target else { return };
-        let Some(t) = cx.w.target_info(who) else {
+        let Some(t) = m.ai.target.and_then(|who| cx.w.target_info(who)) else {
             return;
         };
         m.turn_to([t.position.x, t.eye_y, t.position.z], 360.0, 360.0);
         m.velocity = self.velocity;
-        if !m.bounds().intersects(t.bounds) {
-            return;
-        }
+        let Some(who) = charged(m, cx.w) else { return };
         // dealDamageToTarget and dealKnockBack (causeExtraKnockback along its facing).
         let from = [m.position.x, m.position.y, m.position.z];
         let amount = m.attrs.attack_damage;
@@ -635,6 +632,38 @@ impl Goal for Charge {
             m.ai.target = target;
         }
     }
+}
+/// `ChargeAttack.tick`'s `getEntities(body.getBoundingBox(), chargeTargeting, 1)`:
+/// whatever living thing the charge runs into first takes the hit, its target or
+/// not (`NautilusAi.ATTACK_TARGET_CONDITIONS`: `forCombat`, inside the border).
+/// Mobs go in snapshot order, then the player, as for a goat's ram; its own
+/// passenger is never hit. Armor stands, which vanilla would push, are not looked at.
+fn charged(m: &mut Mob, w: &MobWorld) -> Option<Who> {
+    use super::warden_brain::{allied, box_within_border};
+    let (own, bounds) = (m.id, m.bounds());
+    let mut hits = |who: Who, target: horizon_core::geometry::Aabb| {
+        target.intersects(bounds)
+            && box_within_border(w.border, target)
+            && !m.spares_target(w, who)
+            && !allied(&w.teams, own, Some(who))
+            && m.sees(w, who)
+    };
+    let mob = w.others_near(bounds).find(|s| {
+        s.id != own
+            && s.alive
+            && !s.invulnerable
+            && !s.playing_dead
+            && s.vehicle != Some(own)
+            && hits(Who::Mob(s.id), s.bounds)
+    });
+    if let Some(s) = mob {
+        return Some(Who::Mob(s.id));
+    }
+    w.selected_player()
+        .filter(|p| {
+            p.alive && !p.creative && !p.spectator && !p.hidden && hits(Who::Player, p.bounds)
+        })
+        .map(|_| Who::Player)
 }
 /// The body texture: the baby's, the adult's, or the zombie's variant.
 pub fn texture(m: &Mob) -> &'static str {
@@ -906,6 +935,54 @@ mod tests {
         // It turns to the target, which is straight ahead at +z (yaw 0): sin = 0, -cos = -1.
         assert!(x.abs() < 1e-3 && (z + 1.0).abs() < 1e-3, "{x} {z}");
         assert!(!events.iter().any(|e| matches!(e, MobEvent::Push { .. })));
+    }
+
+    /// `ChargeAttack.tick` hits the first living thing its box touches, not only
+    /// its target: a cow swum into on the way takes the hit and ends the charge.
+    #[test]
+    #[ignore = "daily"]
+    fn a_charge_hits_whatever_it_runs_into_first() {
+        let mob = |types: &crate::mobs::MobTypes, id: u32, kind: &str, z: f64| {
+            Mob::new(
+                id,
+                Arc::new(types.types[kind].clone()),
+                Vec3::new(0.5, 64.0, z),
+                0.0,
+            )
+        };
+        let items = crate::items::Items::empty();
+        let mut seen = Vec::new();
+        let ran = with_test_world(&[], |_, types| {
+            seen.push(mob(types, 2, "minecraft:cow", 1.0).seen(None, &items));
+            seen.push(mob(types, 3, "minecraft:pufferfish", 6.5).seen(None, &items));
+        });
+        if !ran {
+            return;
+        }
+        with_test_world(&seen, |w, types| {
+            let mut w = w.clone();
+            w.player = None;
+            let mut m = mob(types, 1, "minecraft:nautilus", 0.5);
+            m.ai.target = Some(Who::Mob(3));
+            let mut events = Vec::new();
+            Charge::new(0.6).tick(
+                &mut m,
+                &mut Cx {
+                    w: &w,
+                    level: &mut crate::health::TestLevel::new(1).level(),
+                    events: &mut events,
+                },
+            );
+            let hit: Vec<u32> = events
+                .iter()
+                .filter_map(|e| match e {
+                    MobEvent::AttackMob { target, .. } => Some(*target),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(hit, [2], "the cow in the way takes the hit");
+            assert_eq!(m.ai.target, None, "the charge is over");
+        });
     }
 
     /// A saddled nautilus with a rider looking south (`+z`), from the trip's
