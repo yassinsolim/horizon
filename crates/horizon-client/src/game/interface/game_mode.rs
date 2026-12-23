@@ -67,16 +67,6 @@ fn inventory_after_mode(screen: Screen, creative: bool, bare_inventory: bool) ->
     }
 }
 
-/// Vertical velocity upon entering spectator mode: clears the residual downward gravity
-/// velocity held while standing on solid ground so `no_physics` does not pull the player down.
-fn spectator_entry_velocity_y(on_ground: bool, velocity_y: f64) -> f64 {
-    if on_ground && velocity_y < 0.0 {
-        0.0
-    } else {
-        velocity_y
-    }
-}
-
 impl Game<'_> {
     /// `InventoryScreen.containerTick` and `CreativeModeInventoryScreen.containerTick`
     /// on a mode change: the inventory the player has open follows the mode.
@@ -191,11 +181,12 @@ impl Game<'_> {
             self.mining = None;
             self.stop_active_item_use();
             self.left = false;
-            // Dismount first so a mounted player's post-dismount ground state decides
-            // whether any residual downward velocity is cleared.
             self.dismount_for_spectator();
             if let Some(p) = self.player.as_mut() {
-                p.velocity.y = spectator_entry_velocity_y(p.ground.on_ground, p.velocity.y);
+                // `LocalPlayer.onGameModeChanged`: a new spectator's rise or fall ends at once.
+                if changed {
+                    p.velocity.y = 0.0;
+                }
                 p.flying = true;
                 p.spectator = true;
             }
@@ -768,11 +759,30 @@ mod tests {
         );
     }
 
+    /// `LocalPlayer.onGameModeChanged(SPECTATOR)` sets the y movement to 0 whether the player
+    /// falls or jumps, and leaves x and z.
     #[test]
-    fn entering_spectator_on_ground_clears_residual_gravity_velocity() {
-        assert_eq!(super::spectator_entry_velocity_y(true, -0.0784), 0.0);
-        assert_eq!(super::spectator_entry_velocity_y(true, 0.42), 0.42);
-        assert_eq!(super::spectator_entry_velocity_y(false, -0.35), -0.35);
+    #[ignore = "daily"]
+    fn switching_to_spectator_in_the_air_stops_the_rise_or_fall() {
+        use horizon_client::command::args::GameMode;
+        use horizon_core::geometry::Vec3;
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            for y in [0.42, -0.35] {
+                let mut player = horizon_client::motion::PlayerMotion::new(
+                    game.motion,
+                    Vec3::new(0.5, 80.0, 0.5),
+                )
+                .unwrap();
+                player.velocity = Vec3::new(0.1, y, -0.2);
+                game.player = Some(player);
+                game.set_mode(GameMode::Survival);
+                game.set_mode(GameMode::Spectator);
+                assert_eq!(
+                    game.player.as_ref().unwrap().velocity,
+                    Vec3::new(0.1, 0.0, -0.2)
+                );
+            }
+        });
     }
 
     #[test]
