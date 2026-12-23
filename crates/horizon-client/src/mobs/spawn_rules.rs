@@ -574,15 +574,7 @@ fn placement_predicate<L: SpawnLevel>(
             }
         }
         S::Slime => slime_rules(s, l, reason, random, x, y, z),
-        S::Stray => {
-            let mut sky = y + 1;
-            while name(l, x, sky, z) == "minecraft:powder_snow" {
-                sky += 1;
-            }
-            monster_rules(s, l, reason, random, x, y, z)
-                && (is_spawner(reason) || can_see_sky(l, x, sky - 1, z))
-        }
-        S::Frostbite => {
+        S::Stray | S::Frostbite => {
             // Monster.checkColdVariantSpawnRules: no sky test in the biomes
             // tagged `spawns_cold_variants_underground`; otherwise the powder
             // snow a surface mob may stand under must still see the sky.
@@ -1181,6 +1173,30 @@ mod mod_spawn_rule_tests {
         level.sky = 15;
         level.block = 0;
         assert!(!level.check("ruby:ghoul", Reason::Natural, on_grass));
+    }
+
+    /// `Monster.checkColdVariantSpawnRules` is the stray's predicate too
+    /// (`SpawnPlacements`): in a biome tagged `spawns_cold_variants_underground`
+    /// (the ice caves) a dark spot needs no sky; elsewhere it does.
+    #[test]
+    fn a_stray_needs_no_sky_in_a_cold_variant_underground_biome() {
+        let mut level = Flat::new(&[]);
+        level.sky = 0;
+        let stray = |level: &Flat| {
+            check_spawn_rules(
+                "minecraft:stray",
+                Species::Stray,
+                level,
+                Reason::Natural,
+                &mut LegacyRandom::new(7),
+                [0, 1, 0],
+            )
+        };
+        assert!(!stray(&level), "a cave of any other biome has no strays");
+        level
+            .biome_tags
+            .push("minecraft:spawns_cold_variants_underground");
+        assert!(stray(&level));
     }
 
     /// `mob_spawn_placement_check` still runs after the rule and is told its
