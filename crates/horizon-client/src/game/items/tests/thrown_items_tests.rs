@@ -305,3 +305,60 @@ fn a_thrown_wind_charge_sounds_at_the_throwers_feet() {
     );
     assert_eq!(thrown.source, mod_api::SoundSource::Neutral.index());
 }
+
+/// A recorder that keeps the swings the client makes for its recording.
+#[derive(Clone, Default)]
+struct SwingRecorder(Arc<std::sync::Mutex<Vec<play::SwingAnimation>>>);
+impl horizon_client::net::PacketRecorder for SwingRecorder {
+    fn is_active(&self) -> bool {
+        true
+    }
+    fn received(&self, _: &C, _: i32, _: &[u8]) {}
+    fn record_packet(&self, id: i32, payload: &[u8]) {
+        if let Ok(C::SwingAnimation(swing)) = C::decode(id, payload) {
+            self.0.lock().unwrap().push(swing);
+        }
+    }
+    fn status(&self) -> horizon_client::net::RecorderStatus {
+        horizon_client::net::RecorderStatus {
+            active: true,
+            path: Default::default(),
+            elapsed: std::time::Duration::ZERO,
+            packet_count: 0,
+            bytes_written: 0,
+            error: None,
+        }
+    }
+    fn stop(self: Box<Self>) -> std::io::Result<std::path::PathBuf> {
+        Ok(Default::default())
+    }
+}
+
+/// `LivingEntity.swing` sends the animation it was given, and the client that
+/// plays it back applies the swinger's haste (`getModifiedSwingDuration`): a
+/// recorded swing already shortened by haste would play back shortened twice.
+#[test]
+#[ignore = "daily"]
+fn a_recorded_swing_keeps_the_duration_haste_has_not_shortened() {
+    use horizon_client::first_person::{Hand, SwingAnimation};
+    with_remote_game(|game| {
+        let haste = horizon_client::brewing::effect("haste").unwrap().id;
+        game.potions
+            .effects
+            .add(horizon_client::effects::EffectInstance::new(haste, 200, 1));
+        let recorder = SwingRecorder::default();
+        let session = &game.remote.as_ref().unwrap().session;
+        session.start_recording(recorder.clone(), |_| {});
+        game.swing_hand(Hand::Off, SwingAnimation::DEFAULT);
+        assert_eq!(
+            game.swing.current.map(|s| s.duration_ticks),
+            Some(4),
+            "haste II takes two ticks off the swing on screen"
+        );
+        let swings = recorder.0.lock().unwrap().clone();
+        let [swing] = &swings[..] else {
+            panic!("one swing is recorded, not {}", swings.len());
+        };
+        assert_eq!((swing.hand, swing.kind, swing.duration), (1, 1, 6));
+    });
+}
