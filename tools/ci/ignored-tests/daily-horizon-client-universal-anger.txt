@@ -1,0 +1,4 @@
+# Neutral mobs under the universal_anger rule: the tests load prepared game resources.
+horizon-client game::piglins::tests::a_universal_anger_call_makes_a_zombified_piglin_forget_its_target lib daily resources
+horizon-client-lib mobs::neutral_anger::universal_anger_tests::a_polar_bear_names_whom_it_is_angry_at lib daily resources
+horizon-client-lib mobs::neutral_anger::universal_anger_tests::neutral_mobs_hit_by_a_player_fight_back_under_universal_anger lib daily resources

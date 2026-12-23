@@ -488,7 +488,7 @@ fn player_target_round_trips_through_the_mob_binding() {
             mobs::MobEvent::PiglinAlertTarget(mobs::undead::PiglinAlert {
                 mob: 14,
                 source: 13,
-                target: Who::Player,
+                target: Some(Who::Player),
             })
         };
         game.handle_mob_events(vec![alert()]).unwrap();

@@ -2,6 +2,7 @@
 //! (`anger_end_time`) beside Horizon's per-tick countdown (`Extra::anger`).
 
 use super::{Mob, Species, Who};
+use horizon_core::random::RandomSource;
 
 /// `NeutralMob.isAngryAt(player)` for a player it may attack (`canAttack`,
 /// `isValidPlayerTarget`): the player is its persistent anger target
@@ -107,6 +108,16 @@ pub fn stop(m: &mut Mob) {
     m.extra.anger_time = None;
     m.extra.angry_at = None;
     m.extra.angry_at_ref = None;
+}
+/// `NeutralMob.forgetCurrentTargetAndRefreshUniversalAnger` once the target is
+/// cleared: `stopBeingAngry`, then `startPersistentAngerTimer`
+/// (`TimeUtil.rangeOfSeconds(20, 39)`), so the mob is angry at nobody in
+/// particular (`isAngryAtAllPlayers`).
+pub fn refresh_universal(m: &mut Mob) {
+    // setLastHurtByMob(null) also stamps the time.
+    m.ai.forget_hurt_by(m.age as i32);
+    stop(m);
+    m.extra.anger = 400 + m.random.next_int_bound(381).unwrap_or(0);
 }
 /// One tick of a mob: a `NeutralMob`'s countdown resumes from its end time
 /// before, and the end time is settled after.
@@ -386,3 +397,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "universal_anger_tests.rs"]
+mod universal_anger_tests;
