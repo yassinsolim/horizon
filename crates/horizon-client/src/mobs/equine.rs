@@ -237,7 +237,9 @@ pub fn register(m: &mut Mob) {
     if species != Species::SkeletonHorse {
         g.add(0, Float);
         if species != Species::ZombieHorse {
-            g.add(1, MountPanic(Panic::new(1.2)));
+            // MountPanicGoal: `isMobControlled` is false for every horse that has
+            // it, so one with a rider who is not steering it panics too.
+            g.add(1, Panic::new(1.2));
         }
         g.add(3, Tempt::new(1.25, tempt, false));
     }
@@ -465,27 +467,6 @@ fn boost_factor(m: &mut Mob) -> f32 {
         return 1.0;
     }
     1.0 + 1.15 * (m.extra.counter as f32 / m.extra.counter2 as f32 * PI).msin()
-}
-/// `AbstractHorse.MountPanicGoal`: only without a rider.
-#[derive(Clone, Debug)]
-struct MountPanic(Panic);
-impl Goal for MountPanic {
-    goal_clone!();
-    fn flags(&self) -> u8 {
-        self.0.flags()
-    }
-    fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        m.rider.is_none() && self.0.can_use(m, cx)
-    }
-    fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        m.rider.is_none() && self.0.can_continue(m, cx)
-    }
-    fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
-        self.0.start(m, cx)
-    }
-    fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
-        self.0.stop(m, cx)
-    }
 }
 /// `ZombieHorse.isMobControlled`: a mob on its back keeps it from bolting.
 fn mob_controlled_rider(m: &Mob) -> bool {
@@ -781,7 +762,7 @@ pub fn play_step(
     let at = [m.position.x, m.position.y, m.position.z];
     let baby = m.is_baby();
     let can_gallop = !matches!(m.species(), Species::Donkey | Species::Mule);
-    if m.rider.is_some() && can_gallop {
+    if is_vehicle(m) && can_gallop {
         m.ai.steps.gallop += 1;
         let count = m.ai.steps.gallop;
         if count > 5 && count % 3 == 0 {
@@ -1019,7 +1000,7 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     // Grazing (canEatGrass: horses and donkeys alike):
     // `level.getBlockState(blockPosition().below())`, the block under the
     // feet block -- `floor(y) - 1`, not the block at `y - 0.5`.
-    if m.alive() && m.rider.is_none() {
+    if m.alive() && !is_vehicle(m) {
         let below = w.facts.get(w.world.block(
             m.position.x.floor() as i32,
             m.position.y.floor() as i32 - 1,

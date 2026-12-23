@@ -677,3 +677,115 @@ fn zombie_horse() -> Mob {
     m.on_ground = true;
     m
 }
+
+/// Runs `f` in a world with a floor of `block` at y = 0; `None` without the game data.
+fn on_floor<R>(block: &str, f: impl FnOnce(&MobWorld) -> R) -> Option<R> {
+    let mut out = None;
+    crate::mobs::world::with_built_test_world(
+        &[],
+        |world, registry| {
+            for cx in -1..=1 {
+                for cz in -1..=1 {
+                    world
+                        .chunks
+                        .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+                }
+            }
+            let floor = registry.default_state(block).unwrap();
+            for x in -16..32 {
+                for z in -16..32 {
+                    world.set(x, 0, z, floor).unwrap();
+                }
+            }
+        },
+        |w, _| out = Some(f(w)),
+    );
+    out
+}
+
+/// `AbstractHorse.playStepSound`: `isVehicle()` is a mob rider too, so the horse of a skeleton
+/// trap gallops under its skeleton.
+#[test]
+#[ignore = "daily"]
+fn a_horse_under_a_mob_steps_and_gallops_like_a_ridden_one() {
+    let steps = on_floor("minecraft:stone", |w| {
+        let mut m = horse(Species::SkeletonHorse);
+        m.position = Vec3::new(0.5, 1.0, 0.5);
+        m.extra.rider = Some(9);
+        let mut events = Vec::new();
+        for _ in 0..9 {
+            play_step(&mut m, w, [0, 0, 0], w.world.block(0, 0, 0), &mut events);
+        }
+        events
+            .iter()
+            .filter_map(|e| match e {
+                MobEvent::Sound(name, ..) => Some(*name),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    });
+    let Some(steps) = steps else {
+        return;
+    };
+    // Five wooden steps, then a gallop on the sixth and the ninth.
+    let mut expected = vec!["entity.horse.step_wood"; 5];
+    expected.extend(["entity.horse.gallop"; 2]);
+    assert_eq!(steps, expected);
+}
+
+/// `AbstractHorse.aiStep`: a horse only starts to graze with nobody on it (`!isVehicle()`).
+#[test]
+#[ignore = "daily"]
+fn a_horse_under_a_mob_does_not_graze() {
+    let grazes = |rider| {
+        on_floor("minecraft:grass_block", |w| {
+            let mut m = horse(Species::Horse);
+            m.position = Vec3::new(0.5, 1.0, 0.5);
+            m.extra.rider = rider;
+            let mut events = Vec::new();
+            (0..6000).any(|_| {
+                ai_step(&mut m, w, &mut events);
+                m.extra.flag
+            })
+        })
+    };
+    let Some(alone) = grazes(None) else {
+        return;
+    };
+    assert!(alone, "a horse on grass grazes sooner or later");
+    assert_eq!(grazes(Some(9)), Some(false));
+}
+
+/// `AbstractHorse.MountPanicGoal` only stays out while `isMobControlled()`, which a horse never
+/// is: hit under a player who has no saddle to steer it by, it bolts.
+#[test]
+#[ignore = "daily"]
+fn a_hurt_horse_panics_under_a_rider_who_cannot_steer() {
+    let panics = on_floor("minecraft:stone", |w| {
+        let mut m = horse(Species::Horse);
+        m.position = Vec3::new(0.5, 1.0, 0.5);
+        m.on_ground = true;
+        m.extra.tame = true;
+        m.rider = Some(Rider::default());
+        m.last_damage = Some((
+            Damage::of(crate::mobs::DamageKind::MobAttack),
+            i64::from(m.age),
+        ));
+        register(&mut m);
+        let mut lr = crate::health::TestLevel::new(0);
+        let mut events = Vec::new();
+        let mut cx = Cx {
+            w,
+            level: &mut lr.level(),
+            events: &mut events,
+        };
+        let mut goals = std::mem::take(&mut m.ai.goals);
+        goals.tick(&mut m, &mut cx);
+        m.ai.goals = goals;
+        m.ai.panicking && !m.ai.nav.is_done()
+    });
+    let Some(panics) = panics else {
+        return;
+    };
+    assert!(panics);
+}

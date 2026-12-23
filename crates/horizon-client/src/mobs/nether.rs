@@ -8,6 +8,7 @@ use super::{
         Cx, Goal, HurtByTarget, LOOK, LookAtPlayer, MOVE, NearestTarget, RandomLookAround, Stroll,
         goal_clone,
     },
+    trader::MoveTowardsRestriction,
 };
 use crate::projectiles::{Projectile, ProjectileKind};
 use horizon_core::geometry::trig::Mth;
@@ -22,10 +23,15 @@ fn triangle(m: &mut Mob, mode: f64, deviation: f64) -> f64 {
     mode + deviation * (m.random.next_double() - m.random.next_double())
 }
 
+/// `Blaze.registerGoals`.
 pub fn register_blaze(m: &mut Mob) {
     let g = &mut m.ai.goals;
     g.add(4, BlazeAttack::default());
-    g.add(7, Stroll::avoiding_water(1.0));
+    g.add(5, MoveTowardsRestriction::new(1.0));
+    // `new WaterAvoidingRandomStrollGoal(this, 1.0, 0.0F)`: always a spot on land.
+    let mut stroll = Stroll::avoiding_water(1.0);
+    stroll.water_avoiding = Some(0.0);
+    g.add(7, stroll);
     g.add(8, LookAtPlayer::new(8.0));
     g.add(8, RandomLookAround::default());
     m.ai.targets.add(1, HurtByTarget::new().alert());
@@ -445,3 +451,56 @@ pub fn ghast_anim(s: &State, p: &mut Poses) {
 #[cfg(test)]
 #[path = "nether_ghast_power_tests.rs"]
 mod nether_ghast_power_tests;
+#[cfg(test)]
+mod blaze_goal_tests {
+    use super::super::world::with_built_test_world;
+    use super::*;
+    use std::sync::Arc;
+
+    /// `Blaze.registerGoals`' `addGoal(5, new MoveTowardsRestrictionGoal(this, 1.0))`: a blaze
+    /// outside the home its save gives it (`home_pos`, `home_radius`) heads back; inside it does
+    /// not.
+    #[test]
+    #[ignore = "daily"]
+    fn a_blaze_outside_its_home_heads_back_to_it() {
+        let mut out = Vec::new();
+        let ran = with_built_test_world(
+            &[],
+            |world, registry| {
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                for cx in -1..=4 {
+                    for cz in -1..=0 {
+                        world
+                            .chunks
+                            .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+                    }
+                }
+                for x in -8..=70 {
+                    for z in -8..=8 {
+                        world.set(x, 63, z, stone).unwrap();
+                    }
+                }
+            },
+            |w, types| {
+                let kind = Arc::new(types.types["minecraft:blaze"].clone());
+                for x in [50.5, 5.5] {
+                    let mut m = Mob::new(1, kind.clone(), Vec3::new(x, 64.0, 0.5), 0.0);
+                    register_blaze(&mut m);
+                    m.on_ground = true;
+                    m.ai.home = Some(([0, 64, 0], 16));
+                    let mut test_level = crate::health::TestLevel::new(0);
+                    let mut events = Vec::new();
+                    let level = &mut test_level.level();
+                    crate::mobs::ai::tick(&mut m, w, level, &mut events);
+                    out.push(m.ai.nav.target_pos);
+                }
+            },
+        );
+        if !ran {
+            return;
+        }
+        let target = out[0].expect("a path home");
+        assert!((0..50).contains(&target[0]), "{target:?} leads home");
+        assert_eq!(out[1], None, "it is home already");
+    }
+}

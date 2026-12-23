@@ -474,6 +474,20 @@ fn a_shulker_that_boards_sits_lid_up() {
     assert!(!start_riding(&mut single, 2, 10));
 }
 
+/// `Strider.canAddPassenger`: `!isVehicle() && !isEyeInFluid(FluidTags.LAVA)`.
+#[test]
+fn a_strider_with_its_eyes_in_lava_takes_no_rider() {
+    let mut mobs: JoinList<_> = [of(1, Species::ZombifiedPiglin), of(2, Species::Strider)]
+        .into_iter()
+        .collect();
+    mobs[1].fluids.eye_in_lava = true;
+    assert!(!start_riding(&mut mobs, 1, 2));
+    assert_eq!(mobs[0].extra.mount, None);
+    mobs[1].fluids.eye_in_lava = false;
+    assert!(start_riding(&mut mobs, 1, 2));
+    assert_eq!(mobs[0].extra.mount, Some(2));
+}
+
 /// `Entity.setPose` on a mob getting off: a sitting cat that leaves its
 /// horse is standing afterwards (`stop_riding` with the pose the horse
 /// search fit), at the spot it was set down.

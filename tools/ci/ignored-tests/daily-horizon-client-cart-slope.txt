@@ -1,0 +1,2 @@
+# The experimental cart's rail collision context: the test loads prepared game resources.
+horizon-client game::minecarts::tests::an_experimental_cart_passes_the_block_its_slope_climbs_onto lib daily resources

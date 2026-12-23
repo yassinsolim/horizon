@@ -600,6 +600,27 @@ pub fn ensure_setup(m: &mut Mob, w: Option<&MobWorld<'_>>) {
         setup(m, baby, w);
     }
 }
+/// `HappyGhast.checkRestriction`: a free ghast with nobody on it takes the block it is in as its
+/// home when it has none, when the old one is `radius + 16` blocks away or more (a teleport can
+/// put it any distance away), or when its radius changed.
+fn check_restriction(m: &mut Mob) {
+    if m.extra.leash.is_some() || super::equine::is_vehicle(m) {
+        return;
+    }
+    let radius = restriction_radius(m);
+    let here = [
+        m.position.x.floor() as i32,
+        m.position.y.floor() as i32,
+        m.position.z.floor() as i32,
+    ];
+    let stays = m
+        .ai
+        .home
+        .is_some_and(|(home, r)| radius == r && super::goals::within_home(home, radius + 16, here));
+    if !stays {
+        m.ai.home = Some((here, radius));
+    }
+}
 /// `HappyGhast.aiStep`, `tick` and `checkRestriction`: the adult/baby
 /// setup at the age boundary, the home, face-the-motion and slow healing.
 pub fn ai_step(m: &mut Mob, w: &MobWorld) {
@@ -608,27 +629,7 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld) {
     if m.extra.scratch[1] > 0 {
         m.extra.scratch[1] -= 1;
     }
-    // checkRestriction.
-    if m.extra.leash.is_none() && m.rider.is_none() {
-        let radius = restriction_radius(m);
-        let here = [
-            m.position.x.floor() as i32,
-            m.position.y.floor() as i32,
-            m.position.z.floor() as i32,
-        ];
-        // !hasHome || !home.closerThan(blockPosition, radius + 16) || radius changed
-        let stale = match m.ai.home {
-            Some((h, r)) => {
-                (h[0] - here[0]).pow(2) + (h[1] - here[1]).pow(2) + (h[2] - here[2]).pow(2)
-                    >= (radius + 16).pow(2)
-                    || radius != r
-            }
-            None => true,
-        };
-        if stale {
-            m.ai.home = Some((here, radius));
-        }
-    }
+    check_restriction(m);
     // continuousHeal: a point every 30 seconds, every second in the clouds
     // (`isInClouds`) or in rain or snow (`Level.precipitationAt`).
     if m.alive() && m.death_time == 0 && m.health < m.attrs.max_health {
@@ -673,7 +674,7 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
     #[allow(clippy::approx_constant)]
     if p.has("goggles") {
         let g = p.get("goggles");
-        if m.rider.is_some() {
+        if super::equine::is_vehicle(m) {
             g[3] = 0.0;
             g[1] = 14.0;
         } else {
@@ -763,6 +764,81 @@ pub fn goggles(down: bool, m: &Mob) -> Option<MobEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ghast(position: Vec3) -> Mob {
+        let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
+        kind.species = crate::mobs::Species::HappyGhast;
+        Mob::new(1, std::sync::Arc::new(kind), position, 0.0)
+    }
+
+    /// `BlockPos.closerThan` squares doubles: a home stays below 80 blocks (64 + 16) and goes
+    /// from there on, however far the ghast was teleported.
+    #[test]
+    fn a_happy_ghast_moves_its_home_when_it_is_far_from_it() {
+        for (x, home) in [
+            (79, 0),
+            (80, 80),
+            // 50,000² is past `i32::MAX`, and 65,536² is 2³².
+            (50_000, 50_000),
+            (65_536, 65_536),
+            (-29_999_000, -29_999_000),
+        ] {
+            let mut m = ghast(Vec3::new(f64::from(x) + 0.5, 100.0, 0.5));
+            m.ai.home = Some(([0, 100, 0], 64));
+            check_restriction(&mut m);
+            assert_eq!(m.ai.home, Some(([home, 100, 0], 64)), "{x} blocks away");
+        }
+    }
+
+    /// `Entity.isVehicle` counts any passenger, a mob too.
+    #[test]
+    fn a_happy_ghast_carrying_a_mob_keeps_its_home() {
+        let mut m = ghast(Vec3::new(200.5, 100.0, 0.5));
+        m.ai.home = Some(([0, 100, 0], 64));
+        m.extra.rider = Some(7);
+        check_restriction(&mut m);
+        assert_eq!(m.ai.home, Some(([0, 100, 0], 64)));
+        m.extra.rider = None;
+        check_restriction(&mut m);
+        assert_eq!(m.ai.home, Some(([200, 100, 0], 64)));
+    }
+
+    /// `isRidden = entity.isVehicle()` in `HappyGhastRenderer` and `StriderRenderer`: a mob
+    /// aboard puts the goggles down and keeps the strider's body level.
+    #[test]
+    fn a_mob_passenger_poses_its_mount_as_ridden() {
+        let posed = |species, part: &str, rider| {
+            let model = crate::mobs::Part {
+                name: part.into(),
+                pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                polygons: Vec::new(),
+                children: Vec::new(),
+            };
+            let mut m = ghast(Vec3::new(0.5, 100.0, 0.5));
+            std::sync::Arc::make_mut(&mut m.kind).species = species;
+            m.extra.rider = rider;
+            m.head_pitch = 30.0;
+            let state = crate::mobs::anim::state(&m, 1.0);
+            let state = State {
+                x_rot: 30.0,
+                ..state
+            };
+            let mut p = Poses::new(&model);
+            if species == crate::mobs::Species::Strider {
+                crate::mobs::body_anim::anim(&m, &state, &mut p, &Default::default());
+            } else {
+                anim(&m, &state, &mut p);
+            }
+            let g = p.get(part);
+            (g[1], g[3])
+        };
+        let goggles = |rider| posed(crate::mobs::Species::HappyGhast, "goggles", rider);
+        assert_eq!(goggles(None).0, 9.0);
+        assert_eq!(goggles(Some(7)), (14.0, 0.0));
+        let body = |rider| posed(crate::mobs::Species::Strider, "body", rider).1;
+        assert_eq!(body(None), 30.0_f32.to_radians());
+        assert_eq!(body(Some(7)), 0.0);
+    }
 
     #[test]
     fn player_collision_matches_vanilla_top_and_still_timeout_rules() {

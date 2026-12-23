@@ -270,10 +270,12 @@ fn restriction_radius(m: &Mob) -> i32 {
         16
     }
 }
-/// `AbstractNautilus.checkRestriction`: a tame nautilus that is neither
-/// leashed nor ridden keeps its home where it is, within its radius.
+/// `AbstractNautilus.checkRestriction`: a tame nautilus that is not leashed
+/// and has nobody on it takes the block it is in as its home when it has none,
+/// when the old one is `radius + 8` blocks away or more (a teleport can put it
+/// any distance away), or when its radius changed.
 fn check_restriction(m: &mut Mob) {
-    if m.extra.leash.is_some() || m.rider.is_some() || !m.extra.tame {
+    if m.extra.leash.is_some() || super::equine::is_vehicle(m) || !m.extra.tame {
         return;
     }
     let radius = restriction_radius(m);
@@ -282,11 +284,10 @@ fn check_restriction(m: &mut Mob) {
         m.position.y.floor() as i32,
         m.position.z.floor() as i32,
     ];
-    let kept = m.ai.home.is_some_and(|(c, r)| {
-        let d = [c[0] - at[0], c[1] - at[1], c[2] - at[2]];
-        let sq = f64::from(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-        sq < f64::from(radius + 8).powi(2) && r == radius
-    });
+    let kept = m
+        .ai
+        .home
+        .is_some_and(|(home, r)| r == radius && super::goals::within_home(home, radius + 8, at));
     if !kept {
         m.ai.home = Some((at, radius));
     }
@@ -578,15 +579,12 @@ impl Goal for Charge {
         }
     }
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
-        let Some(who) = m.ai.target else { return };
-        let Some(t) = cx.w.target_info(who) else {
+        let Some(t) = m.ai.target.and_then(|who| cx.w.target_info(who)) else {
             return;
         };
         m.turn_to([t.position.x, t.eye_y, t.position.z], 360.0, 360.0);
         m.velocity = self.velocity;
-        if !m.bounds().intersects(t.bounds) {
-            return;
-        }
+        let Some(who) = charged(m, cx.w) else { return };
         // dealDamageToTarget and dealKnockBack (causeExtraKnockback along its facing).
         let from = [m.position.x, m.position.y, m.position.z];
         let amount = m.attrs.attack_damage;
@@ -634,6 +632,38 @@ impl Goal for Charge {
             m.ai.target = target;
         }
     }
+}
+/// `ChargeAttack.tick`'s `getEntities(body.getBoundingBox(), chargeTargeting, 1)`:
+/// whatever living thing the charge runs into first takes the hit, its target or
+/// not (`NautilusAi.ATTACK_TARGET_CONDITIONS`: `forCombat`, inside the border).
+/// Mobs go in snapshot order, then the player, as for a goat's ram; its own
+/// passenger is never hit. Armor stands, which vanilla would push, are not looked at.
+fn charged(m: &mut Mob, w: &MobWorld) -> Option<Who> {
+    use super::warden_brain::{allied, box_within_border};
+    let (own, bounds) = (m.id, m.bounds());
+    let mut hits = |who: Who, target: horizon_core::geometry::Aabb| {
+        target.intersects(bounds)
+            && box_within_border(w.border, target)
+            && !m.spares_target(w, who)
+            && !allied(&w.teams, own, Some(who))
+            && m.sees(w, who)
+    };
+    let mob = w.others_near(bounds).find(|s| {
+        s.id != own
+            && s.alive
+            && !s.invulnerable
+            && !s.playing_dead
+            && s.vehicle != Some(own)
+            && hits(Who::Mob(s.id), s.bounds)
+    });
+    if let Some(s) = mob {
+        return Some(Who::Mob(s.id));
+    }
+    w.selected_player()
+        .filter(|p| {
+            p.alive && !p.creative && !p.spectator && !p.hidden && hits(Who::Player, p.bounds)
+        })
+        .map(|_| Who::Player)
 }
 /// The body texture: the baby's, the adult's, or the zombie's variant.
 pub fn texture(m: &Mob) -> &'static str {
@@ -737,6 +767,33 @@ mod tests {
     use super::*;
     use crate::mobs::world::with_test_world;
     use std::sync::Arc;
+
+    /// `BlockPos.closerThan` squares doubles: a home stays below 40 blocks
+    /// (32 + 8) and goes from there on, however far the nautilus was
+    /// teleported. `Entity.isVehicle` counts any passenger, a mob too.
+    #[test]
+    fn a_tame_nautilus_moves_its_home_when_it_is_far_from_it() {
+        let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
+        kind.species = Species::Nautilus;
+        let kind = Arc::new(kind);
+        for (x, passenger, home) in [
+            (39, None, 0),
+            (40, None, 40),
+            // 50,000² is past `i32::MAX`, and 65,536² is 2³².
+            (50_000, None, 50_000),
+            (65_536, None, 65_536),
+            (-29_999_000, None, -29_999_000),
+            (200, Some(7), 0),
+        ] {
+            let at = Vec3::new(f64::from(x) + 0.5, 50.0, 0.5);
+            let mut m = Mob::new(1, kind.clone(), at, 0.0);
+            m.extra.tame = true;
+            m.extra.rider = passenger;
+            m.ai.home = Some(([0, 50, 0], 32));
+            check_restriction(&mut m);
+            assert_eq!(m.ai.home, Some(([home, 50, 0], 32)), "{x} {passenger:?}");
+        }
+    }
 
     #[test]
     fn saved_sitting_is_independent_of_owner_and_raw_nbt_for_both_species() {
@@ -878,6 +935,54 @@ mod tests {
         // It turns to the target, which is straight ahead at +z (yaw 0): sin = 0, -cos = -1.
         assert!(x.abs() < 1e-3 && (z + 1.0).abs() < 1e-3, "{x} {z}");
         assert!(!events.iter().any(|e| matches!(e, MobEvent::Push { .. })));
+    }
+
+    /// `ChargeAttack.tick` hits the first living thing its box touches, not only
+    /// its target: a cow swum into on the way takes the hit and ends the charge.
+    #[test]
+    #[ignore = "daily"]
+    fn a_charge_hits_whatever_it_runs_into_first() {
+        let mob = |types: &crate::mobs::MobTypes, id: u32, kind: &str, z: f64| {
+            Mob::new(
+                id,
+                Arc::new(types.types[kind].clone()),
+                Vec3::new(0.5, 64.0, z),
+                0.0,
+            )
+        };
+        let items = crate::items::Items::empty();
+        let mut seen = Vec::new();
+        let ran = with_test_world(&[], |_, types| {
+            seen.push(mob(types, 2, "minecraft:cow", 1.0).seen(None, &items));
+            seen.push(mob(types, 3, "minecraft:pufferfish", 6.5).seen(None, &items));
+        });
+        if !ran {
+            return;
+        }
+        with_test_world(&seen, |w, types| {
+            let mut w = w.clone();
+            w.player = None;
+            let mut m = mob(types, 1, "minecraft:nautilus", 0.5);
+            m.ai.target = Some(Who::Mob(3));
+            let mut events = Vec::new();
+            Charge::new(0.6).tick(
+                &mut m,
+                &mut Cx {
+                    w: &w,
+                    level: &mut crate::health::TestLevel::new(1).level(),
+                    events: &mut events,
+                },
+            );
+            let hit: Vec<u32> = events
+                .iter()
+                .filter_map(|e| match e {
+                    MobEvent::AttackMob { target, .. } => Some(*target),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(hit, [2], "the cow in the way takes the hit");
+            assert_eq!(m.ai.target, None, "the charge is over");
+        });
     }
 
     /// A saddled nautilus with a rider looking south (`+z`), from the trip's

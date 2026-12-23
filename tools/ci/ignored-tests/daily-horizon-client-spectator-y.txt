@@ -1,2 +1,3 @@
-# horizon-rust/horizon#19797: the spectator game-mode switch test loads prepared game resources.
+# horizon-rust/horizon#19797: the spectator game-mode switch tests load prepared game resources.
+horizon-client game::game_mode::tests::switching_to_spectator_in_the_air_stops_the_rise_or_fall lib daily resources
 horizon-client game::game_mode::tests::switching_to_spectator_on_ground_preserves_y_position lib daily resources
