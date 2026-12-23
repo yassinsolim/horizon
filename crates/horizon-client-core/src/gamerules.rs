@@ -37,6 +37,11 @@ pub struct Rule {
     pub max: i32,
 }
 impl Rule {
+    /// `GameRule.id`: the registry id, without the default namespace
+    /// (`Identifier.toShortString`).
+    pub fn id(&self) -> &str {
+        self.name.strip_prefix("minecraft:").unwrap_or(&self.name)
+    }
     fn matches(&self, id: &str) -> bool {
         self.name == id || (!id.contains(':') && self.name.strip_prefix("minecraft:") == Some(id))
     }
@@ -685,6 +690,16 @@ mod tests {
             min: 0,
             max: 64,
         }
+    }
+
+    #[test]
+    fn a_rules_id_leaves_out_only_the_default_namespace() {
+        let registry = RuleRegistry::vanilla();
+        assert_eq!(
+            registry.rule("minecraft:keep_inventory").unwrap().id(),
+            "keep_inventory"
+        );
+        assert_eq!(int_rule(8).id(), "example:cap");
     }
 
     #[test]
