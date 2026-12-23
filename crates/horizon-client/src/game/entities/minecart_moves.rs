@@ -1,10 +1,44 @@
 //! The cart's `Entity.move` — `AbstractMinecart.move`'s own tick move through
 //! the move gate (arismoko/horizon#2414) — in its own module so `minecarts.rs` keeps its size.
 use super::Game;
-use super::minecarts::{CartKind, Minecart};
+use super::minecarts::{CartKind, Minecart, Shape};
 use horizon_client::collisions::SceneCollisions;
-use horizon_core::geometry::Vec3;
+use horizon_core::geometry::{Aabb, Vec3};
+use horizon_core::position::BlockPos;
+use horizon_world::collision_exclusions::Excluding;
+
+/// `MinecartCollisionContext.setupContext`: the blocks a cart on the rail at `rail` passes
+/// through, the one under the rail and the one a slope climbs onto (a flat rail names the first
+/// one twice).
+fn blocks_a_cart_ignores(rail: BlockPos, shape: Shape) -> [Aabb; 2] {
+    let under = rail.offset(0, -1, 0);
+    let ahead = match shape {
+        Shape::AscendingEast => rail.offset(1, 0, 0),
+        Shape::AscendingWest => rail.offset(-1, 0, 0),
+        Shape::AscendingNorth => rail.offset(0, 0, -1),
+        Shape::AscendingSouth => rail.offset(0, 0, 1),
+        _ => under,
+    };
+    [Aabb::block(under), Aabb::block(ahead)]
+}
+
 impl Game<'_> {
+    /// `CollisionContext.of` a cart at `position`: with the experimental movement on a rail, the
+    /// blocks a `MinecartCollisionContext` leaves out.
+    fn cart_ignored_blocks(&self, position: Vec3) -> Option<[Aabb; 2]> {
+        if !self.minecart_improvements() {
+            return None;
+        }
+        // `getCurrentBlockPosOrRailBelow`: the rail just below first.
+        let (x, z) = (position.x.floor() as i32, position.z.floor() as i32);
+        let below = (position.y - 0.1 - f64::from(1.0e-5_f32)).floor() as i32;
+        [below, position.y.floor() as i32]
+            .into_iter()
+            .find_map(|y| {
+                let rail = self.rail(None, x, y, z)?;
+                Some(blocks_a_cart_ignores(BlockPos::new(x, y, z), rail.shape))
+            })
+    }
     /// `AbstractMinecart.move`: the experimental movement rides on
     /// `NewMinecartBehavior.pushAndPickupEntities` after the move, and
     /// when that picks a rider up without pushing anything the remainder
@@ -48,11 +82,12 @@ impl Game<'_> {
             c.stuck = Vec3::ZERO;
             c.velocity = Vec3::ZERO;
         }
-        let scene = SceneCollisions {
+        let mut scene = SceneCollisions {
             world: &self.world,
             binding: self.collision,
             subject: None,
         };
+        let ignored = self.cart_ignored_blocks(c.position);
         // A zero move stays zero whatever surrounds it (`Entity.collide`, and the
         // step-up needs a blocked horizontal move): a cart standing on its rails,
         // as most do, gathers no entity boxes.
@@ -62,7 +97,10 @@ impl Game<'_> {
             self.cart_entity_collisions(c)
         };
         let mut scene = horizon_client::collisions::EntityCollisions {
-            blocks: scene,
+            blocks: Excluding {
+                world: &mut scene,
+                boxes: ignored.as_slice().as_flattened(),
+            },
             entities: &entities,
             border: Some((self.border.geometry(), [c.position.x, c.position.z])),
         };
@@ -89,15 +127,23 @@ impl Game<'_> {
                 || self.loop_context.side() == horizon_world::native_load_context::LoopSide::Server
             {
                 c.on_ground = delta.y < 0.0 && moved.y > delta.y;
-                horizon_client::entities::check_body_support(
-                    &mut scene.blocks,
-                    c.position,
-                    c.bounds(),
-                    c.on_ground,
-                    Some(moved),
-                    None,
-                    &mut c.support,
-                );
+                let ignored = self.cart_ignored_blocks(c.position);
+                let mut blocks = Excluding {
+                    world: &mut *scene.blocks.world,
+                    boxes: ignored.as_slice().as_flattened(),
+                };
+                let position = c.position;
+                let _ = c
+                    .support
+                    .check_support(c.on_ground, c.bounds(), Some(moved), |foot| {
+                        horizon_world::ground_support::find_supporting_block(
+                            &mut blocks,
+                            SceneCollisions::subject_context(None, position.y),
+                            position,
+                            foot,
+                            1_000_000,
+                        )
+                    });
             }
             // Entity.restituteMovementAfterCollisions: Mth.equal uses a
             // 1e-5 tolerance on x/z (exact on y), so a tiny clip is not a

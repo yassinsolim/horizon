@@ -55,6 +55,64 @@ fn a_furnace_cart_is_capped_at_half_the_rule_speed_under_the_new_physics() {
     });
 }
 
+/// `MinecartCollisionContext`: a cart with the experimental movement goes through the block its
+/// slope climbs onto, up and down, and through the block under its rail; the old movement gives
+/// a cart the plain collision context, which stops at them.
+#[test]
+#[ignore = "daily"]
+fn an_experimental_cart_passes_the_block_its_slope_climbs_onto() {
+    super::super::native_entity_refs::tests::with_game(|game| {
+        game.world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+        );
+        let registry = game.pack.assets.registry;
+        let stone = registry.default_state("minecraft:stone").unwrap();
+        let flat = registry.default_state("minecraft:rail").unwrap();
+        let mut slope = registry.state(flat).unwrap().clone();
+        slope
+            .properties
+            .insert("shape".into(), "ascending_east".into());
+        let slope = registry.id(&slope).unwrap();
+        game.world.set(5, 63, 8, stone).unwrap();
+        game.world.set(5, 64, 8, slope).unwrap();
+        game.world.set(6, 64, 8, stone).unwrap();
+        let moved = |game: &mut Game<'_>, from: Vec3, delta: Vec3| {
+            let mut cart = Minecart::new(1, CartKind::Rideable, from);
+            game.move_cart(&mut cart, delta);
+            (cart.position.subtract(from), cart.horizontal_collision)
+        };
+        let near = |a: Vec3, b: Vec3| a.subtract(b).length_squared() < 1.0e-12;
+        let bottom = Vec3::new(5.5, 64.5, 8.5);
+        let top = Vec3::new(5.9, 65.0, 8.5);
+        let up = Vec3::new(0.4, 0.4, 0.0);
+        let down = Vec3::new(-0.4, -0.4, 0.0);
+
+        // The box is 0.98 wide: 0.01 from the stone, and on top of it from the other end.
+        let (step, blocked) = moved(game, bottom, up);
+        assert!(near(step, Vec3::new(0.01, 0.4, 0.0)) && blocked, "{step:?}");
+        let (step, _) = moved(game, top, down);
+        assert!(near(step, Vec3::new(-0.4, 0.0, 0.0)), "{step:?}");
+
+        let mut features = game.level.enabled_features.to_vec();
+        features.push("minecraft:minecart_improvements".into());
+        game.level.enabled_features = features.into();
+        game.ui.rules =
+            horizon_client::gamerules::GameRules::with_features(&game.level.enabled_features);
+        for (from, delta) in [
+            (bottom, up),
+            (top, down),
+            (bottom, Vec3::new(0.0, -0.75, 0.0)),
+        ] {
+            let (step, blocked) = moved(game, from, delta);
+            assert!(near(step, delta) && !blocked, "{from:?}: {step:?}");
+        }
+        // Off the rail the same stone is solid.
+        let (step, blocked) = moved(game, Vec3::new(5.5, 64.2, 9.4), Vec3::new(0.4, 0.0, 0.0));
+        assert!(near(step, Vec3::new(0.01, 0.0, 0.0)) && blocked, "{step:?}");
+    });
+}
+
 /// `NewMinecartBehavior.calculateHaltTrackSpeed` uses a strict length
 /// threshold. The first pair rounds to 0.03 with hypot but one ulp below
 /// that with the sum of squares.
