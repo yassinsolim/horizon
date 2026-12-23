@@ -492,6 +492,21 @@ impl Game<'_> {
 
     /// A container click on the guest's trading window.
     pub(super) fn lan_merchant_click(&mut self, conn: u32, p: &play::ContainerClick) -> bool {
+        // `ServerGamePacketListenerImpl.handleContainerClick`: a spectator's or a
+        // dead player's click changes nothing and gets the menu sent back.
+        if self.lan.as_ref().is_some_and(|host| {
+            host.hub
+                .guest(conn)
+                .is_some_and(|g| g.spectator() || g.dead || g.health <= 0.0)
+                && host
+                    .play
+                    .get(&conn)
+                    .and_then(|play| play.merchant.as_ref())
+                    .is_some_and(|menu| menu.window == p.container)
+        }) {
+            self.lan_resync_merchant(conn);
+            return true;
+        }
         if p.slot == 2
             && self
                 .lan
@@ -1533,6 +1548,53 @@ mod tests {
                 ]
             );
         });
+    }
+
+    /// `ServerGamePacketListenerImpl.handleContainerClick`: a spectator, or a
+    /// player who died with the menu open, can't take the trade's result.
+    #[test]
+    #[ignore = "daily"]
+    fn a_spectators_or_a_dead_players_click_does_not_trade() {
+        for (game_mode, dead, trades) in [(3, false, 0), (0, true, 0), (0, false, 1)] {
+            with_game(|game| {
+                let _ = open_trade(game, 1);
+                let click = |game: &mut Game<'_>, slot| {
+                    let merchant = game.lan.as_ref().unwrap().play[&12].merchant.as_ref();
+                    let container = merchant.unwrap().window;
+                    let click = play::ContainerClick {
+                        container,
+                        state: 0,
+                        slot,
+                        button: 0,
+                        input: 0,
+                        changed: Vec::new(),
+                        carried: None,
+                    };
+                    assert!(game.lan_merchant_click(12, &click));
+                };
+                let guests = &mut game.lan.as_mut().unwrap().hub.guests;
+                guests.update(0, |g| {
+                    g.carried = Some(ItemStack::new("minecraft:wheat", 64));
+                });
+                click(game, 0);
+                let play = &game.lan.as_ref().unwrap().play[&12];
+                let gm = play.merchant.as_ref().unwrap();
+                assert!(gm.slots[2].is_some(), "the payment is enough");
+                let before = gm.merchant.session.offers[0].uses;
+                game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                    g.game_mode = game_mode;
+                    g.dead = dead;
+                });
+                click(game, 2);
+                let play = &game.lan.as_ref().unwrap().play[&12];
+                let gm = play.merchant.as_ref().unwrap();
+                assert_eq!(
+                    gm.merchant.session.offers[0].uses - before,
+                    trades,
+                    "game mode {game_mode}, dead {dead}"
+                );
+            });
+        }
     }
 
     /// A held payment stays in the dead trader's custody through the close, as

@@ -1063,7 +1063,16 @@ impl GameLevel<'_> {
                             self.jukebox_stopped(pos, old);
                             neighbour_updates += 1;
                         }
-                        let at = removal::jukebox_pop_position(&mut self.world.random, pos);
+                        let playlist = self
+                            .registry
+                            .state(old)
+                            .and_then(|s| s.properties.get("playlist_mode"))
+                            .is_some_and(|v| v == "true");
+                        let at = if playlist {
+                            removal::jukebox_playlist_pop_position(pos)
+                        } else {
+                            removal::jukebox_pop_position(&mut self.world.random, pos)
+                        };
                         self.spill.spawns.push(Spawn {
                             mint_at: None,
                             random: None,
@@ -1567,6 +1576,49 @@ mod tests {
             event.experience += 2;
             mod_api::Flow::Continue
         }
+    }
+
+    /// `JukeboxBlockEntity.popOutTheItem` with a container on top
+    /// (`isInPlaylistMode`): the record appears above that container, not inside
+    /// it, and the level random isn't drawn from.
+    #[test]
+    #[ignore = "daily"]
+    fn a_broken_playlist_jukebox_drops_its_record_above_the_container() {
+        use horizon_client::containers::Jukebox;
+        use horizon_core::random::{LegacyRandom, LevelRandom};
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            let registry = game.pack.assets.registry;
+            let mut state = registry
+                .state(registry.default_state("minecraft:jukebox").unwrap())
+                .unwrap()
+                .clone();
+            for (key, value) in [("has_record", "true"), ("playlist_mode", "true")] {
+                state.properties.insert(key.into(), value.into());
+            }
+            let jukebox = registry.resolve(&state).unwrap();
+            let pos = BlockPos::new(1, 64, 2);
+            let entity = Jukebox {
+                items: [Some(ItemStack::new("minecraft:music_disc_cat", 1))],
+                ..Default::default()
+            };
+            game.world
+                .block_entities
+                .insert((pos.x, pos.y, pos.z), BlockEntity::Jukebox(entity));
+            game.world.random = LevelRandom::for_level(LegacyRandom::new(7));
+            let at: Vec<[f64; 3]> = game.with_level(|_, level, _| {
+                level.spill.spawns.clear();
+                level.remove_entity(pos, jukebox, true);
+                level.spill.spawns.iter().map(|s| s.pos).collect()
+            });
+            assert_eq!(at, [[1.5, 64.0 + f64::from(2.2_f32), 2.5]]);
+            let mut untouched = LevelRandom::for_level(LegacyRandom::new(7));
+            assert_eq!(game.world.random.next_int(), untouched.next_int());
+        });
     }
 
     /// `Block.dropResources` builds its item entities (and samples the experience) before

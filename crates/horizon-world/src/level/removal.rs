@@ -130,6 +130,16 @@ pub fn jukebox_pop_position<R: RandomSource>(random: &mut R, pos: BlockPos) -> [
     ]
 }
 
+/// `JukeboxBlockEntity.popOutTheItem` in playlist mode: `Vec3.atBottomCenterOf(pos)
+/// .add(0.0, 2.2F, 0.0)`, above the container on top, without a random draw.
+pub fn jukebox_playlist_pop_position(pos: BlockPos) -> [f64; 3] {
+    [
+        f64::from(pos.x) + 0.5,
+        f64::from(pos.y) + f64::from(2.2f32),
+        f64::from(pos.z) + 0.5,
+    ]
+}
+
 /// `LecternBlockEntity.preRemoveSideEffects`: the book a quarter block
 /// towards the lectern's facing, one block up (`step` is the facing's x and z).
 pub fn lectern_book_position(pos: BlockPos, step: [i32; 2]) -> [f64; 3] {
