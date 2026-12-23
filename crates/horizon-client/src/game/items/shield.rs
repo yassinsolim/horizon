@@ -299,17 +299,28 @@ impl Game<'_> {
                 .find(|m| m.id == id)
                 .is_some_and(|m| horizon_client::mobs::ravager::blocked(m, &mut events));
             if !roaring && let Some(p) = self.player.as_mut() {
-                let (xd, zd) = (p.position.x - mx, p.position.z - mz);
                 let push = if stunned {
-                    // Entity.push(entity): apart by 0.05 per block of overlap.
-                    let d = (xd * xd + zd * zd).sqrt().max(0.01);
-                    let k = (1.0 / d).min(1.0) * 0.05;
-                    horizon_core::geometry::Vec3::new(xd / d * k, 0.0, zd / d * k)
+                    // `defender.push(this)`: Entity.push moves both apart.
+                    let at = horizon_core::geometry::Vec3::new(mx, p.position.y, mz);
+                    super::boat_passengers::push_impulse(at, p.position)
                 } else {
+                    let (xd, zd) = (p.position.x - mx, p.position.z - mz);
                     let dd = (xd * xd + zd * zd).max(0.001);
-                    horizon_core::geometry::Vec3::new(xd / dd * 4.0, 0.2, zd / dd * 4.0)
+                    Some(horizon_core::geometry::Vec3::new(
+                        xd / dd * 4.0,
+                        0.2,
+                        zd / dd * 4.0,
+                    ))
                 };
-                p.velocity = p.velocity.add_vector(push);
+                if let Some(push) = push {
+                    p.velocity = p.velocity.add_vector(push);
+                    if stunned
+                        && let Some(m) = self.mobs.iter_mut().find(|m| m.id == id)
+                        && super::boat_passengers::moved_by_push(m)
+                    {
+                        m.velocity = m.velocity.add_vector(push.scale(-1.0));
+                    }
+                }
             }
             let _ = self.handle_mob_events(events);
             return;
@@ -409,6 +420,80 @@ mod durability_tests {
     use super::*;
     use horizon_client::motion::PlayerMotion;
     use horizon_core::geometry::Vec3;
+
+    /// `Ravager.blockedByItem` for a stun: `defender.push(this)`, so
+    /// `Entity.push` moves both by 0.05 along the offset over the larger axis,
+    /// less when they stand closer than a block.
+    #[test]
+    #[ignore = "daily"]
+    fn a_stunned_ravager_and_its_blocker_are_pushed_apart() {
+        let k = f64::from(0.05_f32);
+        // Where the player stands from the ravager, and its push.
+        for (offset, expected) in [
+            ([2.0, 0.0], [k, 0.0]),
+            ([2.0, -2.0], [k, -k]),
+            ([0.25, 0.0], [0.5 * k, 0.0]),
+        ] {
+            super::super::native_entity_refs::tests::with_game(|game| {
+                let kind = game
+                    .res
+                    .mob_types()
+                    .get("minecraft:ravager")
+                    .unwrap()
+                    .clone();
+                let at = Vec3::new(0.5, 64.0, 0.5);
+                game.mobs
+                    .push(horizon_client::mobs::Mob::new(77, kind, at, 0.0));
+                let stands = Vec3::new(at.x + offset[0], 64.0, at.z + offset[1]);
+                // Half of the blocks fling the player instead of stunning.
+                for _ in 0..64 {
+                    game.player = Some(PlayerMotion::new(game.motion, stands).unwrap());
+                    game.player.as_mut().unwrap().velocity = Vec3::ZERO;
+                    game.mobs[0].velocity = Vec3::ZERO;
+                    game.offhand = Some(ItemStack::new("minecraft:shield", 1));
+                    game.using = Some((OFFHAND_SLOT, 20));
+                    game.after_block(
+                        BlockOutcome {
+                            blocking_item_used: true,
+                            hurt: false,
+                            blocked: 4.0,
+                            shield_damage: 0,
+                            fully_blocked: true,
+                            sound: false,
+                            knockback: false,
+                            canceled: false,
+                            dealt: 0.0,
+                            shoulders_to_remove: false,
+                        },
+                        (Some(77), false),
+                        HurtSource {
+                            damage_type: "minecraft:mob_attack",
+                            causing: 77,
+                            direct: 77,
+                            position: None,
+                        },
+                        &horizon_client::health::NO_ATTACK,
+                    );
+                    if game.mobs[0].extra.counter2 == 40 {
+                        break;
+                    }
+                }
+                assert_eq!(game.mobs[0].extra.counter2, 40, "never stunned");
+                let (player, ravager) = (
+                    game.player.as_ref().unwrap().velocity,
+                    game.mobs[0].velocity,
+                );
+                for (got, want) in [
+                    (player.x, expected[0]),
+                    (player.z, expected[1]),
+                    (ravager.x, -expected[0]),
+                    (ravager.z, -expected[1]),
+                ] {
+                    assert!((got - want).abs() < 1e-9, "{offset:?}: {got} for {want}");
+                }
+            });
+        }
+    }
 
     #[test]
     #[ignore = "daily"]

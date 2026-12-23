@@ -6,7 +6,7 @@
 use super::level_sounds::LevelSound;
 use super::{Game, commands::Target, minecarts::CartHit};
 use horizon_client::{
-    arrows::{Pickup, back_off, clip_block_hit},
+    arrows::{CanHarmPlayer, Pickup, back_off, clip_block_hit},
     collisions::SceneCollisions,
     enchant::EffectContext,
     items::ItemStack,
@@ -35,6 +35,8 @@ struct Catcher {
     /// The guest's entity id (unused for this game's player).
     id: i32,
     feet: Vec3,
+    /// `Player.aiStep`'s pickup area: a trident touching it is picked up.
+    reach: Aabb,
     eye: Vec3,
     /// `Player.aiStep` touches things only while alive and not a spectator.
     touches: bool,
@@ -490,9 +492,9 @@ impl Game<'_> {
             .find_entity(id as i32, |_| true)
             .map(|g| g.conn)
     }
-    /// `ThrownTrident.onHitEntity` on the guest `conn`: the hurt runs as them and
-    /// `ServerPlayer.hurtServer` refuses it when the `pvp` game rule or their
-    /// teams forbid it (`canHarmPlayer`); the trident bounces off either way.
+    /// `ThrownTrident.onHitEntity` on the guest `conn`: the hurt runs as them.
+    /// `AbstractArrow.canHitEntity` lets the trident past a player its owner may
+    /// not harm before this; `ServerPlayer.hurtServer` asks once more.
     fn trident_hits_guest(
         &mut self,
         t: &ThrownTrident,
@@ -548,12 +550,14 @@ impl Game<'_> {
     /// tridents belong to guests.
     fn trident_catchers(&self) -> Vec<Catcher> {
         let mut out = Vec::new();
-        if let Some(eye) = self.eye_position() {
-            let feet = self.player.as_ref().map_or(Vec3::ZERO, |p| p.position);
+        if let Some(eye) = self.eye_position()
+            && let Some(p) = self.player.as_ref()
+        {
             out.push(Catcher {
                 guest: None,
                 id: 0,
-                feet,
+                feet: p.position,
+                reach: self.pickup_area(p),
                 eye: Vec3::new(eye[0], eye[1], eye[2]),
                 touches: true,
                 creative: self.creative,
@@ -561,12 +565,24 @@ impl Game<'_> {
             });
         }
         if let Some(host) = self.lan.as_ref() {
-            for g in host.hub.guests.iter().filter(|g| host.hub.here(g)) {
+            for (gi, g) in host.hub.guests.iter().enumerate() {
+                if !host.hub.here(g) {
+                    continue;
+                }
                 let [x, y, z] = g.position;
+                let vehicle = g.vehicle.and_then(|v| self.guest_target_box(gi, v as i32));
+                let reach = match vehicle {
+                    Some(vehicle) => g
+                        .bounds()
+                        .union_bounds(vehicle)
+                        .inflate(Vec3::new(1.0, 0.0, 1.0)),
+                    None => g.bounds().inflate(Vec3::new(1.0, 0.5, 1.0)),
+                };
                 out.push(Catcher {
                     guest: Some(g.conn),
                     id: g.entity_id,
                     feet: Vec3::new(x, y, z),
+                    reach,
                     eye: Vec3::new(x, y + g.eye_height(), z),
                     touches: !g.dead && !g.spectator(),
                     creative: g.creative(),
@@ -913,24 +929,44 @@ impl Game<'_> {
                 // nothing to 0.3 over its first ticks.
                 let margin = f64::from(((t.age as i32 - 2) as f32 / 20.0).clamp(0.0, 0.3));
                 let grow = Vec3::new(margin, margin, margin);
+                // `Projectile.canHitEntity`: until it has left its owner, it
+                // passes everything in the owner's vehicle tree.
+                let owner_node = owner_who.filter(|_| !t.left_owner).map(|who| {
+                    let vehicle = self.thrown_ridden(Some(who), &[]).1;
+                    match who {
+                        Who::Player => (self.own_entity_id() as u32, vehicle),
+                        Who::Mob(id) => {
+                            let mount = self.mobs.iter().find(|m| m.id == id);
+                            (id, vehicle.or_else(|| mount.and_then(|m| m.extra.mount)))
+                        }
+                    }
+                });
+                let passes = |id: u32, mount: Option<u32>| {
+                    owner_node.is_some_and(|owner| {
+                        super::spear::shares_root_vehicle(&self.mobs, owner, (id, mount))
+                    })
+                };
                 if !t.dealt_damage {
                     for m in self.mobs.iter().filter(|m| m.alive()) {
-                        if let Some(d) =
-                            segment_box(from, clipped, m.bounds().inflate(grow))
+                        if let Some(d) = segment_box(from, clipped, m.bounds().inflate(grow))
                             && hit_mob.is_none_or(|(_, best)| d < best)
+                            && !passes(m.id, m.extra.mount)
                         {
                             hit_mob = Some((m.id, d));
                         }
                     }
                 }
                 // The other players of a served world are targets too (their own
-                // trident passes its thrower).
+                // trident passes its thrower). `AbstractArrow.canHitEntity`: not
+                // one the thrower may not harm.
                 if !t.dealt_damage {
                     for (who, b) in self.lan_projectile_targets() {
                         if let Who::Mob(id) = who
                             && self
                                 .trident_guest_conn(id)
                                 .is_some_and(|c| Some(c) != t.guest)
+                            && self.can_harm_player(owner_who, who)
+                            && !passes(id, self.thrown_ridden(Some(who), &[]).1)
                             && let Some(d) = segment_box(from, clipped, b.inflate(grow))
                             && hit_mob.is_none_or(|(_, best)| d < best)
                         {
@@ -955,6 +991,7 @@ impl Game<'_> {
                         if let Who::Mob(id) = who
                             && let Some(d) = segment_box(from, clipped, b.inflate(grow))
                             && hit_mob.is_none_or(|(_, best)| d < best)
+                            && !passes(id, None)
                         {
                             hit_mob = Some((id, d));
                         }
@@ -1249,22 +1286,31 @@ impl Game<'_> {
                             t.guest,
                             [t.position.x, t.position.y, t.position.z],
                         );
-                        // `ThrownTrident.onHitEntity`: `playSound(TRIDENT_HIT, 1, 1)`
-                        // on the trident's NEUTRAL source.
-                        self.audio.play_on(
-                            SoundSource::Neutral.index(),
-                            "minecraft:item.trident.hit",
-                            Some([t.position.x, t.position.y, t.position.z]),
-                            1.0,
-                            1.0,
-                        );
-                        // ProjectileDeflection.REVERSE (half, reversed) scaled by
-                        // (0.02, 0.2, 0.02).
-                        t.velocity = Vec3::new(
-                            t.velocity.x * (-0.02 * 0.5),
-                            t.velocity.y * (-0.2 * 0.5),
-                            t.velocity.z * (-0.02 * 0.5),
-                        );
+                        // `Enderman.projectileReceivesSideEffectsOnHit`: one that
+                        // wasn't hurt teleported off, so the trident flies on.
+                        let dodged = hurt_at.is_none()
+                            && self
+                                .mobs
+                                .iter()
+                                .any(|m| m.id == id && m.species() == Species::Enderman);
+                        if !dodged {
+                            // `ThrownTrident.onHitEntity`: `playSound(TRIDENT_HIT, 1, 1)`
+                            // on the trident's NEUTRAL source.
+                            self.audio.play_on(
+                                SoundSource::Neutral.index(),
+                                "minecraft:item.trident.hit",
+                                Some([t.position.x, t.position.y, t.position.z]),
+                                1.0,
+                                1.0,
+                            );
+                            // ProjectileDeflection.REVERSE (half, reversed) scaled by
+                            // (0.02, 0.2, 0.02).
+                            t.velocity = Vec3::new(
+                                t.velocity.x * (-0.02 * 0.5),
+                                t.velocity.y * (-0.2 * 0.5),
+                                t.velocity.z * (-0.02 * 0.5),
+                            );
+                        }
                     }
                 } else {
                     // AbstractArrow.tick: the movement clip above
@@ -1391,13 +1437,15 @@ impl Game<'_> {
             // once the owner is not in this level (`getOwner() == null`), and
             // not while `AbstractArrow.shakeTime` still runs.
             if (t.in_ground || t.no_physics) && t.shake <= 0 {
+                // `Player.touch` for what `getEntities` finds in the pickup area.
+                let own = Aabb::new(
+                    t.position.add_vector(Vec3::new(-HALF, 0.0, -HALF)),
+                    t.position.add_vector(Vec3::new(HALF, 0.5, HALF)),
+                );
                 let near = |c: &&Catcher| {
                     c.touches
                         && (owner_who.is_none() || c.uuid == t.owner_uuid)
-                        && (t.position.x - c.feet.x).abs() < 1.0
-                        && (t.position.z - c.feet.z).abs() < 1.0
-                        && t.position.y > c.feet.y - 1.0
-                        && t.position.y < c.feet.y + 2.5
+                        && own.intersects(c.reach)
                 };
                 if let Some(by) = catchers.iter().find(near)
                     && self.trident_taken(&t, by)
@@ -1592,6 +1640,122 @@ mod tests {
             // (4, 0, 0) * -0.1, then the air drag.
             assert_eq!(t.velocity.x, -0.4 * f64::from(0.99_f32));
         });
+    }
+
+    /// `Projectile.canHitEntity`: until it has left its owner, a trident passes
+    /// what `isPartOfSameEntityGraph` ties to them: here the pig they ride.
+    #[test]
+    #[ignore = "daily"]
+    fn a_trident_passes_the_mount_of_an_owner_it_has_not_left() {
+        use horizon_client::{mobs::Mob, motion::PlayerMotion};
+        use horizon_core::geometry::Vec3;
+        for (riding, hits) in [(Some(77), false), (None, true)] {
+            crate::game::native_entity_refs::tests::with_game(|game| {
+                let seat = Vec3::new(0.5, 64.6, 0.5);
+                game.player = Some(PlayerMotion::new(game.motion, seat).unwrap());
+                game.level.player_uuid = Some([1, 2, 3, 4]);
+                game.riding = riding;
+                let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+                game.mobs
+                    .push(Mob::new(77, pig, Vec3::new(0.5, 64.0, 0.5), 0.0));
+                let mut t = super::ThrownTrident::remote(78, Vec3::new(0.5, 65.6, 0.5), 0.0, 0.0);
+                t.velocity = Vec3::new(0.0, -1.5, 0.0);
+                t.owner_uuid = Some([1, 2, 3, 4]);
+                game.tridents.push(t);
+                game.tickets.update(None);
+                game.tick_tridents();
+                assert_eq!(game.tridents[0].dealt_damage, hits, "riding {riding:?}");
+            });
+        }
+    }
+
+    /// `AbstractArrow.canHitEntity`: a trident passes a player its owner may not
+    /// harm (`pvp` off) instead of bouncing off them.
+    #[test]
+    #[ignore = "daily"]
+    fn a_trident_passes_a_player_its_owner_may_not_harm() {
+        use horizon_client::gamerules::Value;
+        use horizon_core::geometry::Vec3;
+        for pvp in [false, true] {
+            crate::game::native_guest_turn_tests::with_guests(|game| {
+                assert!(game.ui.rules.set("pvp", Value::Bool(pvp)));
+                game.lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .guests
+                    .update(1, |g| g.loaded = true);
+                let mut t = super::ThrownTrident::remote(78, Vec3::new(1.5, 65.0, 5.0), 0.0, 0.0);
+                t.velocity = Vec3::new(3.0, 0.0, 0.0);
+                t.owner_uuid = Some(horizon_client::lan::playerdata::uuid_ints(12));
+                t.guest = Some(12);
+                t.left_owner = true;
+                game.tridents.push(t);
+                game.tickets.update(None);
+                game.tick_tridents();
+                let t = &game.tridents[0];
+                assert_eq!(t.dealt_damage, pvp);
+                assert_eq!(t.velocity.x > 0.0, !pvp, "{:?}", t.velocity);
+            });
+        }
+    }
+
+    /// `Player.aiStep` picks up what touches its box inflated by (1, 0.5, 1).
+    #[test]
+    #[ignore = "daily"]
+    fn a_trident_is_picked_up_from_the_players_pickup_area() {
+        use horizon_client::motion::PlayerMotion;
+        use horizon_core::geometry::Vec3;
+        // From the player's feet: 0.3 + 1 + 0.25 across, 1.8 + 0.5 up.
+        for (offset, taken) in [
+            ([1.5, 0.0], true),
+            ([1.6, 0.0], false),
+            ([0.0, 2.2], true),
+            ([0.0, 2.45], false),
+        ] {
+            crate::game::native_entity_refs::tests::with_game(|game| {
+                let feet = Vec3::new(0.5, 64.0, 0.5);
+                game.player = Some(PlayerMotion::new(game.motion, feet).unwrap());
+                let at = Vec3::new(feet.x + offset[0], feet.y + offset[1], feet.z);
+                let mut t = super::ThrownTrident::remote(78, at, 0.0, 0.0);
+                t.stack = super::ItemStack::new("minecraft:trident", 1);
+                t.no_physics = true;
+                t.pickup = super::Pickup::Allowed;
+                game.tridents.push(t);
+                game.tickets.update(None);
+                game.tick_tridents();
+                assert_eq!(game.tridents.is_empty(), taken, "{offset:?}");
+            });
+        }
+    }
+
+    /// `Enderman.projectileReceivesSideEffectsOnHit` is false for a hit that
+    /// didn't hurt it, and a projectile never does: the trident flies on.
+    #[test]
+    #[ignore = "daily"]
+    fn a_trident_does_not_bounce_off_an_enderman() {
+        use horizon_client::mobs::Mob;
+        use horizon_core::geometry::Vec3;
+        for (kind, speed) in [
+            ("minecraft:enderman", 3.0),
+            // `ProjectileDeflection.REVERSE` and the (0.02, 0.2, 0.02) scale.
+            ("minecraft:pig", -0.03),
+        ] {
+            crate::game::native_entity_refs::tests::with_game(|game| {
+                let kind = game.res.mob_types().get(kind).unwrap().clone();
+                game.mobs
+                    .push(Mob::new(77, kind, Vec3::new(2.5, 64.0, 0.5), 0.0));
+                let mut t = super::ThrownTrident::remote(78, Vec3::new(0.5, 64.5, 0.5), 0.0, 0.0);
+                t.velocity = Vec3::new(3.0, 0.0, 0.0);
+                game.tridents.push(t);
+                game.tickets.update(None);
+                game.tick_tridents();
+                let t = &game.tridents[0];
+                assert!(t.dealt_damage);
+                let expected = speed * f64::from(0.99_f32);
+                assert!((t.velocity.x - expected).abs() < 1e-9, "{:?}", t.velocity);
+            });
+        }
     }
 
     /// `AbstractArrow.move` clips the movement with `clipIncludingBorder`
@@ -2343,6 +2507,7 @@ mod tests {
                 guest: None,
                 id: 0,
                 feet: Vec3::new(0.5, 64.0, 0.5),
+                reach: super::Aabb::new(Vec3::new(-0.8, 63.5, -0.8), Vec3::new(1.8, 66.3, 1.8)),
                 eye: Vec3::new(0.5, 65.62, 0.5),
                 touches: true,
                 creative: false,
@@ -2540,6 +2705,7 @@ mod tests {
                 guest: None,
                 id: 0,
                 feet: Vec3::new(0.5, 64.0, 0.5),
+                reach: super::Aabb::new(Vec3::new(-0.8, 63.5, -0.8), Vec3::new(1.8, 66.3, 1.8)),
                 eye: Vec3::new(0.5, 65.62, 0.5),
                 touches: true,
                 creative: false,
