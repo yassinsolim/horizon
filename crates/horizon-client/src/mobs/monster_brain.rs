@@ -1363,9 +1363,9 @@ fn long_jump_can_run(m: &mut Mob, cx: &mut Bx) -> bool {
     let Some(target_pos) = super::breeze::snap_to_surface(cx.w, behind) else {
         return false;
     };
-    let below =
-        cx.w.block_name(target_pos[0], target_pos[1] - 1, target_pos[2]);
-    if super::breeze::dangerous_block(below) {
+    let [bx, by, bz] = [target_pos[0], target_pos[1] - 1, target_pos[2]];
+    let lit = cx.w.prop(bx, by, bz, "lit") == Some("true");
+    if super::breeze::dangerous_block(cx.w.block_name(bx, by, bz), lit) {
         return false;
     }
     let centre = Vec3::new(
