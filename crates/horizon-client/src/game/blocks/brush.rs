@@ -23,6 +23,9 @@ pub(super) struct BrushState {
     resets_at: i64,
     cooldown_ends_at: i64,
     hit_face: Option<[i32; 3]>,
+    /// The block entity the counters belong to (`BlockEntities::generation`):
+    /// vanilla keeps them in it, so another block put here starts from none.
+    generation: Option<u64>,
 }
 
 /// `BrushableBlockEntity.getCompletionState`: the `dusted` property.
@@ -159,7 +162,18 @@ impl Game<'_> {
         with_player: bool,
     ) -> bool {
         let time = self.world.game_time;
-        let mut brush = self.brushing.remove(&pos).unwrap_or_default();
+        let generation = self
+            .world
+            .block_entities
+            .generation(&(pos[0], pos[1], pos[2]));
+        let mut brush = self
+            .brushing
+            .remove(&pos)
+            .filter(|brush| brush.generation == generation)
+            .unwrap_or(BrushState {
+                generation,
+                ..Default::default()
+            });
         brush.hit_face.get_or_insert(face);
         let direction = match brush.hit_face.unwrap() {
             [0, -1, 0] => 0,
@@ -317,7 +331,15 @@ impl Game<'_> {
     /// left alone loses two counts, again every four ticks.
     pub(super) fn brushable_tick(&mut self, pos: [i32; 3]) {
         let time = self.world.game_time;
-        let Some(mut brush) = self.brushing.remove(&pos) else {
+        let generation = self
+            .world
+            .block_entities
+            .generation(&(pos[0], pos[1], pos[2]));
+        let Some(mut brush) = self
+            .brushing
+            .remove(&pos)
+            .filter(|brush| brush.generation == generation)
+        else {
             return;
         };
         let before = completion_state(brush.count);
@@ -412,5 +434,50 @@ impl Game<'_> {
             self.audio.play_unshared(sound, Some(at), 1.0, 1.0);
         }
         self.destroy_particles(pos, state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `BrushableBlockEntity` holds its own `brushCount`: a block dug up half
+    /// brushed takes the count with it, and one put in its place needs all ten
+    /// strokes.
+    #[test]
+    #[ignore = "daily"]
+    fn a_new_block_in_a_half_brushed_ones_place_starts_unbrushed() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            let pos = [3, 64, 5];
+            let registry = game.pack.assets.registry;
+            let sand = registry.default_state("minecraft:suspicious_sand").unwrap();
+            let air = registry.default_state("minecraft:air").unwrap();
+            let stroke = |game: &mut Game<'_>| {
+                game.world.game_time += 10;
+                game.brush_block(pos, [0, 1, 0], BrushTool::Explicit(None), false)
+            };
+            // Placing the block brings its block entity, as `use_hand` does.
+            let place = |game: &mut Game<'_>| {
+                game.level_set(pos, sand).unwrap();
+                let entity = game.new_block_entity_for_state(sand).unwrap();
+                game.world
+                    .block_entities
+                    .insert((pos[0], pos[1], pos[2]), entity);
+            };
+            place(game);
+            for _ in 0..6 {
+                assert!(!stroke(game));
+            }
+            game.level_set(pos, air).unwrap();
+            place(game);
+            for n in 1..=9 {
+                assert!(!stroke(game), "stroke {n} finished the new block");
+            }
+            assert!(stroke(game), "the tenth stroke finishes it");
+        });
     }
 }

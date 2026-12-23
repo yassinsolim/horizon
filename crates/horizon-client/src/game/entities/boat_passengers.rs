@@ -76,7 +76,7 @@ fn pushable(m: &Mob) -> bool {
     !m.removed && (m.pushable() || m.species() == Species::Shulker && m.alive())
 }
 /// Whether `Entity.push` moves the mob: it is pushable and carries no one.
-fn moved_by_push(m: &Mob) -> bool {
+pub(super) fn moved_by_push(m: &Mob) -> bool {
     !m.removed && m.pushable() && !carries(m)
 }
 /// `Entity.push(Entity)`: the push `other` gets from `this` (which takes the

@@ -403,15 +403,17 @@ impl Game<'_> {
             })
             .filter(|(k, v)| current.properties.get(k).is_some_and(|old| old != v))
             .collect();
-        let props: Vec<(&str, &str)> = props.iter().map(|(k, v)| (&**k, &**v)).collect();
-        match self.with_props(state, &props) {
-            Some(new) if !props.is_empty() && new != state => {
-                // `level.setBlock(pos, modifiedState, 2)`: no neighbour pass.
-                self.level_set_with_flags(pos, new, flags::UPDATE_CLIENTS)?;
-                Ok(new)
-            }
-            _ => Ok(state),
+        // `BlockItemStateProperties.apply` sets one property after the other: a
+        // value the property doesn't have leaves the others alone.
+        let mut new = state;
+        for (key, value) in &props {
+            new = self.with_props(new, &[(&**key, &**value)]).unwrap_or(new);
         }
+        if new != state {
+            // `level.setBlock(pos, modifiedState, 2)`: no neighbour pass.
+            self.level_set_with_flags(pos, new, flags::UPDATE_CLIENTS)?;
+        }
+        Ok(new)
     }
 
     /// `BlockItem.updateBlockEntityComponents` on a client's level, for the
