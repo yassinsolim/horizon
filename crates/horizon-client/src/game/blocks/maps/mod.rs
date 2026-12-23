@@ -513,7 +513,17 @@ impl MapData {
     /// `invisible` whether they wear map invisibility gear. Without a carried
     /// copy the player has no marker; the frame gets its own, which replaces
     /// the marker of another frame entity remembered at the same block.
-    fn tick_framed(&mut self, who: u32, now: i64, carries: bool, invisible: bool, frame: Framed) {
+    /// `targets` are the framed item's `minecraft:map_decorations`, added
+    /// where missing whether or not the map tracks positions.
+    fn tick_framed(
+        &mut self,
+        who: u32,
+        now: i64,
+        carries: bool,
+        invisible: bool,
+        frame: Framed,
+        targets: Vec<StaticDecoration>,
+    ) {
         let h = self.holder(who);
         h.framed = now;
         h.invisible = invisible;
@@ -521,9 +531,14 @@ impl MapData {
             self.remove_decoration(Key::Player(who));
         }
         self.hide_invisible(who);
-        if !self.tracking {
-            return;
+        if self.tracking {
+            self.mark_frame(now, frame);
         }
+        self.add_item_decorations(targets, now);
+    }
+    /// `tickCarriedBy`'s marker of `frame`, the item frame holding the map: it
+    /// replaces the marker of another frame entity remembered at its block.
+    fn mark_frame(&mut self, now: i64, frame: Framed) {
         let pos = frame.pos;
         if let Some(old) = self.frames.iter().find(|f| f.pos == pos).copied()
             && old.entity_id != frame.id
@@ -1675,7 +1690,7 @@ impl Game<'_> {
             .collect();
         let now = self.world.game_time;
         if now % 10 == 0 && host.hub.here(g) {
-            let framed: Vec<(i32, Framed, bool)> = self
+            let framed: Vec<(i32, Framed, bool, Vec<StaticDecoration>)> = self
                 .item_frames
                 .iter()
                 // ServerEntity.sendChanges: only a framed MapItem (a filled
@@ -1697,13 +1712,13 @@ impl Game<'_> {
                         .chain(std::iter::once(&g.offhand))
                         .flatten()
                         .any(|s| s.item == item.item && map_id(s) == Some(id));
-                    Some((id, frame, carries))
+                    Some((id, frame, carries, static_decorations(item)))
                 })
                 .collect();
             let invisible = self.map_invisibility_worn(&g.armor);
-            for (id, frame, carries) in framed {
+            for (id, frame, carries, targets) in framed {
                 if let Some(mut m) = self.map(id) {
-                    m.tick_framed(conn, now, carries, invisible, frame);
+                    m.tick_framed(conn, now, carries, invisible, frame, targets);
                     ids.push(id);
                 }
             }
@@ -2336,6 +2351,31 @@ mod tests {
         assert_eq!(map.decorations.len(), 1);
         assert_eq!(map.decorations[0].sprite, "map/decorations/red_x");
         assert_eq!((map.decorations[0].x, map.decorations[0].y), (40, 60));
+    }
+    /// `MapItemSavedData.tickCarriedBy` ends by adding the item's
+    /// `minecraft:map_decorations` whether the map is carried or framed, and
+    /// whether or not it tracks positions: a framed treasure map shows its
+    /// red X, 20 blocks east and 30 south of the centre.
+    #[test]
+    fn a_framed_map_shows_its_items_target_decorations() {
+        let target = || vec![("+".into(), "map/decorations/red_x", 20.0, 30.0, 180.0)];
+        let frame = Framed {
+            pos: [3, 64, 5],
+            facing: 2,
+            id: 7,
+        };
+        for tracking in [true, false] {
+            let mut map = MapData::fresh(0.0, 0.0, 0, "minecraft:overworld");
+            map.tracking = tracking;
+            map.tick_framed(HOST, 100, false, false, frame, target());
+            let x: Vec<(i8, i8)> = map
+                .decorations
+                .iter()
+                .filter(|d| d.key == Key::Item("+".into()))
+                .map(|d| (d.x, d.y))
+                .collect();
+            assert_eq!(x, [(40, 60)], "tracking {tracking}");
+        }
     }
     #[test]
     fn named_map_targets_are_added_once_without_replacing_other_targets() {
