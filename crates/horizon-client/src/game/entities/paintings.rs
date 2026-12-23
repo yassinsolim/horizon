@@ -275,14 +275,16 @@ impl PaintingVariants {
 fn overlaps(a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3])) -> bool {
     (0..3).all(|i| a.0[i] < b.1[i] && b.0[i] < a.1[i])
 }
-/// `HangingEntity.canCoexist(true)` for an item frame.
+/// `HangingEntity.canCoexist(true)` for an item frame: its pop box against
+/// the others' bounding boxes.
 pub(super) fn frame_coexists(f: &ItemFrame, frames: &[ItemFrame], paintings: &[Painting]) -> bool {
+    let pop = f.pop_bounds();
     !frames
         .iter()
-        .any(|o| o.id != f.id && o.facing == f.facing && overlaps(o.bounds(), f.bounds()))
+        .any(|o| o.id != f.id && o.facing == f.facing && overlaps(o.bounds(), pop))
         && !paintings
             .iter()
-            .any(|o| o.step() == f.step() && overlaps(o.bounds(), f.bounds()))
+            .any(|o| o.step() == f.step() && overlaps(o.bounds(), pop))
 }
 /// `HangingEntity.canCoexist(false)` for a painting.
 fn painting_coexists(p: &Painting, paintings: &[Painting], frames: &[ItemFrame]) -> bool {
