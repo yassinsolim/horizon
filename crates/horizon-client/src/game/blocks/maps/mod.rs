@@ -485,6 +485,15 @@ impl MapData {
             }
         }
     }
+    /// `MapItemSavedData.tickCarriedBy`'s marker of `who`, a player carrying
+    /// the map at `x`, `z` in `dimension`: placed while the map tracks
+    /// positions and they are in its dimension. Elsewhere the marker they had
+    /// stays where it was, until they stop carrying the map.
+    fn mark_carrier(&mut self, who: u32, now: i64, dimension: &str, x: f64, z: f64, yaw: f64) {
+        if self.tracking && self.dimension == dimension {
+            self.add_decoration(PLAYER, Some(now), Key::Player(who), x, z, yaw, None);
+        }
+    }
     /// `MapItemSavedData.tickCarriedBy`'s check on every holder but `who`, the
     /// player ticking: one wearing map invisibility gear has no marker.
     fn hide_invisible(&mut self, who: u32) {
@@ -1620,20 +1629,7 @@ impl Game<'_> {
             h.carried = game_time;
             h.invisible = invisible;
             m.drop_holders(game_time);
-            // tickCarriedBy: the player marker while tracking in this dimension.
-            if m.tracking && m.dimension == dim {
-                m.add_decoration(
-                    PLAYER,
-                    Some(game_time),
-                    Key::Player(me),
-                    p.x,
-                    p.z,
-                    f64::from(yaw),
-                    None,
-                );
-            } else if m.decorations.iter().any(|d| d.key == Key::Player(me)) {
-                m.remove_decoration(Key::Player(me));
-            }
+            m.mark_carrier(me, game_time, dim, p.x, p.z, f64::from(yaw));
             m.hide_invisible(me);
             m.add_item_decorations(targets, game_time);
         }
@@ -2354,6 +2350,26 @@ mod tests {
         // Both entries are off the map: neither may remove an existing target.
         map.add_item_decorations(vec![target("absent".into(), 200.0)], 2);
         assert_eq!(map.decorations.len(), 2);
+    }
+
+    /// `MapItemSavedData.tickCarriedBy` places a carrier's marker only in the
+    /// map's dimension and removes it only once they stop carrying the map:
+    /// taken to the Nether, an overworld map keeps the arrow where its
+    /// player left, 20 blocks east and 10 north of the centre.
+    #[test]
+    fn a_carried_map_keeps_its_players_marker_in_another_dimension() {
+        let mut map = MapData::fresh(0.0, 0.0, 0, "minecraft:overworld");
+        let marker = |map: &MapData| -> Vec<(&'static str, i8, i8)> {
+            map.decorations
+                .iter()
+                .filter(|d| d.key == Key::Player(HOST))
+                .map(|d| (d.sprite, d.x, d.y))
+                .collect()
+        };
+        map.mark_carrier(HOST, 100, "minecraft:overworld", 20.0, -10.0, 0.0);
+        assert_eq!(marker(&map), [("map/decorations/player", 40, -19)]);
+        map.mark_carrier(HOST, 101, "minecraft:the_nether", 2.5, -1.25, 90.0);
+        assert_eq!(marker(&map), [("map/decorations/player", 40, -19)]);
     }
 
     /// `ItemStack.useOn` / `MapItem.useOn`: in adventure mode, a map whose
