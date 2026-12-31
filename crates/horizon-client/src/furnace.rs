@@ -177,7 +177,7 @@ impl FurnaceCooking for Furnace {
         if lit || has_fuel && has_ingredient {
             if let Some(ingredient) = self.items[0].clone() {
                 if let Some(recipe) = recipes.cook(context, self.kind.recipe_type(), &ingredient) {
-                    let max = items.get(&recipe.result.item).map_or(64, |i| i.max_stack);
+                    let max = recipe.result.max_stack_size(items);
                     let can_burn = match &self.items[2] {
                         None => true,
                         Some(out) => {
@@ -255,7 +255,7 @@ impl FurnaceCooking for Furnace {
         let Some(result) = result else {
             return false;
         };
-        let max = items.get(&result.item).map_or(64, |i| i.max_stack);
+        let max = result.max_stack_size(items);
         let can_burn = result.count > 0
             && match &self.items[2] {
                 None => !replaced || result.count <= max,
@@ -332,7 +332,8 @@ mod tests {
         assert!(!furnace(stack("minecraft:iron_ore"), None, 0, 5).idle());
     }
 
-    /// A data root holding one recipe, `test:ore` into `test:ingot`, and an item table
+    /// A data root holding `test:ore` into `test:ingot`, and `test:husk` into an
+    /// ingot that stacks to 2, and an item table
     /// with two fuels: `test:coal` (no remainder) and `test:cell` (a content mod's item
     /// that leaves `test:husk`). The folder is gone when this returns.
     pub(super) fn data(name: &str) -> (Items, Recipes, Providers) {
@@ -343,6 +344,12 @@ mod tests {
         fs::write(
             root.join("data/minecraft/recipe/test_ingot.json"),
             br#"{"type":"minecraft:smelting","ingredient":"test:ore","result":{"id":"test:ingot"}}"#,
+        )
+        .unwrap();
+        // Its result carries a stack limit of its own.
+        fs::write(
+            root.join("data/minecraft/recipe/test_pair.json"),
+            br#"{"type":"minecraft:smelting","ingredient":"test:husk","result":{"id":"test:ingot","components":{"minecraft:max_stack_size":2}}}"#,
         )
         .unwrap();
         fs::create_dir_all(root.join("data/minecraft/loot_table")).unwrap();
@@ -558,6 +565,40 @@ mod tests {
                 assert_eq!((f.lit_remaining, f.cooking_timer), (0, 0));
             }
         }
+    }
+
+    /// `AbstractFurnaceBlockEntity.canBurn` takes the result stack's own
+    /// `getMaxStackSize`, not its item's 64.
+    #[test]
+    fn the_output_stops_at_the_results_own_stack_limit() {
+        let (items, recipes, providers) = data("result-limit");
+        let context = crate::test_resources::server_loop_context();
+        let mut f = Furnace {
+            kind: FurnaceKind::Furnace,
+            items: [
+                Some(ItemStack::new("test:husk", 5)),
+                Some(ItemStack::new("test:coal", 10)),
+                None,
+            ],
+            lit_remaining: 0,
+            lit_total: 0,
+            cooking_timer: 0,
+            cooking_total: 200,
+            speed: 1.0,
+            recipes_used: HashMap::new(),
+        };
+        for _ in 0..1000 {
+            f.tick(
+                context,
+                &recipes,
+                &items,
+                &providers,
+                &mut Vec::new(),
+                &|_| None,
+            );
+        }
+        let count = |slot: usize| f.items[slot].as_ref().map(|s| s.count);
+        assert_eq!((count(0), count(2)), (Some(3), Some(2)));
     }
 
     /// The furnace sleeps while `idle`, so its tick must change nothing then: run the

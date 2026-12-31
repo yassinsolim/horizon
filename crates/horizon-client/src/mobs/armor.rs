@@ -235,44 +235,38 @@ pub fn waypoint_transmit_range(mob: &Mob, catalog: &Arc<Catalog>) -> f64 {
         .get("minecraft:waypoint_transmit_range")
         .copied()
         .unwrap_or(0.0);
-    // A loaded entry naming this attribute that no read has built yet: the
-    // read builds the map it keeps (as `Mob::live_attribute` does), instead
-    // of falling back to the type default.
-    if mob.extra.live.built().is_none()
-        && mob
-            .extra
-            .live
-            .unbuilt_names("minecraft:waypoint_transmit_range")
-    {
-        let _ = mob.extra.live.read(
-            catalog,
-            &mob.kind.id,
-            "minecraft:waypoint_transmit_range",
-            ValueKind::Computed,
-            || {
-                crate::entity_nbt::attribute_entries(mob)
-                    .into_iter()
-                    .map(|(_, entry)| entry)
-                    .collect()
-            },
-        );
+    build_named(mob, catalog, &["minecraft:waypoint_transmit_range"]);
+    current(mob, "minecraft:waypoint_transmit_range", default)
+}
+
+/// Builds the mob's live map when it is not built and a loaded entry names one
+/// of `names`, so [`current`] answers the saved value and not the type's
+/// default. A mob that names none keeps no map.
+pub fn build_named(mob: &Mob, catalog: &Arc<Catalog>, names: &[&str]) {
+    let live = &mob.extra.live;
+    if live.built().is_some() {
+        return;
     }
-    if let Some(value) =
-        mob.extra.live.built().and_then(|live| {
-            effective_live(live, "minecraft:waypoint_transmit_range", default, 0.0)
+    if let Some(name) = names.iter().find(|name| live.unbuilt_names(name)) {
+        let _ = live.read(catalog, &mob.kind.id, name, ValueKind::Computed, || {
+            crate::entity_nbt::attribute_entries(mob)
+                .into_iter()
+                .map(|(_, entry)| entry)
+                .collect()
+        });
+    }
+}
+
+/// `LivingEntity.getAttributeValue` from the maps the mob has: its live map
+/// when built, then its `armor_attributes` map, then `default` (the type's).
+pub fn current(mob: &Mob, name: &str, default: f64) -> f64 {
+    let live = mob.extra.live.built();
+    live.and_then(|live| effective_live(live, name, default, 0.0))
+        .or_else(|| {
+            let stored = mob.extra.armor_attributes.as_deref();
+            effective(stored, name, default, 0.0)
         })
-    {
-        return value;
-    }
-    if let Some(value) = mob
-        .extra
-        .armor_attributes
-        .as_deref()
-        .and_then(|map| effective(Some(map), "minecraft:waypoint_transmit_range", default, 0.0))
-    {
-        return value;
-    }
-    default
+        .unwrap_or(default)
 }
 
 #[cfg(test)]

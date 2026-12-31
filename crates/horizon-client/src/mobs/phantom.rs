@@ -195,8 +195,9 @@ impl CircleAroundAnchor {
         ];
     }
 }
+/// `Level.isEmptyBlock`: any air, cave air too.
 fn empty(w: &MobWorld, x: i32, y: i32, z: i32) -> bool {
-    w.facts.get(w.world.block(x, y, z)).name.as_ref() == "minecraft:air"
+    w.facts.is_air(w.world.block(x, y, z))
 }
 impl Goal for CircleAroundAnchor {
     goal_clone!();
@@ -881,5 +882,43 @@ mod anchor_save_tests {
         m.head_pitch = -22.0;
         m.look_control_tick();
         assert_eq!(m.head_pitch, -22.0);
+    }
+
+    /// `PhantomCircleAroundAnchorGoal.tick` turns a sinking phantom back up
+    /// when the block below is not `isEmptyBlock`; cave air is as empty as air.
+    #[test]
+    fn a_phantom_sinks_through_cave_air_but_not_onto_stone() {
+        let types = phantom_types();
+        let start = Mob::new(
+            1,
+            types["minecraft:phantom"].clone(),
+            Vec3::new(0.5, 70.0, 0.5),
+            0.0,
+        );
+        let after = |below: &str| {
+            let mut fixture = crate::mobs::villager_brain::test_world::Fixture::new();
+            fixture.set(0, 69, 0, below);
+            let mut m = start.clone();
+            m.extra.home = Some([0, 70, 0]);
+            // Below the phantom, and too far off to have been reached.
+            m.extra.vector = [10.5, 66.0, 0.5];
+            let mut circle = CircleAroundAnchor {
+                distance: 10.0,
+                height: -2.0,
+                clockwise: 1.0,
+                angle: 0.0,
+            };
+            circle.tick(
+                &mut m,
+                &mut Cx {
+                    w: &fixture.mob_world(&[], 0, 0),
+                    level: &mut crate::health::TestLevel::new(0).level(),
+                    events: &mut Vec::new(),
+                },
+            );
+            (circle.height, m.extra.vector)
+        };
+        assert_eq!(after("minecraft:cave_air"), after("minecraft:air"));
+        assert!(after("minecraft:stone").0 >= 1.0);
     }
 }

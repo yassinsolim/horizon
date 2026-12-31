@@ -1117,6 +1117,30 @@ fn a_held_frame_outlives_the_buffer_moving() {
     assert_eq!(held.compressed, Some(first_sent));
 }
 
+/// `CompressionDecoder.decode` checks the declared size against the threshold only with
+/// `validateDecompressed`, which the server's login passes and the client's does not
+/// (`ClientHandshakePacketListenerImpl.handleCompression`): a server may compress what it likes.
+#[test]
+fn a_client_reads_a_compressed_packet_under_the_threshold() {
+    let body = body_of(1, 10);
+    let small = frame::contents(&body, Some(1)).unwrap();
+    let read = |client: bool| {
+        let (a, b) = Pipe::pair();
+        let mut sender = network_pipe(b);
+        sender.set_compression(64);
+        sender.writer.send_contents(&small).unwrap();
+        let mut c = network_pipe(a);
+        if client {
+            c.set_compression_inbound(64);
+        } else {
+            c.set_compression(64);
+        }
+        c.reader.recv()
+    };
+    assert_eq!(read(true).unwrap(), (1, body[1..].to_vec()));
+    assert!(read(false).is_err());
+}
+
 /// Frames that lie about their size, or declare one under the threshold,
 /// are refused by the framed reads with the error `recv` and `buffered`
 /// give, and counted as they are.

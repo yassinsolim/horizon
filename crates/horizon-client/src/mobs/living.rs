@@ -2,7 +2,7 @@
 //! `travel` in air, water and lava (friction-scaled acceleration, gravity,
 //! fluid slowdown and falling adjustment), fluid immersion heights, fall
 //! damage, fire and the walk animation.
-use super::{Mob, MobEvent, MobWorld};
+use super::{Mob, MobEvent, MobWorld, armor};
 use crate::health::DamageLevel;
 use crate::{blocks::Fluid, collisions::SceneCollisions};
 use horizon_core::jmath::Floor;
@@ -1750,7 +1750,12 @@ impl Mob {
             return false;
         }
         let power = distance + 1.0e-6 - self.safe_fall_distance();
-        let mut damage = (power * f64::from(modifier) * self.kind.fall_damage_multiplier).floor();
+        let multiplier = armor::current(
+            self,
+            "minecraft:fall_damage_multiplier",
+            self.kind.fall_damage_multiplier,
+        );
+        let mut damage = (power * f64::from(modifier) * multiplier).floor();
         // Frog.calculateFallDamage: five points less than the base damage;
         // Goat.calculateFallDamage: ten, so a long jump down a ledge is safe.
         match self.species() {
@@ -1883,13 +1888,29 @@ impl Mob {
             gravity
         }
     }
-    /// Entity.getGravity: none while isNoGravity.
+    /// `Entity.getGravity`: none while `isNoGravity`, else
+    /// `LivingEntity.getDefaultGravity`, the `minecraft:gravity` attribute.
     pub fn gravity(&self) -> f64 {
         if self.no_gravity {
             0.0
         } else {
-            self.kind.gravity
+            armor::current(self, "minecraft:gravity", self.kind.gravity)
         }
+    }
+    /// Builds the live map when the save names an attribute the mob's movement
+    /// reads, which the reads below have no catalog to do.
+    pub(super) fn build_movement_attributes(
+        &self,
+        catalog: &std::sync::Arc<horizon_world::attributes::entity::Catalog>,
+    ) {
+        const READ: [&str; 5] = [
+            "minecraft:gravity",
+            "minecraft:fall_damage_multiplier",
+            "minecraft:friction_modifier",
+            "minecraft:air_drag_modifier",
+            "minecraft:bounciness",
+        ];
+        armor::build_named(self, catalog, &READ);
     }
     /// LivingEntity.travel.
     pub fn travel(
@@ -2045,24 +2066,30 @@ impl Mob {
             BlockPos::new(x, y, z),
         )
     }
-    /// `getAttributeValue(Attributes.FRICTION_MODIFIER)`: the mob's own
-    /// attribute map (`/attribute`, and the body archetype modifiers a sulfur
-    /// cube carries there), else the body archetype's factor, else the
-    /// type's 1. The map sanitizes to the attribute's 0..2048 range.
+    /// `getAttributeValue` of an attribute a sulfur cube's body archetype sets
+    /// (`type_default` on every other type). A cube keeps these on its own map
+    /// beside the archetype's transient modifiers; while that map holds no
+    /// instance, `archetype`'s value stands.
+    fn body_attribute(
+        &self,
+        name: &str,
+        type_default: f64,
+        archetype: impl Fn(super::sulfur_cube::Archetype) -> f64,
+    ) -> f64 {
+        if self.species() != super::Species::SulfurCube {
+            return armor::current(self, name, type_default);
+        }
+        let own = self.extra.armor_attributes.as_deref();
+        own.and_then(|map| map.instance(map.catalog().id(name)?))
+            .map(horizon_world::attributes::Instance::value)
+            .or_else(|| super::sulfur_cube::physics(self).map(archetype))
+            .unwrap_or(type_default)
+    }
+    /// `getAttributeValue(FRICTION_MODIFIER)`.
     fn friction_modifier(&self) -> f32 {
-        let archetype = super::sulfur_cube::physics(self).map(|a| a.friction_modifier);
-        let Some(map) = self.extra.armor_attributes.as_deref() else {
-            return archetype.unwrap_or(1.0);
-        };
-        let Some(instance) = map
-            .catalog()
-            .id("minecraft:friction_modifier")
-            .and_then(|key| map.instance(key))
-        else {
-            return archetype.unwrap_or(1.0);
-        };
-        let instance = instance.clone();
-        instance.value() as f32
+        self.body_attribute("minecraft:friction_modifier", 1.0, |a| {
+            f64::from(a.friction_modifier)
+        }) as f32
     }
     /// `LivingEntity.maxUpStep`: `(float)getAttributeValue(STEP_HEIGHT)`, at
     /// least 1 while a player controls the mob (`getControllingPassenger()
@@ -2104,9 +2131,11 @@ impl Mob {
             step
         }
     }
-    /// `getAttributeValue(BOUNCINESS)`.
+    /// `LivingEntity.getEntityBounciness`: `getAttributeValue(BOUNCINESS)`.
     fn entity_bounciness(&self) -> f64 {
-        super::sulfur_cube::physics(self).map_or(0.0, |a| f64::from(a.bounciness.clamp(0.0, 1.0)))
+        self.body_attribute("minecraft:bounciness", 0.0, |a| {
+            f64::from(a.bounciness.clamp(0.0, 1.0))
+        })
     }
     /// `LivingEntity.computeModifiedFriction`.
     fn modified_friction(friction: f32, modifier: f32) -> f32 {
@@ -2123,7 +2152,9 @@ impl Mob {
     }
     /// `getAttributeValue(AIR_DRAG_MODIFIER)`.
     fn air_drag_modifier(&self) -> f32 {
-        super::sulfur_cube::physics(self).map_or(1.0, |a| a.air_drag_modifier.clamp(0.0, 2048.0))
+        self.body_attribute("minecraft:air_drag_modifier", 1.0, |a| {
+            f64::from(a.air_drag_modifier.clamp(0.0, 2048.0))
+        }) as f32
     }
     /// `LivingEntity.handleOnClimbable` for a mob, which is never a `Player`
     /// that holds still on a ladder: the move across clamped to 0.15 either
@@ -4071,6 +4102,80 @@ mod tests {
             super::super::DamageKind::Fall,
         ));
         assert_eq!(custom.health, 10.0);
+    }
+
+    /// `Attributes.GRAVITY`, `FALL_DAMAGE_MULTIPLIER`, `FRICTION_MODIFIER`,
+    /// `AIR_DRAG_MODIFIER` and `BOUNCINESS` as a summon's or a save's
+    /// `attributes` list sets them are what `getAttributeValue` answers.
+    #[test]
+    fn loaded_movement_attributes_replace_the_types_own() {
+        use horizon_core::nbt::Tag;
+        use horizon_world::attributes::entity::Catalog;
+        use std::sync::Arc;
+
+        let saved = [
+            ("minecraft:gravity", 0.08, 0.02),
+            ("minecraft:fall_damage_multiplier", 1.0, 0.5),
+            ("minecraft:friction_modifier", 1.0, 0.25),
+            ("minecraft:air_drag_modifier", 1.0, 0.75),
+            ("minecraft:bounciness", 0.0, 0.5),
+        ];
+        let bits = |v: f64| format!("{:016x}", v.to_bits());
+        let rows: Vec<_> = saved
+            .iter()
+            .map(|(id, default, _)| {
+                serde_json::json!({"id": id, "default": bits(*default), "min": bits(-1.0),
+                    "max": bits(100.0), "syncable": true})
+            })
+            .collect();
+        let pig: serde_json::Map<_, _> = saved
+            .iter()
+            .map(|(id, default, _)| ((*id).to_owned(), bits(*default).into()))
+            .collect();
+        let catalog = Arc::new(
+            Catalog::from_json(&serde_json::json!({
+                "data_version": horizon_world::DATA_VERSION,
+                "attributes": rows,
+                "entities": {"minecraft:pig": pig}
+            }))
+            .unwrap(),
+        );
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        Arc::make_mut(&mut kind).id = "minecraft:pig".into();
+        let mut mob = Mob::new(1, kind, Vec3::ZERO, 0.0);
+        mob.attrs.max_health = 10.0;
+        mob.health = 10.0;
+        // Nothing saved: the type's own values, and no map is built for them.
+        mob.build_movement_attributes(&catalog);
+        assert!(mob.extra.live.built().is_none());
+        assert_eq!(mob.gravity(), 0.08);
+
+        let list = saved.iter().map(|(id, _, base)| {
+            Tag::compound([
+                ("id", Tag::String((*id).into())),
+                ("base", Tag::Double(f64::to_bits(*base))),
+            ])
+        });
+        mob.extra
+            .live
+            .load(Some(&Tag::List(list.collect())), |_| true);
+        mob.build_movement_attributes(&catalog);
+        assert_eq!(mob.gravity(), 0.02);
+        assert_eq!(mob.friction_modifier(), 0.25);
+        assert_eq!(mob.air_drag_modifier(), 0.75);
+        assert_eq!(mob.entity_bounciness(), 0.5);
+        // Nine blocks, three of them safe: 6 points, halved by the attribute.
+        let mut test_level = crate::health::TestLevel::new(0);
+        mob.cause_fall_damage_at(
+            crate::test_resources::server_loop_context(),
+            &mut test_level.level(),
+            9.0,
+            1.0,
+            &mut Vec::new(),
+            None,
+            super::super::DamageKind::Fall,
+        );
+        assert_eq!(mob.health, 7.0);
     }
 }
 

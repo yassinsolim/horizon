@@ -88,6 +88,16 @@ fn state_facts(name: &str, solid: bool, classes: &[&str]) -> crate::blocks::Stat
     }
 }
 
+/// A water source block's facts.
+fn water_facts() -> crate::blocks::StateFacts {
+    crate::blocks::StateFacts {
+        fluid: crate::blocks::Fluid::Water,
+        fluid_level: 8,
+        replaceable: true,
+        ..state_facts("minecraft:water", false, &["LiquidBlock"])
+    }
+}
+
 struct Shared {
     registry: &'static BlockRegistry,
     facts: crate::blocks::BlockFacts,
@@ -131,6 +141,14 @@ fn shared() -> &'static Shared {
                     Tag::compound([("age", Tag::String("0".into()))]),
                 ),
             ]),
+            Tag::compound([
+                ("id", Tag::String("minecraft:water".into())),
+                (
+                    "properties",
+                    Tag::compound([("level", Tag::String("0".into()))]),
+                ),
+            ]),
+            Tag::compound([("id", Tag::String("minecraft:cave_air".into()))]),
         ];
         let defaults = Tag::compound([
             ("minecraft:air", Tag::Int(0)),
@@ -140,6 +158,8 @@ fn shared() -> &'static Shared {
             ("minecraft:composter", Tag::Int(4)),
             ("minecraft:farmland", Tag::Int(5)),
             ("minecraft:wheat", Tag::Int(6)),
+            ("minecraft:water", Tag::Int(7)),
+            ("minecraft:cave_air", Tag::Int(8)),
         ]);
         let registry: &'static BlockRegistry = Box::leak(Box::new(
             BlockRegistry::from_nbt(&Tag::compound([
@@ -158,6 +178,8 @@ fn shared() -> &'static Shared {
                 state_facts("minecraft:composter", true, &[]),
                 state_facts("minecraft:farmland", true, &["FarmlandBlock"]),
                 state_facts("minecraft:wheat", false, &["CropBlock"]),
+                water_facts(),
+                state_facts("minecraft:cave_air", false, &[]),
             ]
             .into(),
             air: BlockStateId(0),
@@ -175,7 +197,10 @@ fn shared() -> &'static Shared {
                         ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
                         ("states", Tag::List(states.clone())),
                         ("shapes", Tag::List(vec![empty_shape, full_shape])),
-                        ("cached_shapes", Tag::IntArray(vec![0, 1, 1, 0, 1, 1, 0])),
+                        (
+                            "cached_shapes",
+                            Tag::IntArray(vec![0, 1, 1, 0, 1, 1, 0, 0, 0]),
+                        ),
                     ]),
                     registry,
                 )
@@ -221,6 +246,8 @@ fn shared() -> &'static Shared {
                         ("minecraft:composter", block_props()),
                         ("minecraft:farmland", block_props()),
                         ("minecraft:wheat", block_props()),
+                        ("minecraft:water", block_props()),
+                        ("minecraft:cave_air", block_props()),
                     ]),
                 ),
             ]),
@@ -275,6 +302,20 @@ fn shared() -> &'static Shared {
                 ),
                 (
                     "minecraft:wheat".to_owned(),
+                    LandingDefinition {
+                        fall: FallDefinition::Default,
+                        shelf_mushroom_bounce: false,
+                    },
+                ),
+                (
+                    "minecraft:water".to_owned(),
+                    LandingDefinition {
+                        fall: FallDefinition::Default,
+                        shelf_mushroom_bounce: false,
+                    },
+                ),
+                (
+                    "minecraft:cave_air".to_owned(),
                     LandingDefinition {
                         fall: FallDefinition::Default,
                         shelf_mushroom_bounce: false,

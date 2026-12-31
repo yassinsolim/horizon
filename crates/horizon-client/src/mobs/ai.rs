@@ -1209,6 +1209,7 @@ pub fn tick_until_consumption(
         m.removed = true;
         return TickProgress::Complete(false);
     }
+    m.build_movement_attributes(w.attributes);
     // Entity.commonTick: `invulnerableTime` counts down before setOldPosAndRot.
     if m.invulnerable_time > 0 {
         m.invulnerable_time -= 1;

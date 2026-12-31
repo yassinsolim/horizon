@@ -1,8 +1,7 @@
 //! Allays on the server side: spotting and picking up matching drops, and
 //! throwing their load to the liked player or note block (`AllayAi`).
-use crate::mob_level::MobLevel;
+use crate::{mob_level::MobLevel, nearest_item::nearest_visible};
 use horizon_client::{
-    entities::ItemEntity,
     items::ItemStack,
     mobs::{Species, allay},
 };
@@ -78,35 +77,18 @@ pub fn tick_allays<L: AllayLevel + ?Sized>(l: &mut L) {
         } else {
             let w = l.mob_world();
             let eye = Vec3::new(pos.x, mobs[i].eye_y(), pos.z);
-            // The sensor looks in the allay's box grown by (32, 16, 32).
-            let b = mobs[i].bounds();
-            let (low, high) = (b.min_position().y - 16.0, b.max_position().y + 16.0);
-            dropped
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| {
+            nearest_visible(
+                dropped,
+                mobs[i].bounds(),
+                pos,
+                |e| {
                     e.pickup_delay == 0
                         && allay::considers_item_equal(&held, &e.stack)
                         && room(&e.stack) > 0
-                })
-                .map(|(j, e)| (j, e.position.distance_squared(pos)))
-                .filter(|(_, d)| *d < 32.0 * 32.0)
-                .filter(|(j, _)| {
-                    let y = dropped[*j].position.y;
-                    y <= high && y + 0.25 >= low
-                })
-                .filter(|(j, _)| {
-                    // ItemEntity's eye height is 0.2125.
-                    let e = &dropped[*j];
-                    let at = Vec3::new(
-                        e.position.x,
-                        e.position.y + ItemEntity::EYE_HEIGHT,
-                        e.position.z,
-                    );
-                    w.line_of_sight(eye, at)
-                })
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(j, _)| j)
+                },
+                |at| w.line_of_sight(eye, at),
+            )
+            .map(|(j, _)| j)
         };
         let Some(j) = target else {
             let p = l.parts();

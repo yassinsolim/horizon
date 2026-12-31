@@ -405,8 +405,14 @@ fn decompress_lz4_java(src: &[u8], dest: &mut [u8]) -> Option<usize> {
         if offset == 0 {
             dest[d..match_end].fill(0);
         } else {
-            for i in d..match_end {
-                dest[i] = dest[i - offset];
+            // The match repeats its first `offset` bytes, so every pass can
+            // copy all that is already written of it.
+            let start = d - offset;
+            let mut at = d;
+            while at < match_end {
+                let n = (at - start).min(match_end - at);
+                dest.copy_within(start..start + n, at);
+                at += n;
             }
         }
         d = match_end;
@@ -471,6 +477,33 @@ mod tests {
             .unwrap(),
             [0; 16]
         );
+    }
+    /// Every match length against every short offset, and offsets past the
+    /// match's length: a match that overlaps itself repeats its first bytes.
+    #[test]
+    fn lz4_matches_repeat_the_bytes_before_them() {
+        for offset in 1..=40usize {
+            for matched in 4..=140usize {
+                let literals: Vec<u8> = (1..=40).collect();
+                // A run-length byte follows each 15 in the token.
+                let code = matched - 4;
+                let mut block = vec![0xf0 | code.min(15) as u8, 40 - 15];
+                block.extend(&literals);
+                block.extend((offset as u16).to_le_bytes());
+                if code >= 15 {
+                    block.push((code - 15) as u8);
+                }
+                // The last sequence: eight literals.
+                block.push(0x80);
+                block.extend([0xee; 8]);
+                let mut want = literals.clone();
+                want.extend((0..matched).map(|i| literals[40 - offset + i % offset]));
+                want.extend([0xee; 8]);
+                let mut got = vec![0; want.len()];
+                assert_eq!(decompress_lz4_java(&block, &mut got), Some(block.len()));
+                assert_eq!(got, want, "offset {offset}, length {matched}");
+            }
+        }
     }
     #[test]
     fn all_codecs_roundtrip_and_enforce_limits() {

@@ -25,6 +25,7 @@ pub mod minecarts;
 pub mod mob_index;
 pub mod mob_level;
 pub mod mob_looting;
+pub mod nearest_item;
 pub mod paintings;
 pub mod panda_level;
 pub mod pandas;
