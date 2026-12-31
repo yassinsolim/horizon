@@ -3,7 +3,7 @@ use super::dynamic::{
     as_bool, as_double, as_float, as_int, as_long, as_str, as_string, boolean, empty_map, int_list,
     namespaced, remove, rename, rename_and_fix, set, stream, string, update,
 };
-use super::fixes_a::{block_rename, component_fix};
+use super::fixes_a::{block_rename, component_fix, fix_component_ids};
 use super::fixes_b::{advancements_rename, attributes_rename, feature_flag_remove};
 use super::schema::{Key, Ty, key};
 use super::{Cx, FixFn, id_is, renamer};
@@ -162,15 +162,21 @@ pub(super) fn register(out: &mut Vec<(Key, FixFn)>) {
     }));
     out.push((key(5007, 0), |cx| {
         cx.each(Ty::DataComponents, |c| {
+            let new_ids = ["minecraft:attack_animation", "minecraft:interact_animation"];
+            fix_component_ids(c, "minecraft:swing_animation", &new_ids);
             if let Some(swing) = remove(c, "minecraft:swing_animation") {
-                set(c, "minecraft:attack_animation", swing.clone());
-                set(c, "minecraft:interact_animation", swing);
+                for id in new_ids {
+                    set(c, id, swing.clone());
+                }
             }
         });
     }));
     out.push((key(5008, 0), explorer_map_item));
     out.push((key(5008, 0), |cx| {
-        component_fix(cx, "minecraft:map_color", "minecraft:map_color", |_| None)
+        cx.each(Ty::DataComponents, |c| {
+            fix_component_ids(c, "minecraft:map_color", &[]);
+            remove(c, "minecraft:map_color");
+        });
     }));
     out.push((key(5009, 0), |cx| {
         cx.each(Ty::Chunk, |c| {

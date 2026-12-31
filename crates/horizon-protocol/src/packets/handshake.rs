@@ -27,8 +27,8 @@ pub const PROXY_HOST_LIMIT: usize = 32767;
 /// `_id`, matched against the server's `allowed-connection-ids`).
 pub const CONNECTION_ID_KEY: &str = "_id";
 
-/// Decodes one `percent-encoded` query component; malformed `%` escapes and
-/// invalid UTF-8 are errors.
+/// Decodes one query component as `URLDecoder` does (`+` is a space); malformed
+/// `%` escapes and invalid UTF-8 are errors.
 fn percent_decode(text: &str) -> Result<String, String> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -45,7 +45,7 @@ fn percent_decode(text: &str) -> Result<String, String> {
             out.push(byte);
             i += 3;
         } else {
-            out.push(bytes[i]);
+            out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
             i += 1;
         }
     }
@@ -130,6 +130,15 @@ pub fn decode_intention(id: i32, payload: &[u8], host_limit: usize) -> crate::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plus_in_the_host_query_is_a_space() {
+        // `URLDecoder.decode`: `+` is a space, `%2B` a plus.
+        assert_eq!(
+            connection_id("play.example?_id=a+b%2Bc").as_deref(),
+            Some("a b+c")
+        );
+    }
 
     #[test]
     fn intention_bytes() {

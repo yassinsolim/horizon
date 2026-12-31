@@ -4320,7 +4320,7 @@ impl SaveDir {
     }
     /// The chunks of a region file that an older version generated, as
     /// `IOWorker.createOldDataForRegion` finds them (bit `x + z * 32`): saved
-    /// before DataVersion 4997, or with `blending_data`.
+    /// before DataVersion 5122, or with `blending_data`.
     pub fn old_chunk_bits(&self, rx: i32, rz: i32) -> [u64; 16] {
         let mut bits = [0u64; 16];
         let present: Vec<ChunkPos> = match &self.backend {
@@ -8322,11 +8322,11 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
     }
 }
 
-/// `IOWorker.createOldDataForRegion`'s test of one record: saved before DataVersion 4997, or
+/// `IOWorker.isOldChunk`: saved before `DataFixers.BLENDING_VERSION` (5122 since 26.4), or
 /// with `blending_data`.
 fn record_is_old(root: &NamedTag) -> bool {
     let before_blending = match root.tag.get("DataVersion") {
-        Some(Tag::Int(version)) => *version < 4997,
+        Some(Tag::Int(version)) => *version < 5122,
         _ => true,
     };
     before_blending || root.tag.get("blending_data").is_some()

@@ -868,10 +868,29 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
 
     // ---- LiquidBlock ----
 
-    /// `LiquidBlock.shouldSpreadLiquid`, including lava's conversions.
+    /// `LiquidBlock.shouldSpreadLiquid`, including lava's conversions and the
+    /// brittle ice water freezes into beside blue ice.
     pub(crate) fn should_spread_liquid(&mut self, pos: BlockPos, state: BlockStateId) -> bool {
         let b = self.b;
-        if !b.is_lava_fluid(b.fluid(state).kind()) {
+        let kind = b.fluid(state).kind();
+        if matches!(kind, FluidKind::Water | FluidKind::FlowingWater) {
+            let freezes = [
+                Direction::North,
+                Direction::East,
+                Direction::South,
+                Direction::West,
+            ]
+            .into_iter()
+            .any(|side| b.is_block(self.state(rel(pos, side)), b.named.blue_ice));
+            if freezes {
+                let ice = b.default_of(b.named.brittle_ice);
+                if let Some(state) = self.level.fluid_place_block(pos, pos, ice) {
+                    self.set_block_and_update(pos, state);
+                }
+            }
+            return !freezes;
+        }
+        if !b.is_lava_fluid(kind) {
             return true;
         }
         let over_soul_soil = b.is_block(self.below_state(pos), b.named.soul_soil);

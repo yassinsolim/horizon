@@ -38,9 +38,12 @@ pub fn named(trim: &Trim) -> Option<(&str, &str)> {
         _ => None,
     }
 }
+/// `Identifier.CODEC`: `minecraft` is the namespace of an id without one.
 fn name(tag: &Tag) -> Option<Arc<str>> {
     match tag {
-        Tag::String(s) => Some(s.to_string_lossy().into()),
+        Tag::String(s) => {
+            Some(horizon_world::datafix::dynamic::namespaced(&s.to_string_lossy()).into())
+        }
         _ => None,
     }
 }

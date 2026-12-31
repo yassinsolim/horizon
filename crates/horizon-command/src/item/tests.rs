@@ -1158,3 +1158,52 @@ fn item_predicate_codecs_match_vanilla_26_3_sub_predicates_and_reject_malformed(
         );
     }
 }
+
+/// `ItemStackTemplate.CODEC` reads `{id: ..}` or the item id alone.
+#[test]
+fn item_templates_may_be_a_bare_item_id() {
+    use super::{Reader, Registries, parse_stack};
+    use crate::args::RegistryIds;
+    let mut reg = Registries {
+        items: vec!["minecraft:stone".into()],
+        persistent_components: [
+            "minecraft:bundle_contents",
+            "minecraft:charged_projectiles",
+            "minecraft:container",
+            "minecraft:pot_decorations",
+            "minecraft:use_remainder",
+        ]
+        .map(String::from)
+        .to_vec(),
+        ..Default::default()
+    };
+    reg.by_registry.insert(
+        "minecraft:item".into(),
+        RegistryIds {
+            ids: vec!["minecraft:stone".into()],
+            tags: vec![],
+        },
+    );
+    for component in [
+        "bundle_contents=[ID]",
+        "charged_projectiles=[ID]",
+        "container=[{slot:0,item:ID}]",
+        "pot_decorations={back:ID}",
+        "use_remainder=ID",
+    ] {
+        for (id, valid) in [
+            (r#""stone""#, true),
+            (r#"{id:"stone"}"#, true),
+            (r#""minecraft:missing""#, false),
+            (r#""minecraft:air""#, false),
+            ("1", false),
+        ] {
+            let input = format!("stone[{}]", component.replace("ID", id));
+            assert_eq!(
+                parse_stack(&mut Reader::new(&input), &reg).is_ok(),
+                valid,
+                "{input}"
+            );
+        }
+    }
+}

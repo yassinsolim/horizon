@@ -226,8 +226,9 @@ fn write(path: &Path, root: &NamedTag) -> std::io::Result<()> {
 
 /// Splits a typed server address into the `host[:port]` part to parse or resolve and
 /// the query to replay in the intention host (without its leading `?`).
-/// `<id>@<host>` is 26.4's shorthand for `<host>?_id=<id>`; an explicit query is
-/// validated and replayed as typed, otherwise the address is unchanged.
+/// `<id>@<host>` is 26.4's shorthand for `<host>?_id=<id>` and replaces an `_id` the
+/// query names (`QueryProperties.with`); the rest of an explicit query is validated
+/// and replayed as typed, otherwise the address is unchanged.
 fn split_address_query(text: &str) -> Option<(String, String)> {
     use crate::packets::handshake;
     // 26.4's parseString splits off `?query` properties (last '?') and a `user@`
@@ -249,22 +250,21 @@ fn split_address_query(text: &str) -> Option<(String, String)> {
     }
     let mut query = typed_query.unwrap_or_default().to_owned();
     if let Some(id) = shorthand {
-        let has_id = handshake::parse_host_query(&query)
-            .ok()?
-            .iter()
-            .any(|(key, _)| key == handshake::CONNECTION_ID_KEY);
-        if !has_id {
-            let encoded = format!(
-                "{}={}",
-                handshake::CONNECTION_ID_KEY,
-                handshake::encode_query_component(&id)
-            );
-            query = if query.is_empty() {
-                encoded
-            } else {
-                format!("{encoded}&{query}")
-            };
+        let mut pairs = vec![format!(
+            "{}={}",
+            handshake::CONNECTION_ID_KEY,
+            handshake::encode_query_component(&id)
+        )];
+        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+            let named = handshake::parse_host_query(pair).ok()?;
+            if named
+                .iter()
+                .all(|(key, _)| key != handshake::CONNECTION_ID_KEY)
+            {
+                pairs.push(pair.to_owned());
+            }
         }
+        query = pairs.join("&");
     }
     handshake::parse_host_query(&query).ok()?;
     Some((base.to_owned(), query))
@@ -966,6 +966,11 @@ mod tests {
         assert_eq!(
             parse_address_with_query("a b@play.example"),
             Some(("play.example".into(), 25565, "?_id=a%20b".into()))
+        );
+        // `QueryProperties.with("_id", user)` replaces an `_id` the query names.
+        assert_eq!(
+            parse_address_with_query("panel@play.example?_o=a%3A1&_id=7"),
+            Some(("play.example".into(), 25565, "?_id=panel&_o=a%3A1".into()))
         );
         assert_eq!(
             parse_address_with_query("play.example"),

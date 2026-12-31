@@ -5,7 +5,7 @@
 //! children before parents (DataFixerUpper rewrites recursive types bottom-up).
 //! Keys are `version * 10 + sub-version` as in `DataFixUtils.makeKey`, and a
 //! fix with key K reads its input with the schema just below K.
-use super::dynamic::{as_str, namespaced};
+use super::dynamic::{as_namespaced, as_str};
 use horizon_core::nbt::Tag;
 
 #[path = "schema_flat.rs"]
@@ -71,6 +71,133 @@ pub enum Ty {
     DebugProfile,
 }
 
+/// The types [`Walker::children`] descends into from a value of each type, over every
+/// schema (a type without typed children has no row).
+const CHILD_TYPES: &[(Ty, &[Ty])] = {
+    use Ty::*;
+    &[
+        (Level, &[TextComponent, LightweightLevel]),
+        (Player, &[ItemStack, EntityTree, Recipe]),
+        (
+            Chunk,
+            &[
+                EntityTree,
+                BlockEntity,
+                BlockName,
+                BlockState,
+                Biome,
+                StructureFeature,
+            ],
+        ),
+        (EntityChunk, &[EntityTree]),
+        (
+            BlockEntity,
+            &[
+                DataComponents,
+                ItemStack,
+                ItemName,
+                TextComponent,
+                Recipe,
+                UntaggedSpawner,
+                EntityTree,
+                BlockState,
+                FlatBlockState,
+                GameEventName,
+            ],
+        ),
+        (EntityTree, &[EntityTree, Entity]),
+        (
+            Entity,
+            &[
+                ItemStack,
+                TextComponent,
+                VillagerTrade,
+                UntaggedSpawner,
+                BlockEntity,
+                BlockState,
+                BlockName,
+                Particle,
+                GameEventName,
+            ],
+        ),
+        (
+            ItemStack,
+            &[
+                ItemStack,
+                ItemName,
+                BlockName,
+                DataComponents,
+                TextComponent,
+                EntityTree,
+                BlockEntity,
+            ],
+        ),
+        (
+            DataComponents,
+            &[
+                ItemStack,
+                ItemName,
+                BlockName,
+                EntityName,
+                TextComponent,
+                EntityTree,
+                BlockEntity,
+            ],
+        ),
+        (
+            TextComponent,
+            &[TextComponent, ItemStack, ItemName, EntityName],
+        ),
+        (VillagerTrade, &[ItemStack]),
+        (Hotbar, &[ItemStack]),
+        (UntaggedSpawner, &[EntityTree]),
+        (Particle, &[ItemStack, BlockState]),
+        (Structure, &[EntityTree, BlockEntity, BlockState]),
+        (Advancements, &[Biome, EntityName]),
+        (Stats, &[BlockName, ItemName, EntityName]),
+        (Objective, &[BlockName, ItemName, EntityName, TextComponent]),
+        (Team, &[TextComponent]),
+        (SavedCustomBossEvents, &[TextComponent]),
+        (SavedMapData, &[TextComponent]),
+        (SavedScoreboard, &[Objective, Team, TextComponent]),
+        (SavedWorldGenSettings, &[WorldGenSettings]),
+        (SavedStructureFeatureIndices, &[StructureFeature]),
+        (WorldGenSettings, &[Biome, BlockName]),
+    ]
+};
+
+const fn bit(ty: Ty) -> u64 {
+    1 << ty as u32
+}
+
+/// For each type, the types that can hold a value of it at any depth, itself included.
+static HOLDERS: [u64; Ty::DebugProfile as usize + 1] = {
+    let mut table = [0; Ty::DebugProfile as usize + 1];
+    let mut target = 0;
+    while target < table.len() {
+        let mut held = 1 << target;
+        let mut before = 0;
+        while held != before {
+            before = held;
+            let mut row = 0;
+            while row < CHILD_TYPES.len() {
+                let (parent, children) = CHILD_TYPES[row];
+                let mut child = 0;
+                while child < children.len() {
+                    if held & bit(children[child]) != 0 {
+                        held |= bit(parent);
+                    }
+                    child += 1;
+                }
+                row += 1;
+            }
+        }
+        table[target] = held;
+        target += 1;
+    }
+    table
+};
+
 /// A schema key: `version * 10 + sub`.
 pub type Key = u32;
 pub const fn key(version: u32, sub: u32) -> Key {
@@ -79,9 +206,13 @@ pub const fn key(version: u32, sub: u32) -> Key {
 
 pub struct Walker<'f> {
     /// The schema the data is read with.
-    pub k: Key,
-    pub target: Ty,
-    pub f: &'f mut dyn FnMut(&mut Tag),
+    k: Key,
+    target: Ty,
+    /// The types worth descending into: the others cannot hold a `target`.
+    holders: u64,
+    /// The type whose children are being walked (checked against [`CHILD_TYPES`]).
+    parent: Ty,
+    f: &'f mut dyn FnMut(&mut Tag),
 }
 
 /// Whether `units` is `key`'s UTF-16 (the same equality `Tag::get_mut` searches by).
@@ -116,14 +247,33 @@ fn child_mut<'a>(v: &'a mut Tag, name: &str) -> Option<&'a mut Tag> {
 }
 
 impl Walker<'_> {
-    pub fn walk(&mut self, ty: Ty, v: &mut Tag) {
+    fn walk(&mut self, ty: Ty, v: &mut Tag) {
+        if !self.wants(ty) {
+            return;
+        }
+        let parent = std::mem::replace(&mut self.parent, ty);
         self.children(ty, v);
+        self.parent = parent;
         if ty == self.target {
             (self.f)(v);
         }
     }
+    /// Whether a `ty` child can hold a target; every walk of a child type asks first.
+    fn wants(&self, ty: Ty) -> bool {
+        debug_assert!(
+            ty == self.parent
+                || CHILD_TYPES
+                    .iter()
+                    .any(|(parent, children)| *parent == self.parent && children.contains(&ty)),
+            "{:?} -> {ty:?} is missing from CHILD_TYPES",
+            self.parent
+        );
+        self.holders & bit(ty) != 0
+    }
     fn field(&mut self, ty: Ty, v: &mut Tag, name: &str) {
-        if let Some(child) = child_mut(v, name) {
+        if self.wants(ty)
+            && let Some(child) = child_mut(v, name)
+        {
             self.walk(ty, child);
         }
     }
@@ -143,14 +293,18 @@ impl Walker<'_> {
                 *array = Tag::List(numbers);
             }
         }
-        if let Some(Tag::List(items)) = child_mut(v, name) {
+        if self.wants(ty)
+            && let Some(Tag::List(items)) = child_mut(v, name)
+        {
             for item in items {
                 self.walk(ty, item);
             }
         }
     }
     fn list_in(&mut self, ty: Ty, items: &mut Tag) {
-        if let Tag::List(items) = items {
+        if self.wants(ty)
+            && let Tag::List(items) = items
+        {
             for item in items {
                 self.walk(ty, item);
             }
@@ -158,7 +312,9 @@ impl Walker<'_> {
     }
     /// `DSL.compoundList(type)`: every value of a map.
     fn values(&mut self, ty: Ty, v: &mut Tag, name: &str) {
-        if let Some(Tag::Compound(c)) = child_mut(v, name) {
+        if self.wants(ty)
+            && let Some(Tag::Compound(c)) = child_mut(v, name)
+        {
             for value in c.values_mut() {
                 self.walk(ty, value);
             }
@@ -166,7 +322,9 @@ impl Walker<'_> {
     }
     /// A list of compounds, each with a typed field.
     fn list_of_field(&mut self, ty: Ty, v: &mut Tag, list: &str, field: &str) {
-        if let Some(Tag::List(items)) = child_mut(v, list) {
+        if self.wants(ty)
+            && let Some(Tag::List(items)) = child_mut(v, list)
+        {
             for item in items {
                 self.field(ty, item, field);
             }
@@ -175,7 +333,7 @@ impl Walker<'_> {
     /// `DSL.compoundList(keyType, valueType)` with typed string keys: keys are
     /// renamed in place by the callback (as a string tag).
     fn keys(&mut self, ty: Ty, v: &mut Tag, name: &str) {
-        if ty != self.target {
+        if !self.wants(ty) || ty != self.target {
             return;
         }
         if let Some(Tag::Compound(c)) = child_mut(v, name) {
@@ -232,7 +390,9 @@ impl Walker<'_> {
             }
             Ty::Chunk => {
                 self.list(Ty::EntityTree, v, "entities");
-                if let Some(Tag::List(items)) = child_mut(v, "block_entities") {
+                if self.wants(Ty::BlockEntity)
+                    && let Some(Tag::List(items)) = child_mut(v, "block_entities")
+                {
                     for be in items {
                         // DSL.or(BLOCK_ENTITY, remainder): unknown ids stay as they are.
                         if block_entity_known(be, k) {
@@ -241,7 +401,9 @@ impl Walker<'_> {
                     }
                 }
                 self.list_of_field(Ty::BlockName, v, "block_ticks", "i");
-                if let Some(Tag::List(sections)) = child_mut(v, "sections") {
+                if (self.wants(Ty::Biome) || self.wants(Ty::BlockState))
+                    && let Some(Tag::List(sections)) = child_mut(v, "sections")
+                {
                     for s in sections {
                         if let Some(b) = child_mut(s, "biomes") {
                             self.list(Ty::Biome, b, "palette");
@@ -258,7 +420,9 @@ impl Walker<'_> {
             Ty::EntityChunk => self.list(Ty::EntityTree, v, "Entities"),
             Ty::Structure => {
                 self.list_of_field(Ty::EntityTree, v, "entities", "nbt");
-                if let Some(Tag::List(blocks)) = child_mut(v, "blocks") {
+                if self.wants(Ty::BlockEntity)
+                    && let Some(Tag::List(blocks)) = child_mut(v, "blocks")
+                {
                     for block in blocks {
                         if let Some(be) = child_mut(block, "nbt")
                             && block_entity_known(be, k)
@@ -404,7 +568,7 @@ impl Walker<'_> {
         let k = self.k;
         self.equipment(v);
         self.field(Ty::TextComponent, v, "CustomName");
-        let id = namespaced(&as_str(v.get("id")).unwrap_or_default());
+        let id = as_namespaced(v.get("id")).unwrap_or_default();
         let id = id.as_str();
         let listener = |w: &mut Self, v: &mut Tag| {
             if let Some(l) = child_mut(v, "listener")
@@ -540,7 +704,9 @@ impl Walker<'_> {
     fn level_chunk(&mut self, v: &mut Tag) {
         let k = self.k;
         self.list(Ty::EntityTree, v, "Entities");
-        if let Some(Tag::List(items)) = child_mut(v, "TileEntities") {
+        if self.wants(Ty::BlockEntity)
+            && let Some(Tag::List(items)) = child_mut(v, "TileEntities")
+        {
             for be in items {
                 if block_entity_known(be, k) {
                     self.walk(Ty::BlockEntity, be);
@@ -548,7 +714,9 @@ impl Walker<'_> {
             }
         }
         self.list_of_field(Ty::BlockName, v, "TileTicks", "i");
-        if let Some(Tag::List(sections)) = child_mut(v, "Sections") {
+        if (self.wants(Ty::Biome) || self.wants(Ty::BlockState))
+            && let Some(Tag::List(sections)) = child_mut(v, "Sections")
+        {
             for s in sections {
                 if k >= key(2832, 0) {
                     if let Some(b) = child_mut(s, "biomes") {
@@ -598,7 +766,7 @@ impl Walker<'_> {
     fn block_entity(&mut self, v: &mut Tag) {
         let k = self.k;
         self.field(Ty::DataComponents, v, "components");
-        let id = namespaced(&as_str(v.get("id")).unwrap_or_default());
+        let id = as_namespaced(v.get("id")).unwrap_or_default();
         let named_inventory = |w: &mut Self, v: &mut Tag| {
             w.list(Ty::ItemStack, v, "Items");
             w.field(Ty::TextComponent, v, "CustomName");
@@ -715,6 +883,7 @@ impl Walker<'_> {
             self.field(Ty::DataComponents, v, "components");
             return;
         }
+        flat::read_item_names(v, self.k);
         self.field(Ty::ItemName, v, "id");
         let Some(tag) = child_mut(v, "tag") else {
             return;
@@ -911,7 +1080,7 @@ impl Walker<'_> {
 
 /// Block entity ids the schema at `k` knows (others are read as remainder).
 pub fn block_entity_known(be: &Tag, k: Key) -> bool {
-    let id = namespaced(&as_str(be.get("id")).unwrap_or_default());
+    let id = as_namespaced(be.get("id")).unwrap_or_default();
     if k < flat::END {
         return flat::legacy_block_entity_known(&id, k);
     }
@@ -994,5 +1163,19 @@ const BLOCK_ENTITIES: &[&str] = &[
 
 /// Visit every value of `target` under a `root`-typed value read with schema `k`.
 pub fn walk(root: Ty, v: &mut Tag, k: Key, target: Ty, f: &mut dyn FnMut(&mut Tag)) {
-    Walker { k, target, f }.walk(root, v);
+    // Below `flat::END` reading a value also marks untyped trees and turns block name
+    // arrays into lists, whatever the target is, so those schemas walk everything.
+    let holders = if k < flat::END {
+        u64::MAX
+    } else {
+        HOLDERS[target as usize]
+    };
+    Walker {
+        k,
+        target,
+        holders,
+        parent: root,
+        f,
+    }
+    .walk(root, v);
 }

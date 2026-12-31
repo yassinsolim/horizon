@@ -321,6 +321,10 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         };
         let water = matches!(fluid, FluidKind::Water | FluidKind::FlowingWater);
         if water && self.level.dimension_type().water_evaporates {
+            // `isInValidBounds` first: outside the build height the bucket stays full.
+            if !self.is_in_valid_bounds(pos) {
+                return Pour::Failed;
+            }
             // WATER_EVAPORATES: the water hisses away.
             let pitch = 2.6 + (self.random().next_float() - self.random().next_float()) * 0.8;
             return planned(FluidChange::Hiss { pitch });

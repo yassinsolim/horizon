@@ -183,7 +183,9 @@ pub struct FireworkExplosion {
 }
 impl FireworkExplosion {
     fn read(r: &mut Reader) -> Result<Self> {
-        let ints = |r: &mut Reader| -> Result<Vec<i32>> { r.collect(1024, Reader::i32) };
+        // `ByteBufCodecs.list()` has no limit of its own; the packet's length is one.
+        let ints =
+            |r: &mut Reader| -> Result<Vec<i32>> { r.collect(r.remaining() / 4, Reader::i32) };
         Ok(Self {
             shape: r.varint()?,
             colors: ints(r)?,
@@ -311,10 +313,13 @@ impl Component {
             kind,
             component::CHARGED_PROJECTILES | component::BUNDLE_CONTENTS
         ) {
-            let n = r.count(1024)?;
-            return Ok(Self::Stacks(
-                (0..n).map(|_| Template::read(r)).collect::<Result<_>>()?,
-            ));
+            // Only ChargedProjectiles' list has a limit; a bundle's is the packet's length.
+            let max = if kind == component::CHARGED_PROJECTILES {
+                1024
+            } else {
+                r.remaining()
+            };
+            return r.collect(max, Template::read).map(Self::Stacks);
         }
         // A block predicate's exact component matchers hold components, these among them.
         if matches!(kind, component::CAN_PLACE_ON | component::CAN_BREAK) {
@@ -3692,6 +3697,45 @@ mod tests {
         let mut w = Writer::new();
         Slot::write(&Some(stack), &mut w);
         assert_eq!(w.data, bytes);
+    }
+
+    #[test]
+    fn only_charged_projectiles_limit_their_list() {
+        // `BundleContents` and a firework's colours are `ByteBufCodecs.list()`, without a
+        // limit; `ChargedProjectiles` is `list(1024)`.
+        let slot = |kind: i32, body: &dyn Fn(&mut Writer)| {
+            let mut w = Writer::new();
+            for value in [1, 7, 1, 0, kind] {
+                w.varint(value);
+            }
+            body(&mut w);
+            w.data
+        };
+        let templates = |w: &mut Writer| {
+            w.varint(1025);
+            for _ in 0..1025 {
+                w.data.extend([9, 1, 0, 0]);
+            }
+        };
+        let bundle = slot(component::BUNDLE_CONTENTS, &templates);
+        let stack = Slot::read(&mut Reader::new(&bundle)).unwrap().unwrap();
+        assert_eq!(
+            stack.component(component::BUNDLE_CONTENTS),
+            Some(&Component::Stacks(vec![Stack::new(9, 1); 1025]))
+        );
+        let quiver = slot(component::CHARGED_PROJECTILES, &templates);
+        assert!(Slot::read(&mut Reader::new(&quiver)).is_err());
+        let star = slot(component::FIREWORK_EXPLOSION, &|w| {
+            w.varint(0);
+            w.varint(1025);
+            w.data.extend([0; 4 * 1025]);
+            w.data.extend([0; 3]);
+        });
+        let stack = Slot::read(&mut Reader::new(&star)).unwrap().unwrap();
+        assert!(matches!(
+            stack.component(component::FIREWORK_EXPLOSION),
+            Some(Component::FireworkExplosion(star)) if star.colors == [0; 1025]
+        ));
     }
 
     #[test]

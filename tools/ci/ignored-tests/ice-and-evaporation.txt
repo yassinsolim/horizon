@@ -1,0 +1,5 @@
+horizon-world level::tests::ice::a_melting_standing_icicle_drops_itself lib daily resources
+horizon-world level::tests::ice::melting_ice_posts_its_destruction_in_every_dimension lib daily resources
+horizon-world level::tests::ice::mined_brittle_ice_leaves_no_water lib daily resources
+horizon-world level::tests::ice::water_beside_blue_ice_freezes_into_brittle_ice lib daily resources
+horizon-world level::tests::ice::water_does_not_evaporate_outside_the_build_height lib daily resources

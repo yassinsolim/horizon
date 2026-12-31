@@ -458,11 +458,12 @@ fn read_record(
     if len == 0 {
         return Ok(None); // "Chunk is allocated, but stream is missing"
     }
-    if len as u64 + 4 > (u64::from(offset & 255) * SECTOR as u64) {
+    let external = header[4] & 128 != 0;
+    if !external && len as u64 + 4 > (u64::from(offset & 255) * SECTOR as u64) {
         return Ok(None); // "Chunk stream is truncated"
     }
     let compression = Compression::try_from(header[4] & 127)?;
-    let compressed = if header[4] & 128 != 0 {
+    let compressed = if external {
         // `createExternalChunkInputStream`: the stub's length says nothing
         // about the stream in the `.mcc`, so a stub that also claims inline
         // data only warns; and a stub whose file is gone is a chunk that is

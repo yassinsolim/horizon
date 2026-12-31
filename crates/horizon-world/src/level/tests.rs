@@ -110,6 +110,8 @@ pub(crate) struct TestLevel {
     pub entity_boxes: Vec<Aabb>,
     /// `Level.getGameRules`.
     pub rules: GameRules,
+    /// `Level.dimension`: the overworld unless a test moves it.
+    pub dimension: Dimension,
     /// Positions whose block entity is a container (`block_entity_is_container`).
     pub containers: HashSet<BlockPos>,
     /// What `creaking_active` samples at every position; None reads the
@@ -178,6 +180,7 @@ impl TestLevel {
             .unwrap(),
             entity_boxes: Vec::new(),
             rules: GameRules::default(),
+            dimension: Dimension::Overworld,
             containers: HashSet::new(),
             creaking_active: None,
             disable_rail_duplication: false,
@@ -188,6 +191,9 @@ impl TestLevel {
 }
 impl crate::level::BlockEntityNeighbors for TestLevel {}
 impl LevelAccess for TestLevel {
+    fn dimension(&self) -> Dimension {
+        self.dimension
+    }
     fn game_rules(&self) -> GameRules {
         self.rules
     }
@@ -5999,6 +6005,7 @@ mod removal {
     include!("tests/removal.rs");
 }
 mod fluid_tick;
+mod ice;
 mod interact;
 mod pistons;
 mod portals;

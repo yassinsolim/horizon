@@ -172,8 +172,15 @@ pub fn use_remainder(stack: &ItemStack, default: Option<String>) -> Option<Strin
         return None;
     }
     if let Some(remainder) = data.and_then(|d| d.other("minecraft:use_remainder")) {
-        return match remainder.get("id") {
-            Some(Tag::String(id)) => Some(id.to_string_lossy()),
+        // The template codec also reads a bare item id.
+        let id = match remainder {
+            Tag::String(_) => Some(remainder),
+            _ => remainder.get("id"),
+        };
+        return match id {
+            Some(Tag::String(id)) => Some(horizon_world::datafix::dynamic::namespaced(
+                &id.to_string_lossy(),
+            )),
             _ => None,
         };
     }
@@ -2054,6 +2061,14 @@ mod tests {
         assert_eq!(
             use_remainder(&stack, Some("minecraft:glass_bottle".into())),
             None
+        );
+        let mut stack = ItemStack::new("minecraft:mushroom_stew", 1);
+        stack
+            .data_mut()
+            .set_other("minecraft:use_remainder", Some(Tag::String("bowl".into())));
+        assert_eq!(
+            use_remainder(&stack, None).as_deref(),
+            Some("minecraft:bowl")
         );
     }
 

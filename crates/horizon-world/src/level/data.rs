@@ -368,6 +368,7 @@ named_blocks! {
     wither_skeleton_skull = "wither_skeleton_skull",
     wither_skeleton_wall_skull = "wither_skeleton_wall_skull",
     blue_ice = "blue_ice",
+    brittle_ice = "brittle_ice",
     ice = "ice",
     frosted_ice = "frosted_ice",
     snow = "snow",

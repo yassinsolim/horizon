@@ -5892,7 +5892,7 @@ fn old_chunks_are_found_in_the_saved_records_and_old_poi_upgrade() {
     );
     // A 1.20.1 Nether chunk: upgraded it has no `blending_data` (only Overworld
     // chunks blend) and the current DataVersion, so only the saved record says
-    // it is older than blending (4997), as `IOWorker.isOldChunk` reads it.
+    // it is older than blending (5122), as `IOWorker.isOldChunk` reads it.
     write_old_record(
         &nether,
         "region",
@@ -5908,31 +5908,37 @@ fn old_chunks_are_found_in_the_saved_records_and_old_poi_upgrade() {
     let upgraded = nether.raw_chunk(0, 0).expect("the chunk reads");
     assert!(upgraded.tag.get("blending_data").is_none());
     assert_ne!(nether.old_chunk_bits(0, 0)[0] & 1, 0);
-    // One chunk's record tells the same, without the region's other chunks; a chunk this
-    // version saved, and one not saved, are not old.
-    let current = Record::Tag(Arc::new(NamedTag {
-        name: "".into(),
-        tag: Tag::compound([
-            ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
-            ("xPos", Tag::Int(1)),
-            ("zPos", Tag::Int(0)),
-            ("yPos", Tag::Int(0)),
-            ("Status", string("minecraft:full")),
-            ("sections", Tag::List(Vec::new())),
-        ]),
-    }));
+    // One chunk's record tells the same, without the region's other chunks; a chunk 26.3
+    // saved is old too, and one this version saved, or one not saved, is not.
+    let saved_by = |x: i32, version: i32| {
+        Record::Tag(Arc::new(NamedTag {
+            name: "".into(),
+            tag: Tag::compound([
+                ("DataVersion", Tag::Int(version)),
+                ("xPos", Tag::Int(x)),
+                ("zPos", Tag::Int(0)),
+                ("yPos", Tag::Int(0)),
+                ("Status", string("minecraft:full")),
+                ("sections", Tag::List(Vec::new())),
+            ]),
+        }))
+    };
     super::write_region_records(
         &nether.root,
         &nether.regions,
         "region",
         None,
-        &[((1, 0), &current)],
+        &[
+            ((1, 0), &saved_by(1, WORLD_DATA_VERSION)),
+            ((3, 0), &saved_by(3, 5023)),
+        ],
     )
     .unwrap();
     assert!(nether.is_old_chunk(0, 0));
     assert!(!nether.is_old_chunk(1, 0));
     assert!(!nether.is_old_chunk(2, 0));
-    assert_eq!(nether.old_chunk_bits(0, 0)[0] & 0b110, 0);
+    assert!(nether.is_old_chunk(3, 0));
+    assert_eq!(nether.old_chunk_bits(0, 0)[0] & 0b1111, 0b1001);
     // A POI record of before 1.14.4 (no DataVersion, read as 1945): its
     // sections at the root, which 1946 moved under `Sections`.
     let overworld = SaveDir::new(
