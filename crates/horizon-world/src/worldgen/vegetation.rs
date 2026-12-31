@@ -469,19 +469,14 @@ impl HugeMushroomFeature {
         }
         Ok(())
     }
+    /// `trySetValue` on each face: a property the cap's state lacks is left
+    /// out, the others are still set.
     fn faces(&self, state: BlockStateId, faces: &[(&str, bool)]) -> BlockStateId {
-        if faces
-            .iter()
-            .all(|(name, _)| self.blocks.properties.value(state, name).is_some())
-        {
-            faces.iter().fold(state, |state, (name, value)| {
-                self.blocks
-                    .with(state, name, if *value { "true" } else { "false" })
-                    .unwrap_or(state)
-            })
-        } else {
-            state
-        }
+        faces.iter().fold(state, |state, (name, value)| {
+            self.blocks
+                .with(state, name, if *value { "true" } else { "false" })
+                .unwrap_or(state)
+        })
     }
     pub(crate) fn place<W: FeatureWorld + PlacementContext, R: RandomSource>(
         &self,
@@ -966,6 +961,17 @@ mod tests {
                 ]));
             }
         }
+        // A mod's block with two side faces and no `up`.
+        for east in ["false", "true"] {
+            for west in ["false", "true"] {
+                let props = [("east", east), ("west", west)]
+                    .map(|(name, value)| (name.into(), Tag::String(value.into())));
+                states.push(Tag::compound([
+                    ("id", Tag::String("example:railing".into())),
+                    ("properties", Tag::Compound(BTreeMap::from(props))),
+                ]));
+            }
+        }
         let mut defaults: BTreeMap<_, _> = names
             .iter()
             .enumerate()
@@ -974,6 +980,10 @@ mod tests {
         defaults.insert(
             "minecraft:pale_moss_carpet".into(),
             Tag::Int(names.len() as i32),
+        );
+        defaults.insert(
+            "example:railing".into(),
+            Tag::Int(names.len() as i32 + 2 * 81),
         );
         let registry = BlockRegistry::from_nbt(&Tag::compound([
             ("DataVersion", Tag::Int(crate::DATA_VERSION)),
@@ -1003,7 +1013,7 @@ mod tests {
         let blocks = names
             .iter()
             .copied()
-            .chain(["minecraft:pale_moss_carpet"])
+            .chain(["minecraft:pale_moss_carpet", "example:railing"])
             .map(|name| (name.into(), Tag::Byte(0)))
             .collect();
         let properties = BlockPropertiesRegistry::from_nbt(
@@ -1054,5 +1064,41 @@ mod tests {
             MultifaceGrowthFeature::decode(json, &bindings),
             Err(DecodeError::Field("multiface block"))
         ));
+    }
+
+    /// `trySetValue` per property: a cap of a block with side faces but no
+    /// `up` still gets its sides.
+    #[test]
+    fn a_mushroom_cap_sets_the_faces_its_block_has() {
+        let bindings = modded_multiface_bindings();
+        let providers =
+            StateProviderBindings::new(bindings.registry(), BTreeSet::new(), &BTreeMap::new())
+                .unwrap();
+        let provider = BlockStateProvider::from_json(r#"{"id":"minecraft:stone"}"#, &providers);
+        let provider = provider.unwrap();
+        let feature = HugeMushroomFeature {
+            red: true,
+            cap: provider.clone(),
+            stem: provider,
+            foliage_radius: 2,
+            can_place_on: BlockPredicate::True,
+            blocks: bindings.tree_blocks().unwrap(),
+        };
+        // The railing's four states follow the names' and the moss carpet's.
+        let railing = |east: bool, west: bool| {
+            BlockStateId(5 + 2 * 81 + u32::from(east) * 2 + u32::from(west))
+        };
+        assert_eq!(
+            feature.faces(
+                railing(true, false),
+                &[("west", true), ("east", false), ("up", true)]
+            ),
+            railing(false, true)
+        );
+        // A block with none of the faces keeps its state.
+        assert_eq!(
+            feature.faces(BlockStateId(3), &[("west", true), ("up", true)]),
+            BlockStateId(3)
+        );
     }
 }

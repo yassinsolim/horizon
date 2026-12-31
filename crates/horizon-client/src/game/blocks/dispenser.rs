@@ -689,6 +689,7 @@ impl Game<'_> {
             | "minecraft:blue_egg"
             | "minecraft:brown_egg"
             | "minecraft:snowball"
+            | "minecraft:ice_ball"
             | "minecraft:experience_bottle"
             | "minecraft:splash_potion"
             | "minecraft:lingering_potion"
@@ -772,18 +773,8 @@ impl Game<'_> {
             }
             return Ok((self.default_execute(pos, facing, stack), CLICK));
         }
-        let swallowable = self
-            .res
-            .items()
-            .item_tags
-            .get("minecraft:sulfur_cube_swallowable")
-            .is_some_and(|t| t.contains(&*stack.item));
-        if swallowable {
-            let front = offset(pos, facing);
-            if self.sulfur_cube_swallow(front, &stack) {
-                return Ok((shrink(stack), CLICK));
-            }
-            return Ok((self.default_execute(pos, facing, stack), CLICK));
+        if self.equip_sulfur_cube(pos, facing, &stack) {
+            return Ok((shrink(stack), CLICK));
         }
         // 26.4: a spawn egg's dispense_behavior list is [spawn_mob]; with
         // ENTITY_DATA removed its type is null and the behavior chain fails
@@ -1854,10 +1845,10 @@ impl Game<'_> {
         // The chain is equip-sulfur-cube before spawn-TNT: `tnt_explodes`
         // gates only the priming (`tnt_prime_allowed` below), so a cube in
         // front still swallows the block with the rule off.
-        let front = offset(pos, facing);
-        if self.sulfur_cube_swallow(front, &stack) {
+        if self.equip_sulfur_cube(pos, facing, &stack) {
             return (shrink(stack), CLICK);
         }
+        let front = offset(pos, facing);
         let target = Self::pos_of(front);
         if !self.tnt_prime_allowed(target) {
             return (Some(stack), FAIL);
@@ -1967,6 +1958,9 @@ impl Game<'_> {
                 self.set_golem_head(head, pumpkin)?;
                 self.post_block_game_event("minecraft:block_place", head, None, None);
             }
+            return Ok((shrink(stack), CLICK));
+        }
+        if self.equip_sulfur_cube(pos, facing, &stack) {
             return Ok((shrink(stack), CLICK));
         }
         let mut stack = stack;
@@ -2150,6 +2144,9 @@ impl Game<'_> {
                 return Ok((shrink(stack), CLICK));
             }
             return Ok((Some(stack), FAIL));
+        }
+        if self.equip_sulfur_cube(pos, facing, &stack) {
+            return Ok((shrink(stack), CLICK));
         }
         Ok((self.default_execute(pos, facing, stack), CLICK))
     }
@@ -2708,6 +2705,16 @@ impl Game<'_> {
             return true;
         }
         false
+    }
+    /// `EquipSulfurCubeDispenseBehavior`: a cube in front swallows one of a
+    /// `#sulfur_cube_swallowable` stack.
+    fn equip_sulfur_cube(&mut self, pos: Pos, facing: Direction, stack: &ItemStack) -> bool {
+        self.res
+            .items()
+            .item_tags
+            .get("minecraft:sulfur_cube_swallowable")
+            .is_some_and(|t| t.contains(&*stack.item))
+            && self.sulfur_cube_swallow(offset(pos, facing), stack)
     }
     fn dispense_honeycomb(
         &mut self,
@@ -3607,6 +3614,61 @@ mod tests {
             assert_eq!(event, CLICK, "the cube swallows with the rule off");
             assert_eq!(left.map(|s| s.count), Some(1));
             assert_eq!(game.mobs[0].extra.body_id(), Some("minecraft:tnt"));
+        });
+    }
+
+    /// `carved_pumpkin.json` and `glowstone.json` run `equip_sulfur_cube`
+    /// after their own behaviour and before the equip or the drop.
+    #[test]
+    #[ignore = "daily"]
+    fn a_sulfur_cube_swallows_a_dispensed_pumpkin_and_glowstone() {
+        for item in ["minecraft:carved_pumpkin", "minecraft:glowstone"] {
+            super::super::native_entity_refs::tests::with_game(|game| {
+                game.world.chunks.insert(
+                    (0, 0),
+                    std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+                );
+                let kind = game
+                    .res
+                    .mob_types()
+                    .get("minecraft:sulfur_cube")
+                    .unwrap()
+                    .clone();
+                game.mobs
+                    .push(Mob::new(12, kind, Vec3::new(1.5, 0.0, 0.5), 0.0));
+                let left = game
+                    .dispense_item((0, 0, 0), Direction::East, ItemStack::new(item, 2))
+                    .unwrap();
+                assert_eq!(left.map(|s| s.count), Some(1), "{item}");
+                assert_eq!(game.mobs[0].extra.body_id(), Some(item));
+                assert!(game.dropped.is_empty(), "{item} is not dropped too");
+            });
+        }
+    }
+
+    /// `Items.ICE_BALL` dispenses with `default_projectile`, as a snowball.
+    #[test]
+    #[ignore = "daily"]
+    fn a_dispensed_ice_ball_is_thrown() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            let left = game
+                .dispense_item(
+                    (0, 0, 0),
+                    Direction::East,
+                    ItemStack::new("minecraft:ice_ball", 2),
+                )
+                .unwrap();
+            assert_eq!(left.map(|s| s.count), Some(1));
+            assert!(game.dropped.is_empty(), "thrown, not dropped");
+            assert_eq!(game.creatures.projectiles.len(), 1);
+            assert!(matches!(
+                game.creatures.projectiles[0].kind,
+                ProjectileKind::IceBall
+            ));
         });
     }
 

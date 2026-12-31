@@ -853,17 +853,11 @@ impl Game<'_> {
                 .sum::<f64>()
                 < 9.0
         };
-        // The enchantment's `sweeping_damage_ratio` attribute modifier (level /
-        // (level + 1)) on the attribute's 0 to 1 range.
-        let ratio = self
-            .res
-            .stations()
-            .enchantments
-            .attribute_add(
-                self.inventory[self.selected].as_ref(),
-                "minecraft:sweeping_damage_ratio",
-            )
-            .clamp(0.0, 1.0) as f32;
+        // `(float)getAttributeValue(SWEEPING_DAMAGE_RATIO)`: Sweeping Edge's
+        // modifier along with any other source of the attribute.
+        let ratio = player
+            .attribute("minecraft:sweeping_damage_ratio")
+            .unwrap_or(0.0) as f32;
         // `f` of doSweepAttack: the attack damage attribute after
         // baseDamageScaleFactor (a sweep is never a smash or a critical hit).
         let spin = self.player.as_ref().map_or(0.0, |p| p.auto_spin_attack_dmg);
@@ -1184,6 +1178,43 @@ mod tests {
         // baseDamageScaleFactor at 0.95 strength.
         let scaled = sweep_base_damage(0.5, 8.0, 0.95);
         assert!((scaled - (1.0 + 0.5 * 8.0 * (0.2 + 0.95 * 0.95 * 0.8))).abs() < 1e-6);
+    }
+
+    /// `getAttributeValue(SWEEPING_DAMAGE_RATIO)`: a modifier that is not
+    /// Sweeping Edge's (another item's, `/attribute`'s) strengthens the sweep.
+    #[test]
+    #[ignore = "daily"]
+    fn a_sweep_reads_the_players_sweeping_damage_ratio() {
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            let kind = game.res.mob_types().get("minecraft:cow").unwrap().clone();
+            let mut lost = |ratio: f64| {
+                game.mobs.clear();
+                let at = Vec3::new(3.0, 64.0, 5.0);
+                let cow = horizon_client::mobs::Mob::new(50, kind.clone(), at, 0.0);
+                let before = cow.health;
+                game.mobs.push(cow);
+                game.as_guest(12, |g| {
+                    let player = g.player.as_mut().unwrap();
+                    player.position = Vec3::new(2.0, 64.0, 5.0);
+                    player
+                        .set_modifier(
+                            "minecraft:sweeping_damage_ratio",
+                            "test:ratio",
+                            ratio,
+                            "add_value",
+                            ratio != 0.0,
+                        )
+                        .unwrap();
+                    let area = Aabb::new(at, Vec3::new(3.5, 65.0, 5.5));
+                    g.sweep_damage(area, Spared::Nothing, 1.0);
+                })
+                .unwrap();
+                before - game.mobs[0].health
+            };
+            // An empty hand's attack damage is 1: 1 + ratio * 1.
+            assert_eq!(lost(0.0), 1.0);
+            assert_eq!(lost(1.0), 2.0);
+        });
     }
 
     /// A hit takes the mace one point (`Weapon.itemDamagePerAttack`): a part of the mace that

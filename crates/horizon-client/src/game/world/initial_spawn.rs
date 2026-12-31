@@ -376,7 +376,7 @@ impl Game<'_> {
         self.process_level_events()
     }
     /// The block at `pos` has no collision shape.
-    pub(super) fn collision_empty(&self, pos: [i32; 3]) -> bool {
+    pub(in crate::game) fn collision_empty(&self, pos: [i32; 3]) -> bool {
         let mut scene = SceneCollisions {
             world: &self.world,
             binding: self.collision,

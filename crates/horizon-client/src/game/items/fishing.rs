@@ -1039,8 +1039,7 @@ impl Game<'_> {
         if f.fluid == Fluid::Water
             && f.fluid_level == 8
             && !f.fluid_falling
-            && !f.full_collision
-            && !f.legacy_solid
+            && self.collision_empty([x, y, z])
         {
             1
         } else {

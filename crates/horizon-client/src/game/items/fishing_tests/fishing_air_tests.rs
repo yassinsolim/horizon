@@ -43,6 +43,14 @@ fn cave_air_above_a_water_source_is_open_water_and_catches_treasure() {
     game.world.set(5, 62, 5, stone).unwrap();
     assert!(!game.calculate_open_water([5, 61, 5]));
     game.world.set(5, 62, 5, cave_air).unwrap();
+    // `getCollisionShape(..).isEmpty()`: a sea pickle's source has a small
+    // shape, so it is not open water; kelp's source has none.
+    for (name, open) in [("minecraft:sea_pickle", false), ("minecraft:kelp", true)] {
+        let state = game.pack.assets.registry.default_state(name).unwrap();
+        game.world.set(5, 60, 5, state).unwrap();
+        assert_eq!(game.calculate_open_water([5, 61, 5]), open, "{name}");
+    }
+    game.world.set(5, 60, 5, water).unwrap();
 
     // The flag the hook's retrieval reads: `gameplay/fishing`'s treasure entry is
     // conditioned on `in_open_water`, so the cave's air decides whether treasure comes.

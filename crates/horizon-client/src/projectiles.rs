@@ -2418,7 +2418,9 @@ impl Projectile {
             return 0.0;
         };
         let v = self.velocity;
-        let speed = (v.x * v.x + v.y * v.y + v.z * v.z).sqrt();
+        // `float pow = (float)getDeltaMovement().length()`: the speed is
+        // rounded to a float before the product, which stays a double.
+        let speed = f64::from((v.x * v.x + v.y * v.y + v.z * v.z).sqrt() as f32);
         let mut damage = (speed * base_damage).clamp(0.0, f64::from(i32::MAX)).ceil() as i32;
         if critical {
             let bonus = self.random.0.next_int_bound(damage / 2 + 2).unwrap_or(0);
@@ -3831,6 +3833,10 @@ mod tests {
         );
         p.velocity = Vec3::new(3.0, 0.0, 0.0);
         // ceil(3 * 2) = 6 for a non-critical arrow.
+        assert_eq!(p.arrow_damage(), 6.0);
+        // AbstractArrow.onHitEntity rounds the speed to a float first: a
+        // speed a double hair over 3 is 3, not a seventh point of damage.
+        p.velocity = Vec3::new(3.000_000_000_1, 0.0, 0.0);
         assert_eq!(p.arrow_damage(), 6.0);
     }
     #[test]

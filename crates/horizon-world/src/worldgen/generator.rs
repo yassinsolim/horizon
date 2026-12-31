@@ -1271,9 +1271,8 @@ where
                 Some(chunk) => chunk,
                 None => self.biome_chunk(worker, around(i as i32))?,
             };
-            let mut section = 0;
-            let mut last = None;
-            while let Some(biomes) = chunk.section(section) {
+            for biomes in chunk.distinct_sections() {
+                let mut last = None;
                 for &id in biomes {
                     if last == Some(id) {
                         continue;
@@ -1290,7 +1289,6 @@ where
                         seen_spill[spill_word] |= 1 << (id.0 % 64);
                     }
                 }
-                section += 1;
             }
             neighbors_opt[i] = Some(chunk);
         }

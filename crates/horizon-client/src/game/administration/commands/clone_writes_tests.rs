@@ -131,6 +131,44 @@ fn a_clone_into_the_nether_counts_by_the_nether_build_height() {
     assert_eq!(game.dim, here, "the command's level is back");
 }
 
+/// `toDimension.getBlockTicks().copyAreaFrom(fromDimension.getBlockTicks(), ..)`:
+/// the block ticks waiting in the source level come along to the other level,
+/// not the ones waiting at the same place in the destination.
+#[test]
+#[ignore = "daily"]
+fn a_clone_between_levels_copies_the_source_levels_block_ticks() {
+    use horizon_core::position::BlockPos;
+    use horizon_core::ticks::TickPriority;
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    let here = game.dim;
+    load_chunk(&mut game, 0, 0);
+    load_chunk_in(&mut game, Dim::Nether, here);
+    let [stone, oak] = ["minecraft:stone_button", "minecraft:oak_button"].map(|name| {
+        let state = game.pack.assets.registry.default_state(name).unwrap();
+        game.res.behaviours().block(state)
+    });
+    let (from, to) = (BlockPos::new(1, 100, 1), BlockPos::new(5, 100, 5));
+    assert!(game.run_command("setblock 1 100 1 stone_button strict"));
+    game.block_ticks
+        .schedule_block(0, from, stone, 20, TickPriority::Normal);
+    game.enter_command_level(Dim::Nether);
+    game.block_ticks
+        .schedule_block(0, from, oak, 20, TickPriority::Normal);
+    game.enter_command_level(here);
+    assert!(
+        run(
+            &mut game,
+            "clone 1 100 1 1 100 1 to minecraft:the_nether 5 100 5"
+        )
+        .0
+    );
+    game.enter_command_level(Dim::Nether);
+    assert!(game.block_ticks.has_block_tick(to, stone));
+    assert!(!game.block_ticks.has_block_tick(to, oak));
+    game.enter_command_level(here);
+}
+
 /// The corners' columns are loaded, a column a box spans is not: vanilla
 /// refuses the clone (`Level.hasChunksAt` walks every column of both boxes).
 #[test]

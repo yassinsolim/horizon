@@ -25,6 +25,7 @@ use horizon_core::{
 };
 pub use library::MaterialRuleLibrary;
 pub use noise::MaterialNoiseSources;
+pub(crate) use rule::ColumnBand;
 use rule::CompiledRule;
 pub use rule::{BandRule, CompiledSurfaceRule, SurfaceFill, SurfaceVariants};
 pub use rule::{MaterialRule, MaterialRuleError};
@@ -362,6 +363,25 @@ impl<S: MaterialSurfaceQueries> Context<S> {
         }
         self.secondary
     }
+    /// The most stone at which the stone-depth condition measuring `depth`
+    /// holds in the current column.
+    #[inline]
+    fn stone_depth_limit(&mut self, depth: StoneDepth) -> i32 {
+        let surface = if depth.add_surface_depth {
+            self.depth
+        } else {
+            0
+        };
+        let secondary = if depth.secondary_depth_range == 0 {
+            0
+        } else {
+            (0.0 + ((self.secondary() - -1.0) / (1.0 - -1.0))
+                * (f64::from(depth.secondary_depth_range) - 0.0)) as i32
+        };
+        1i32.wrapping_add(depth.offset)
+            .wrapping_add(surface)
+            .wrapping_add(secondary)
+    }
 }
 struct Compiled<R: RandomSource> {
     kind: Kind<R>,
@@ -387,13 +407,24 @@ enum Kind<R: RandomSource> {
     Not(Box<Compiled<R>>),
 }
 /// What a specialised rule may assume about every position it is applied to
-/// (`CompiledRule::specialize`): its y lies in `low..=high`, and whether it is
-/// at or above the column's preliminary surface level, when known.
+/// (`CompiledRule::specialize`): its y lies in `low..=high`, whether it is at
+/// or above the column's preliminary surface level, when known, and whether it
+/// is `deep`: further from the floor above it and the ceiling below it than
+/// any stone-depth condition of the rule reaches (`SurfaceVariants::depths`).
 #[derive(Clone, Copy, Debug)]
 pub struct Facts {
     pub low: i32,
     pub high: i32,
     pub above_surface: Option<bool>,
+    pub deep: bool,
+}
+/// What one stone-depth condition measures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StoneDepth {
+    offset: i32,
+    add_surface_depth: bool,
+    secondary_depth_range: i32,
+    ceiling: bool,
 }
 impl<R: RandomSource> Clone for Kind<R>
 where
@@ -497,6 +528,7 @@ impl<R: RandomSource> Compiled<R> {
         match &self.kind {
             Kind::Constant(value) => Some(*value),
             Kind::Simple(MaterialCondition::AbovePreliminarySurface) => facts.above_surface,
+            Kind::Simple(MaterialCondition::StoneDepth { .. }) if facts.deep => Some(false),
             Kind::Gradient { low, high, .. } => {
                 if facts.high <= *low {
                     Some(true)
@@ -511,15 +543,50 @@ impl<R: RandomSource> Compiled<R> {
         }
     }
     /// The first y of each band its vertical gradients decide differently
-    /// from the band below, and whether the preliminary surface is asked for.
-    fn inputs(&self, starts: &mut Vec<i32>, surface: &mut bool) {
+    /// from the band below, the stone depths it measures, and whether the
+    /// preliminary surface is asked for.
+    fn inputs(&self, starts: &mut Vec<i32>, depths: &mut Vec<StoneDepth>, surface: &mut bool) {
         match &self.kind {
             // True at and below `low`, random between, false at and above
             // `high`: decided within each band these bound.
             Kind::Gradient { low, high, .. } => starts.extend([low.saturating_add(1), *high]),
             Kind::Simple(MaterialCondition::AbovePreliminarySurface) => *surface = true,
-            Kind::Not(child) => child.inputs(starts, surface),
+            &Kind::Simple(MaterialCondition::StoneDepth {
+                offset,
+                add_surface_depth,
+                secondary_depth_range,
+                ceiling,
+            }) => {
+                let depth = StoneDepth {
+                    offset,
+                    add_surface_depth,
+                    secondary_depth_range,
+                    ceiling,
+                };
+                if !depths.contains(&depth) {
+                    depths.push(depth);
+                }
+            }
+            Kind::Not(child) => child.inputs(starts, depths, surface),
             _ => {}
+        }
+    }
+    /// Whether testing this condition can neither fail nor sample the
+    /// preliminary surface, so a test whose value cannot matter may be left
+    /// out.
+    fn skippable(&self) -> bool {
+        match &self.kind {
+            Kind::Constant(_) | Kind::Gradient { .. } => true,
+            Kind::Simple(condition) => matches!(
+                condition,
+                MaterialCondition::Hole
+                    | MaterialCondition::Steep
+                    | MaterialCondition::YAbove { .. }
+                    | MaterialCondition::Water { .. }
+                    | MaterialCondition::StoneDepth { .. }
+            ),
+            Kind::Not(child) => child.skippable(),
+            Kind::Biome(_) | Kind::BiomeIds(_) | Kind::Noise { .. } => false,
         }
     }
     /// Retained cache budget units for this condition: AST nodes plus owned
@@ -773,18 +840,13 @@ impl<R: RandomSource> Compiled<R> {
                 } else {
                     context.stone_above
                 };
-                let surface = if *add_surface_depth { context.depth } else { 0 };
-                let secondary = if *secondary_depth_range == 0 {
-                    0
-                } else {
-                    (0.0 + ((context.secondary() - -1.0) / (1.0 - -1.0))
-                        * (f64::from(*secondary_depth_range) - 0.0)) as i32
-                };
                 stone
-                    <= 1i32
-                        .wrapping_add(*offset)
-                        .wrapping_add(surface)
-                        .wrapping_add(secondary)
+                    <= context.stone_depth_limit(StoneDepth {
+                        offset: *offset,
+                        add_surface_depth: *add_surface_depth,
+                        secondary_depth_range: *secondary_depth_range,
+                        ceiling: *ceiling,
+                    })
             }
             Kind::Gradient { low, high, random } => {
                 let y = context.position.y;
