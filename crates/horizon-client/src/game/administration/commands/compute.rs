@@ -19,6 +19,30 @@ pub(in crate::game) struct ComputeContext {
 /// An ArithmeticException's message.
 type Arith = String;
 
+/// `Quotient`, `Modulus`, `FloorQuotient` and `FloorModulus.getIntUnsafe`:
+/// `Math.divideExact`, `%`, `Math.floorDivExact` and `Math.floorMod` of `a`
+/// and `b`, failing with the message of the exception Java throws.
+fn int_division(op: &str, a: i32, b: i32) -> Result<i32, Arith> {
+    if b == 0 {
+        return Err("/ by zero".into());
+    }
+    let overflow = || "integer overflow".to_owned();
+    Ok(match op {
+        "div" => a.checked_div(b).ok_or_else(overflow)?,
+        "mod" => a.wrapping_rem(b),
+        "floor_mod" => {
+            let rem = a.wrapping_rem_euclid(b);
+            rem + if b < 0 && rem != 0 { b } else { 0 }
+        }
+        _ => {
+            if a == i32::MIN && b == -1 {
+                return Err(overflow());
+            }
+            a.div_euclid(b) - if b < 0 && a.rem_euclid(b) != 0 { 1 } else { 0 }
+        }
+    })
+}
+
 impl Game<'_> {
     /// A provider argument: its registry id (None when inline) and value.
     pub(in crate::game) fn provider_arg(
@@ -212,22 +236,7 @@ impl Game<'_> {
                     }
                     "div" | "mod" | "floor_div" | "floor_mod" => {
                         let (a, b) = (field(self, "left")?, field(self, "right")?);
-                        if b == 0 {
-                            return Err("/ by zero".into());
-                        }
-                        match ty.as_str() {
-                            "div" => a.wrapping_div(b),
-                            "mod" => a.wrapping_rem(b),
-                            "floor_mod" => {
-                                a.rem_euclid(b) + if b < 0 && a.rem_euclid(b) != 0 { b } else { 0 }
-                            }
-                            _ => {
-                                if a == i32::MIN && b == -1 {
-                                    return Err(overflow());
-                                }
-                                a.div_euclid(b) - if b < 0 && a.rem_euclid(b) != 0 { 1 } else { 0 }
-                            }
-                        }
+                        int_division(ty.as_str(), a, b)?
                     }
                     "pow" => {
                         let (base, exp) = (field(self, "base")?, field(self, "exponent")?);
@@ -560,6 +569,24 @@ impl Game<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Math.floorMod(Integer.MIN_VALUE, -1)` is 0; the sign follows the
+    /// divisor everywhere else.
+    #[test]
+    fn a_floor_mod_of_the_lowest_int_by_minus_one_is_zero() {
+        assert_eq!(int_division("floor_mod", i32::MIN, -1), Ok(0));
+        assert_eq!(int_division("floor_mod", 7, -2), Ok(-1));
+        assert_eq!(int_division("floor_mod", -7, 2), Ok(1));
+    }
+    /// `Math.divideExact(Integer.MIN_VALUE, -1)` throws rather than wrapping.
+    #[test]
+    fn a_quotient_that_overflows_fails() {
+        assert_eq!(
+            int_division("div", i32::MIN, -1),
+            Err("integer overflow".to_owned())
+        );
+        assert_eq!(int_division("div", -7, 2), Ok(-3));
+    }
 
     #[test]
     #[ignore = "daily"]

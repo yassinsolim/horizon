@@ -2220,9 +2220,19 @@ impl ItemFrame {
             "minecraft:item_frame"
         }
     }
-    /// `ItemFrame.createBoundingBox`: a framed map spans the whole block, or the
+    /// `ItemFrame.calculateBoundingBox`: a framed map spans the whole block, or the
     /// `entity_size` answer's box centered on the frame when a listener changed its size.
     pub fn bounds(&self) -> ([f64; 3], [f64; 3]) {
+        let map = self.item.as_ref().and_then(|item| item.data()?.map_id);
+        self.bounding_box(map.is_some())
+    }
+    /// `ItemFrame.getPopBox`: the box `survives` and `canCoexist` test, which a
+    /// framed map does not widen.
+    pub fn pop_bounds(&self) -> ([f64; 3], [f64; 3]) {
+        self.bounding_box(false)
+    }
+    /// `ItemFrame.createBoundingBox`.
+    fn bounding_box(&self, framed_map: bool) -> ([f64; 3], [f64; 3]) {
         let s = self.step().map(f64::from);
         let c: [f64; 3] = std::array::from_fn(|i| f64::from(self.pos[i]) + 0.5 - s[i] * 0.46875);
         let [w, height, _] = self.dims();
@@ -2234,8 +2244,7 @@ impl ItemFrame {
                 std::array::from_fn(|i| c[i] + size[i] / 2.0),
             );
         }
-        let map = self.item.as_ref().and_then(|item| item.data()?.map_id);
-        let width = if map.is_some() { 1.0 } else { 0.75 };
+        let width = if framed_map { 1.0 } else { 0.75 };
         let size: [f64; 3] = std::array::from_fn(|i| if s[i] != 0.0 { 0.0625 } else { width });
         (
             std::array::from_fn(|i| c[i] - size[i] / 2.0),
@@ -3997,6 +4006,41 @@ mod destroyed_bundle_environment_tests {
                 .data()
                 .is_none_or(|d| d.bundle_contents.is_empty()),
             "the destroyed bundle keeps nothing inside"
+        );
+    }
+}
+#[cfg(test)]
+mod item_frame_pop_box_tests {
+    use super::*;
+
+    /// `ItemFrame.getPopBox` is `createBoundingBox(pos, direction, false)`: a
+    /// framed map widens the frame's bounding box to the whole block face, but
+    /// the box tested against blocks and other hanging entities stays 0.75 wide.
+    #[test]
+    fn a_framed_map_keeps_the_narrow_pop_box() {
+        let mut map = ItemStack::new("minecraft:filled_map", 1);
+        map.data_mut().map_id = Some(3);
+        let frame = ItemFrame {
+            attachment_lifetime: Default::default(),
+            join: Default::default(),
+            id: 1,
+            pos: [0, 64, 0],
+            facing: 3,
+            glow: false,
+            item: Some(map),
+            rotation: 0,
+            drop_chance: 1.0,
+            fixed: false,
+            invisible: false,
+            check_interval: 0,
+            custom_name: None,
+            random: EntityRandom::own(crate::random_source::entity()),
+            size_answer: None,
+        };
+        assert_eq!(frame.bounds(), ([0.0, 64.0, 0.0], [1.0, 65.0, 0.0625]));
+        assert_eq!(
+            frame.pop_bounds(),
+            ([0.125, 64.125, 0.0], [0.875, 64.875, 0.0625])
         );
     }
 }

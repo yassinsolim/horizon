@@ -143,6 +143,105 @@ impl BoundFluidSet {
             .get(state)
             .is_some_and(|value| value.kind().mask() & self.mask != 0)
     }
+    /// `MatchingFluidsPredicate.test`: the fluid is in the set and its state
+    /// passes `properties`.
+    pub fn contains_matching(
+        &self,
+        state: BlockStateId,
+        properties: &FluidStateProperties,
+    ) -> bool {
+        self.table
+            .get(state)
+            .is_some_and(|value| value.kind().mask() & self.mask != 0 && properties.matches(value))
+    }
+}
+
+/// `StatePropertiesPredicate` over a fluid state. 26.4's `FlowingFluid`
+/// states hold `source` and `level` (1 to 8) and the empty fluid holds none;
+/// a property the state lacks never matches.
+#[derive(Clone, Debug, Default)]
+pub struct FluidStateProperties(Vec<(Option<FluidProperty>, ValueMatcher)>);
+#[derive(Clone, Copy, Debug)]
+enum FluidProperty {
+    Source,
+    Level,
+}
+impl FluidProperty {
+    /// `Property.getValue(String)`: `BooleanProperty` reads `true` and
+    /// `false`, `IntegerProperty` an integer within its range.
+    fn value(self, text: &str) -> Option<i32> {
+        match self {
+            Self::Source => match text {
+                "true" => Some(1),
+                "false" => Some(0),
+                _ => None,
+            },
+            Self::Level => crate::registry::java_integer(text).filter(|v| (1..=8).contains(v)),
+        }
+    }
+}
+#[derive(Clone, Debug)]
+enum ValueMatcher {
+    Exact(String),
+    Range {
+        min: Option<String>,
+        max: Option<String>,
+    },
+}
+impl FluidStateProperties {
+    /// `StatePropertiesPredicate.CODEC`: each property maps to an exact value
+    /// or to a `min`/`max` range, both bounds optional.
+    pub fn from_json(json: &str) -> Result<Self, DecodeError> {
+        let bound =
+            |range: &serde_json::Map<String, serde_json::Value>, key: &str| match range.get(key) {
+                None => Ok(None),
+                Some(serde_json::Value::String(value)) => Ok(Some(value.clone())),
+                Some(_) => Err(DecodeError::Field("fluid state property range")),
+            };
+        let properties: BTreeMap<String, serde_json::Value> = serde_json::from_str(json)?;
+        properties
+            .into_iter()
+            .map(|(name, value)| {
+                let property = match name.as_str() {
+                    "source" => Some(FluidProperty::Source),
+                    "level" => Some(FluidProperty::Level),
+                    _ => None,
+                };
+                let matcher = match value {
+                    serde_json::Value::String(value) => ValueMatcher::Exact(value),
+                    serde_json::Value::Object(range) => ValueMatcher::Range {
+                        min: bound(&range, "min")?,
+                        max: bound(&range, "max")?,
+                    },
+                    _ => return Err(DecodeError::Field("fluid state property")),
+                };
+                Ok((property, matcher))
+            })
+            .collect::<Result<_, _>>()
+            .map(Self)
+    }
+    /// `StatePropertiesPredicate.matches(FluidState)`.
+    pub fn matches(&self, state: crate::fluid::FluidState) -> bool {
+        self.0.iter().all(|(property, matcher)| {
+            let Some(property) = property.filter(|_| state.kind() != FluidKind::Empty) else {
+                return false;
+            };
+            let actual = match property {
+                FluidProperty::Source => i32::from(state.is_source()),
+                FluidProperty::Level => i32::from(state.amount()),
+            };
+            match matcher {
+                ValueMatcher::Exact(value) => property.value(value) == Some(actual),
+                ValueMatcher::Range { min, max } => {
+                    min.as_ref()
+                        .is_none_or(|min| property.value(min).is_some_and(|min| actual >= min))
+                        && max
+                            .as_ref()
+                            .is_none_or(|max| property.value(max).is_some_and(|max| actual <= max))
+                }
+            }
+        })
+    }
 }
 
 #[cfg(test)]

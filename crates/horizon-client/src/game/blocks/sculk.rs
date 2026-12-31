@@ -388,6 +388,13 @@ fn center(p: (i32, i32, i32)) -> [f64; 3] {
         f64::from(p.2) + 0.5,
     ]
 }
+/// `WardenSpawnTracker.hasNearbyWarden`'s area: `getEntitiesOfClass` over a
+/// 48-block cube centred on the shrieker keeps the wardens whose bounding box
+/// intersects it.
+fn in_warden_area(shrieker: (i32, i32, i32), warden: Aabb) -> bool {
+    let c = center(shrieker);
+    Aabb::of_size(Vec3::new(c[0], c[1], c[2]), Vec3::new(48.0, 48.0, 48.0)).intersects(warden)
+}
 fn block_of(p: [f64; 3]) -> [i32; 3] {
     [
         p[0].floor() as i32,
@@ -2196,11 +2203,7 @@ impl Game<'_> {
     fn try_to_warn(&mut self, key: (i32, i32, i32)) -> bool {
         let c = center(key);
         let warden_nearby = self.mobs.iter().any(|m| {
-            m.species() == Species::Warden
-                && m.alive()
-                && (m.position.x - c[0]).abs() < 24.0
-                && (m.position.y + f64::from(m.height()) / 2.0 - c[1]).abs() < 24.0
-                && (m.position.z - c[2]).abs() < 24.0
+            m.species() == Species::Warden && m.alive() && in_warden_area(key, m.bounds())
         });
         let trigger = match self.sculk.shrieker {
             // The acting guest's tracker is the one in place, not in their record.
@@ -3798,6 +3801,26 @@ mod tests {
             Some(99)
         );
         assert_eq!(event_cause(None, Some(42), Some(42)), None);
+    }
+
+    /// A shrieker at (0, 64, 0) looks for wardens in the cube from -23.5 to
+    /// 24.5 across and 40.5 to 88.5 up. A warden's box is 0.9 wide and 2.9
+    /// tall: one standing at x 24.7 reaches back to 24.25, and one with its
+    /// feet at 38 has its head at 40.9, so both are in the area though their
+    /// centres are not.
+    #[test]
+    fn a_warden_is_near_a_shrieker_when_its_box_reaches_the_area() {
+        let warden = |x: f64, y: f64| {
+            Aabb::new(
+                Vec3::new(x - 0.45, y, 0.05),
+                Vec3::new(x + 0.45, y + 2.9, 0.95),
+            )
+        };
+        assert!(in_warden_area((0, 64, 0), warden(10.5, 64.0)));
+        assert!(in_warden_area((0, 64, 0), warden(24.7, 64.0)));
+        assert!(in_warden_area((0, 64, 0), warden(0.5, 38.0)));
+        assert!(!in_warden_area((0, 64, 0), warden(25.0, 64.0)));
+        assert!(!in_warden_area((0, 64, 0), warden(0.5, 37.5)));
     }
 
     /// `RedStoneOreBlock.useItemOn`: the interact runs unconditionally —

@@ -295,7 +295,7 @@ impl Game<'_> {
         if f.fixed {
             return true;
         }
-        let (lo, hi) = f.bounds();
+        let (lo, hi) = f.pop_bounds();
         let bounds = Aabb::new(
             Vec3::new(lo[0], lo[1], lo[2]),
             Vec3::new(hi[0], hi[1], hi[2]),

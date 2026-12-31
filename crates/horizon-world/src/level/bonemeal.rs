@@ -125,6 +125,14 @@ fn next_int_between<R: RandomSource>(random: &mut R, min: i32, max: i32) -> i32 
     }
 }
 
+/// `SaplingBlock.isBonemealSuccess` (`AzaleaBlock` and a standing
+/// `MangrovePropaguleBlock` share it): `(double)random.nextFloat() < 0.45`.
+/// The draw is compared as a double: the float nearest 0.45 lies just below
+/// the double 0.45, so that roll succeeds.
+fn sapling_bonemeal_success<R: RandomSource>(random: &mut R) -> bool {
+    f64::from(random.next_float()) < 0.45
+}
+
 impl Behaviours {
     /// `/place feature`: `ConfiguredFeature.place` at `pos` with the level
     /// random. Whether it placed, and the entities it added
@@ -567,12 +575,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     fn bonemeal_success(&mut self, kind: Kind, _pos: BlockPos, state: BlockStateId) -> bool {
         let b = self.b;
         match kind {
-            Kind::Sapling | Kind::Azalea => self.random().next_float() < 0.45,
+            Kind::Sapling | Kind::Azalea => sapling_bonemeal_success(self.random()),
             Kind::Propagule => {
                 if b.table.bool(state, b.props.hanging) {
                     b.table.int(state, b.props.age) != 4
                 } else {
-                    self.random().next_float() < 0.45
+                    sapling_bonemeal_success(self.random())
                 }
             }
             Kind::Mushroom | Kind::Fungus => self.random().next_float() < 0.4,
@@ -1389,4 +1397,23 @@ pub struct TemplateSettings {
     pub integrity: f32,
     pub seed: i64,
     pub flags: i32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sapling_bonemeal_success;
+    use horizon_core::random::{LegacyRandom, RandomSource};
+
+    /// Vanilla widens the draw to a double before comparing it with the double
+    /// `0.45`. The float nearest 0.45 is `7549747 / 2^24` (0.44999998…), which
+    /// `nextFloat` returns for this seed, and it is below the double 0.45.
+    #[test]
+    fn a_sapling_roll_of_the_float_nearest_0_45_succeeds() {
+        const SEED: i64 = 20_194_729_315_524;
+        assert_eq!(
+            LegacyRandom::new(SEED).next_float().to_bits(),
+            0.45f32.to_bits()
+        );
+        assert!(sapling_bonemeal_success(&mut LegacyRandom::new(SEED)));
+    }
 }

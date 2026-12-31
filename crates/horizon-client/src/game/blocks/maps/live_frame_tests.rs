@@ -100,6 +100,7 @@ fn frame_adoption(glow_first: bool) {
                 facing: frame.facing,
                 id: id as i32,
             },
+            Vec::new(),
         );
     }
     assert_eq!(game.map(0).unwrap().frames.len(), 2);
@@ -176,7 +177,9 @@ fn frame_adoption(glow_first: bool) {
                 facing: frame.facing,
                 id: id as i32,
             };
-            game.map(0).unwrap().tick_framed(1, 0, false, false, f);
+            game.map(0)
+                .unwrap()
+                .tick_framed(1, 0, false, false, f, Vec::new());
         }
     }
 }
