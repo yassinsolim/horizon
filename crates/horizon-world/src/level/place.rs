@@ -1366,6 +1366,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             }
             Class::PotentSulfur => Some(self.potent_sulfur_state(default, pos)),
             Class::Nylium => sup!(),
+            // `JukeboxBlock.getStateForPlacement`.
+            Class::Jukebox => {
+                let playlist = self.jukebox_is_in_playlist_mode(pos);
+                sup!().map(|state| table.set_bool(state, p.playlist_mode, playlist))
+            }
             _ => return None,
         })
     }
@@ -2079,6 +2084,10 @@ impl Behaviours {
         sim.state_for_placement(block, ctx)
     }
 }
+
+#[cfg(test)]
+#[path = "jukebox_placement_tests.rs"]
+mod jukebox_placement_tests;
 
 #[cfg(test)]
 mod placed_against_tests {

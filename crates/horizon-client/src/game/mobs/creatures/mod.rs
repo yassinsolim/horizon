@@ -6368,9 +6368,15 @@ impl Game<'_> {
             // spawn protection and the world border (a mob's was asked in the tick).
             // A guest's arrow carries the guest's entity as its owner during the
             // tick (`tick_projectiles_now`), so its `guest` names it too.
+            // A candle takes the fire without asking (`AbstractCandleBlock.onProjectileHit`).
             ArrowEvent::Block {
-                pos, owner, guest, ..
+                pos,
+                reaction,
+                owner,
+                guest,
             } if (owner == Some(Who::Player) || guest.is_some())
+                && !matches!(reaction, BlockReaction::Light(lit)
+                    if self.res.facts().get(lit).name.contains("candle"))
                 && !self.shooter_may_interact_at(guest, pos) => {}
             ArrowEvent::Block {
                 pos,
@@ -6635,6 +6641,43 @@ impl Game<'_> {
         // The hit's hurt teleports an enderman or a shulker now (`hurtServer`).
         self.settle_hurt_teleports()
     }
+    /// `BlockState.onProjectileHit` of the blocks a burning projectile sets
+    /// off. An arrow's own tick asks this for it (`ArrowEvent::Block`).
+    fn burning_projectile_lights(&mut self, p: &Projectile, pos: [i32; 3]) {
+        use horizon_client::arrows::{OwnerLookup, burning_block_reaction};
+        if p.arrow.is_some() || !p.on_fire() {
+            return;
+        }
+        // `Projectile.mayInteract`: `arrow_event` asks it of a player.
+        let may_interact = || match p.owner {
+            _ if p.guest.is_some() => true,
+            Some(Who::Player) => true,
+            Some(Who::Mob(id)) => self.can_entity_grief(Some(id)),
+            None => {
+                !p.owner_uuid.is_some_and(|u| self.non_player_entity(u))
+                    || self.can_entity_grief(None)
+            }
+        };
+        let reaction = burning_block_reaction(
+            self.pack.assets.registry,
+            self.world.block(pos[0], pos[1], pos[2]),
+            self.ui
+                .rules
+                .bool_at(horizon_client::gamerules::vanilla::TNT_EXPLODES),
+            may_interact,
+        );
+        if let Some(reaction) = reaction {
+            self.arrow_event(
+                p.position,
+                horizon_client::arrows::ArrowEvent::Block {
+                    pos: BlockPos::new(pos[0], pos[1], pos[2]),
+                    reaction,
+                    owner: p.owner,
+                    guest: p.guest,
+                },
+            );
+        }
+    }
     fn projectile_hit_landed(&mut self, p: &Projectile, hit: Hit) -> Result<()> {
         // Projectile.onHitBlock: BlockState.onProjectileHit, for every
         // projectile (a wind charge out of the world's top has no face).
@@ -6643,6 +6686,7 @@ impl Game<'_> {
         {
             self.projectile_block_impact(&ProjectileHitter::of(p), pos, at, face)?;
             self.projectile_breaks_block(p, pos);
+            self.burning_projectile_lights(p, pos);
         }
         self.combat.projectile_owner = match p.owner {
             Some(Who::Mob(id)) => Some(id),
@@ -13268,6 +13312,9 @@ mod death_loot_context_tests;
 
 #[cfg(test)]
 mod breeding_heart_tests;
+
+#[cfg(test)]
+mod burning_projectile_tests;
 
 #[cfg(feature = "upstream-parallel-mobs")]
 #[path = "../../creatures/mob_group.rs"]

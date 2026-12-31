@@ -190,6 +190,36 @@ pub enum BlockReaction {
     /// `setBlock(pos, lit=true, 11)`: campfires and candles.
     Light(BlockStateId),
 }
+/// `BlockState.onProjectileHit` of the blocks a burning projectile sets off:
+/// `TntBlock`, `CampfireBlock` and `AbstractCandleBlock`. `may_interact` is
+/// `Projectile.mayInteract`, which candles do not ask.
+pub fn burning_block_reaction(
+    registry: &horizon_world::registry::BlockRegistry,
+    state: BlockStateId,
+    tnt_explodes: bool,
+    may_interact: impl Fn() -> bool,
+) -> Option<BlockReaction> {
+    let block = registry.state(state)?;
+    let name = block.name.as_str();
+    let flag = |key: &str| block.properties.get(key).is_some_and(|v| v == "true");
+    let lit = || {
+        let mut definition = block.clone();
+        definition.properties.insert("lit".into(), "true".into());
+        registry.id(&definition).map(BlockReaction::Light)
+    };
+    match name {
+        "minecraft:tnt" if tnt_explodes && may_interact() => Some(BlockReaction::PrimeTnt),
+        "minecraft:campfire" | "minecraft:soul_campfire"
+            if !flag("lit") && !flag("waterlogged") && may_interact() =>
+        {
+            lit()
+        }
+        // AbstractCandleBlock: candles also must be dry (CandleBlock.canBeLit).
+        _ if name.ends_with("candle_cake") && !flag("lit") => lit(),
+        _ if name.ends_with("candle") && !flag("lit") && !flag("waterlogged") => lit(),
+        _ => None,
+    }
+}
 /// The arrow part of `AbstractArrow` and its `Entity` state.
 #[derive(Clone)]
 pub struct ArrowState {
@@ -1396,29 +1426,9 @@ impl Ticker<'_, '_, '_, '_> {
     }
     /// `onProjectileHit` of the blocks a burning projectile lights.
     fn block_reaction(&self, state: BlockStateId) -> Option<BlockReaction> {
-        let name = self.scene.registry.state(state)?.name.as_str();
-        let flag = |key: &str| self.scene.property(state, key) == Some("true");
-        let lit = || {
-            let mut definition = self.scene.registry.state(state)?.clone();
-            definition.properties.insert("lit".into(), "true".into());
-            self.scene.registry.id(&definition)
-        };
-        match name {
-            "minecraft:tnt" if self.may_interact() && self.scene.tnt_explodes => {
-                Some(BlockReaction::PrimeTnt)
-            }
-            "minecraft:campfire" | "minecraft:soul_campfire"
-                if self.may_interact() && !flag("lit") && !flag("waterlogged") =>
-            {
-                lit().map(BlockReaction::Light)
-            }
-            // AbstractCandleBlock: candles also must be dry (CandleBlock.canBeLit).
-            _ if name.ends_with("candle_cake") && !flag("lit") => lit().map(BlockReaction::Light),
-            _ if name.ends_with("candle") && !flag("lit") && !flag("waterlogged") => {
-                lit().map(BlockReaction::Light)
-            }
-            _ => None,
-        }
+        burning_block_reaction(self.scene.registry, state, self.scene.tnt_explodes, || {
+            self.may_interact()
+        })
     }
     /// `Entity.applyEffectsFromBlocks`: the sweep keeps the arrow's
     /// bubble-column pushes and applies the fire effects; the part's contact

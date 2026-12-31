@@ -480,15 +480,10 @@ fn valid_chat_string(s: &str) -> bool {
     s.chars().all(|c| c != '§' && c >= ' ' && c != '\x7f')
 }
 
-/// Vanilla `Util.parseAndValidateUntrustedUri`: `http` or `https` URI with no
-/// whitespace or control characters.
+/// Vanilla `Util.parseAndValidateUntrustedUri`: what `java.net.URI` accepts,
+/// with an `http` or `https` scheme.
 fn valid_untrusted_uri(s: &str) -> bool {
-    let Some((scheme, rest)) = s.split_once(':') else {
-        return false;
-    };
-    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
-        && !rest.is_empty()
-        && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+    crate::command::parse_untrusted_uri(s).is_ok()
 }
 
 /// Vanilla `UUIDUtil.LENIENT_CODEC`: 4-int array or hyphenated UUID string.

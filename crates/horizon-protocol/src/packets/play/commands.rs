@@ -419,7 +419,9 @@ impl Codec<Commands> for Commands {
             };
             let kind = flags & 3;
             let (mut name, mut parser, mut suggestions) = (String::new(), None, None);
-            if kind >= 1 {
+            // `ClientboundCommandsPacket.read`: a literal or an argument has a stub; the root
+            // and the unused type 3 have none, and both build as a root node.
+            if matches!(kind, 1 | 2) {
                 name = r.string(32767)?;
             }
             if kind == 2 {
@@ -488,7 +490,7 @@ impl Commands {
             if let Some(r) = n.redirect {
                 w.varint(r);
             }
-            if n.kind >= 1 {
+            if matches!(n.kind, 1 | 2) {
                 w.string(&n.name);
             }
             if n.kind == 2 {
@@ -708,6 +710,22 @@ mod tests {
                 },
             ),
         ]
+    }
+
+    /// `ClientboundCommandsPacket.read` gives the unused node type 3 no stub, so nothing
+    /// follows its children.
+    #[test]
+    fn a_type_3_node_has_no_name_on_the_wire() {
+        // Two nodes: a root with child 1, and a childless type 3; then the root's index.
+        let bytes = [2, 0, 1, 1, 3, 0, 0];
+        let mut r = Reader::new(&bytes);
+        let read = Commands::read(&mut r).unwrap();
+        assert_eq!(r.remaining(), 0);
+        assert_eq!((read.nodes.len(), read.root), (2, 0));
+        assert_eq!((read.nodes[1].kind, &*read.nodes[1].name), (3, ""));
+        let mut w = Writer::new();
+        Commands::write(&read, &mut w);
+        assert_eq!(w.data, bytes);
     }
 
     #[test]

@@ -10,7 +10,10 @@
 //! - an objective's, a team's and a display slot's settings are the last writer's, and so is which team a holder is on;
 //! - a removal (an objective, a team, a score reset) wins over another region's change made in the same tick.
 use super::{Objective, Scoreboard, Team};
-use std::collections::BTreeSet;
+use std::{
+    cell::OnceCell,
+    collections::{BTreeSet, HashMap},
+};
 
 /// One change to a board.
 #[derive(Clone, Debug, PartialEq)]
@@ -60,6 +63,32 @@ fn same_settings(a: &Team, b: &Team) -> bool {
         && a.nametag_visibility == b.nametag_visibility
         && a.death_message_visibility == b.death_message_visibility
         && a.collision_rule == b.collision_rule
+}
+
+/// The teams of a board, for looking up many of them. Two copies of a board mostly hold the same teams at the
+/// same places, so the map of their names is only built for a team that is not where it was.
+struct Teams<'a> {
+    all: &'a [Team],
+    by_name: OnceCell<HashMap<&'a str, &'a Team>>,
+}
+impl<'a> Teams<'a> {
+    fn new(board: &'a Scoreboard) -> Self {
+        Self {
+            all: &board.teams,
+            by_name: OnceCell::new(),
+        }
+    }
+    fn get(&self, name: &str) -> Option<&'a Team> {
+        let by_name = self
+            .by_name
+            .get_or_init(|| self.all.iter().map(|t| (t.name.as_str(), t)).collect());
+        by_name.get(name).copied()
+    }
+    /// The team named `name`, looked for at `place` first.
+    fn near(&self, place: usize, name: &str) -> Option<&'a Team> {
+        let there = self.all.get(place).filter(|t| t.name == name);
+        there.or_else(|| self.get(name))
+    }
 }
 
 /// What `now` changed since `base`, in an order [`apply`] can follow: objectives before the scores and slots that
@@ -131,13 +160,17 @@ pub fn diff(base: &Scoreboard, now: &Scoreboard) -> Vec<BoardOp> {
             }
         }
     }
-    for t in &base.teams {
-        if now.team(&t.name).is_none() {
+    let (base_teams, now_teams) = (Teams::new(base), Teams::new(now));
+    for (i, t) in base.teams.iter().enumerate() {
+        if now_teams.near(i, &t.name).is_none() {
             ops.push(BoardOp::TeamRemoved(t.name.clone()));
         }
     }
-    for t in &now.teams {
-        if base.team(&t.name).is_none_or(|b| !same_settings(b, t)) {
+    for (i, t) in now.teams.iter().enumerate() {
+        if base_teams
+            .near(i, &t.name)
+            .is_none_or(|b| !same_settings(b, t))
+        {
             let mut settings = t.clone();
             settings.players = Default::default();
             ops.push(BoardOp::Team(settings));
@@ -148,7 +181,7 @@ pub fn diff(base: &Scoreboard, now: &Scoreboard) -> Vec<BoardOp> {
         let was = base.team_of.get(holder);
         let is = now.team_of.get(holder);
         // A team removed takes its members with it: its removal says so.
-        if was != is && (is.is_some() || was.is_some_and(|t| now.team(t).is_some())) {
+        if was != is && (is.is_some() || was.is_some_and(|t| now_teams.get(t).is_some())) {
             ops.push(BoardOp::Member {
                 holder: holder.to_owned(),
                 team: is.cloned(),
@@ -306,6 +339,43 @@ mod tests {
         );
         let s = out.score("Alice", "points").unwrap();
         assert_eq!((s.value, s.locked), (14, false));
+    }
+
+    #[test]
+    fn only_the_teams_that_changed_among_many_are_told() {
+        let mut base = Scoreboard::default();
+        for i in 0..50 {
+            base.add_team(&format!("t{i}"));
+            base.add_to_team(&format!("p{i}"), &format!("t{i}"));
+        }
+        let mut now = base.clone();
+        assert_eq!(diff(&base, &now), []);
+        now.team_mut("t7").unwrap().prefix = literal("[7] ");
+        now.remove_team("t20");
+        now.add_team("new");
+        now.add_to_team("p30", "t31");
+        now.remove_from_team("p40");
+
+        let mut told: Vec<String> = diff(&base, &now)
+            .iter()
+            .map(|op| match op {
+                BoardOp::Team(t) => format!("team {}", t.name),
+                BoardOp::TeamRemoved(name) => format!("removed {name}"),
+                BoardOp::Member { holder, team } => format!("{holder} in {team:?}"),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        told.sort();
+        assert_eq!(
+            told,
+            [
+                "p30 in Some(\"t31\")",
+                "p40 in None",
+                "removed t20",
+                "team new",
+                "team t7"
+            ]
+        );
     }
 
     #[test]

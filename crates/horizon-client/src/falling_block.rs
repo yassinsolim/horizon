@@ -137,6 +137,8 @@ pub enum Inside {
     /// `BubbleColumnBlock`: lifts or drags it.
     BubbleColumn(BubbleColumn),
     LavaCauldron,
+    /// `FrogspawnBlock`: a falling block breaks it.
+    Frogspawn,
     Nothing,
 }
 
@@ -145,14 +147,16 @@ pub enum Inside {
 pub struct BlockEffects {
     pub stuck: Option<Vec3>,
     pub lava_cauldrons: usize,
+    /// Frogspawn the entity went through, for the caller to break.
+    pub frogspawn: Vec<BlockPos>,
 }
 /// `Entity.applyEffectsFromBlocks` after a falling block's move this tick
 /// (`from` to `to`; `original` the move it asked for, when the move was
 /// recorded; `velocity` already zeroed on the axes `Entity.move` collided on):
 /// the blocks it went through (`block` says what each is) push it and reset
-/// its fall. Returns the last stuck multiplier and the number of lava
-/// cauldrons touched, and adds to `surfaces` the column blocks it is
-/// at the top of (`Entity.sendBubbleColumnParticles`).
+/// its fall. Returns the last stuck multiplier, the number of lava
+/// cauldrons touched and the frogspawn it breaks, and adds to `surfaces` the
+/// column blocks it is at the top of (`Entity.sendBubbleColumnParticles`).
 pub fn apply_effects_from_blocks(
     from: Vec3,
     to: Vec3,
@@ -239,6 +243,10 @@ pub fn apply_effects_from_blocks_of(
                 );
                 effects.lava_cauldrons += usize::from(inside);
                 inside
+            }
+            Inside::Frogspawn => {
+                effects.frogspawn.push(p);
+                true
             }
             Inside::BubbleColumn(_) | Inside::Nothing => true,
         },
@@ -545,6 +553,35 @@ mod tests {
         ));
         let beside = Vec3::new(1.5, 5.5, 0.5);
         assert!(!passes_cobweb(beside, beside, None, is_web));
+    }
+    #[test]
+    fn a_falling_block_breaks_the_frogspawn_it_goes_through_or_ends_in() {
+        let spawn = BlockPos::new(0, 5, 0);
+        let broken = |x: f64, from: f64, to: f64| {
+            let (mut velocity, mut fall) = (Vec3::ZERO, 0.0);
+            apply_effects_from_blocks(
+                Vec3::new(x, from, 0.5),
+                Vec3::new(x, to, 0.5),
+                Some(Vec3::new(0.0, to - from, 0.0)),
+                &mut velocity,
+                &mut fall,
+                &mut Vec::new(),
+                |p| {
+                    if p == spawn {
+                        Inside::Frogspawn
+                    } else {
+                        Inside::Nothing
+                    }
+                },
+            )
+            .frogspawn
+        };
+        // Through its block in one move, once however long the move; and ending in it.
+        assert_eq!(broken(0.5, 7.2, 3.1), [spawn]);
+        assert_eq!(broken(0.5, 6.5, 5.5), [spawn]);
+        // Still above it, and falling beside it.
+        assert_eq!(broken(0.5, 8.0, 6.01), []);
+        assert_eq!(broken(1.5, 7.2, 3.1), []);
     }
     #[test]
     fn bubble_columns_lift_or_drag_a_falling_block() {

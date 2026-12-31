@@ -1,0 +1,2 @@
+# A LAN guest's crafter slot toggle and the comparator beside it, on the server game of the prepared resources. Rows: PACKAGE TEST TARGET daily REASON.
+horizon-client game::lan_crafting::crafter_slot_comparator_tests::a_slot_a_guest_disables_wakes_the_comparator_beside_the_crafter lib daily resources

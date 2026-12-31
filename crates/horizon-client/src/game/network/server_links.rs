@@ -37,23 +37,10 @@ pub(super) struct LinksUi {
     pub back: Option<Screen>,
 }
 
-/// `Util.parseAndValidateUntrustedUri`: an absolute `http`/`https` URI
-/// (java.net.URI's scheme then the allowlist; whitespace-free).
+/// `Util.parseAndValidateUntrustedUri`: what `java.net.URI` accepts, with an
+/// `http` or `https` scheme.
 pub(super) fn valid_untrusted_uri(uri: &str) -> bool {
-    let Some(colon) = uri.find(':') else {
-        return false;
-    };
-    let scheme = &uri[..colon];
-    let mut chars = scheme.chars();
-    if !chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    {
-        return false;
-    }
-    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
-        return false;
-    }
-    !uri.chars().any(|c| c.is_control() || c == ' ')
+    horizon_client::command::parse_untrusted_uri(uri).is_ok()
 }
 /// `ClientCommonPacketListenerImpl.handleServerLinks`: keep only the links
 /// that validate, warning about the dropped ones.
@@ -577,6 +564,7 @@ mod tests {
             "https://example.net/x",
             "http://example.net",
             "HTTPS://EXAMPLE.NET",
+            "https://example.net:8080/a%20b?q=1#top",
         ] {
             assert!(valid_untrusted_uri(ok), "{ok}");
         }
@@ -587,6 +575,12 @@ mod tests {
             "javascript:alert(1)",
             "https://exa mple.net",
             "://example.net",
+            "https:",
+            "https://example.net/{x}",
+            "https://example.net/<b>",
+            "https://example.net/a|b",
+            "https://example.net/%zz",
+            "https://example.net/#b#c",
             "",
         ] {
             assert!(!valid_untrusted_uri(bad), "{bad}");

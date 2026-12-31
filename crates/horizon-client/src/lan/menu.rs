@@ -1056,8 +1056,8 @@ pub fn click(
     let before: Vec<Option<ItemStack>> = (0..view.len()).map(|i| view.get(i)).collect();
     if mode == input::QUICK_CRAFT {
         quick_craft(view, drag, slot, button, rules);
-    } else {
-        *drag = None;
+    } else if drag.take().is_none() {
+        // `doClick`: any other click while a drag is open only ends the drag.
         match mode {
             // Invalid container click buttons must not move the slot or cursor.
             input::PICKUP | input::QUICK_MOVE if !is_container_click_button(button) => {}
@@ -1621,10 +1621,11 @@ fn quick_craft(
                 .then_some((kind, Vec::new()));
         }
         1 => {
-            if let (Some((_, slots)), Ok(i)) = (drag.as_mut(), usize::try_from(slot))
+            if let (Some((kind, slots)), Ok(i)) = (drag.as_mut(), usize::try_from(slot))
                 && i < view.len()
                 && !slots.contains(&i)
                 && let Some(c) = &view.guest.carried
+                && (*kind == 2 || c.count as usize > slots.len())
                 && view.enabled(i)
                 && view.may_place(i, c, rules)
                 && view.get(i).is_none_or(|s| s.same_item_same_components(c))
@@ -2472,6 +2473,44 @@ pub(crate) mod tests {
             view.guest.carried.as_ref().map(|stack| stack.count),
             Some(8)
         );
+    }
+
+    /// `AbstractContainerMenu.doClick`: a drag takes no more slots than the
+    /// cursor has items (two items over three slots fill the first two), and
+    /// any other click sent while a drag is open only ends the drag.
+    #[test]
+    fn a_drag_stops_at_the_cursors_count_and_another_click_only_ends_it() {
+        let rules = bare_rules();
+        let mut guest = guest();
+        let mut chest = vec![None; 3];
+        let mut view = test_view(
+            &mut guest,
+            Some(&mut chest),
+            crate::test_resources::server_loop_context(),
+        );
+        let counts = |view: &View| [0, 1, 2].map(|i| view.get(i).map_or(0, |s| s.count));
+        let mut drag = None;
+        view.guest.carried = Some(ItemStack::new("minecraft:stone", 2));
+        for (slot, button) in [(-999, 0), (0, 1), (1, 1), (2, 1), (-999, 2)] {
+            click(
+                &mut view,
+                &mut drag,
+                slot,
+                button,
+                input::QUICK_CRAFT,
+                &rules,
+            );
+        }
+        assert_eq!(counts(&view), [1, 1, 0]);
+        assert!(view.guest.carried.is_none());
+
+        view.guest.carried = Some(ItemStack::new("minecraft:stone", 8));
+        click(&mut view, &mut drag, -999, 0, input::QUICK_CRAFT, &rules);
+        click(&mut view, &mut drag, 2, 0, input::PICKUP, &rules);
+        assert!(drag.is_none());
+        assert_eq!(counts(&view), [1, 1, 0], "the click placed nothing");
+        click(&mut view, &mut drag, 2, 0, input::PICKUP, &rules);
+        assert_eq!(counts(&view), [1, 1, 8], "the next one does");
     }
 
     #[test]

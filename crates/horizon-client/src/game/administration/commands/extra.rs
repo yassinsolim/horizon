@@ -441,13 +441,10 @@ impl Game<'_> {
     /// `WaypointArgument.getWaypoint`.
     fn waypoint_arg(&mut self, ctx: &Context) -> R<Target> {
         let t = self.one_entity(ctx, "waypoint", false)?;
-        if !self.is_living(t) {
+        if !is_waypoint_transmitter(t) {
             return Err(err("argument.waypoint.invalid", &[]));
         }
         Ok(t)
-    }
-    fn is_living(&self, t: Target) -> bool {
-        matches!(t, Target::Player | Target::Mob(_) | Target::Stand(_))
     }
     pub(super) fn cmd_waypoint(&mut self, id: &str, ctx: &Context) -> R<i32> {
         if id == "waypoint.list" {
@@ -1531,6 +1528,14 @@ impl Game<'_> {
     }
 }
 
+/// Whether `t` is a `WaypointTransmitter`: every `LivingEntity` is one.
+fn is_waypoint_transmitter(t: Target) -> bool {
+    matches!(
+        t,
+        Target::Player | Target::Guest(_) | Target::Mob(_) | Target::Stand(_) | Target::Dragon(_)
+    )
+}
+
 #[cfg(test)]
 mod waypoint_icon_save_tests {
     use super::*;
@@ -1633,6 +1638,27 @@ mod waypoint_icon_save_tests {
             Game::waypoint_icon_from_saved(Some(&unqualified)),
             Some(icon("minecraft:bowtie", None))
         );
+    }
+}
+
+#[cfg(test)]
+mod waypoint_target_tests {
+    use super::*;
+
+    #[test]
+    fn every_living_entity_transmits_a_waypoint_and_nothing_else_does() {
+        for living in [
+            Target::Player,
+            Target::Guest(3),
+            Target::Mob(3),
+            Target::Stand(3),
+            Target::Dragon(3),
+        ] {
+            assert!(is_waypoint_transmitter(living));
+        }
+        for other in [Target::Item(3), Target::Boat(3), Target::DragonPart(3)] {
+            assert!(!is_waypoint_transmitter(other));
+        }
     }
 }
 

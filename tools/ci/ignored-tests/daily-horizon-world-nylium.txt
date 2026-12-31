@@ -1,0 +1,2 @@
+# Nylium's random tick under snow and slabs, read from the prepared block shapes. Rows: PACKAGE TEST TARGET daily REASON.
+horizon-world level::tick::nylium_tick_tests::nylium_under_any_depth_of_snow_turns_to_netherrack lib daily resources
