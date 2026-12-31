@@ -1779,9 +1779,10 @@ impl ArgType {
                         reader,
                     ));
                 }
-                // The Java hexadecimal parse (s, begin, end, 16) per channel: a bad digit
-                // escapes Brigadier as a dispatcher parse exception.
+                // The Java hexadecimal parse (s, begin, end, 16) per channel, so each may have a
+                // sign: a bad digit escapes Brigadier as a dispatcher parse exception.
                 let width = text.len() / 3;
+                let mut rgb = 0;
                 for chunk in text.as_bytes().chunks(width) {
                     let c = std::str::from_utf8(chunk).unwrap_or("");
                     let signed = c.len() > 1 && (c.starts_with('+') || c.starts_with('-'));
@@ -1795,15 +1796,12 @@ impl ArgType {
                             reader,
                         ));
                     }
+                    // Two hex digits at most, so this always fits.
+                    let c = i32::from_str_radix(c, 16).unwrap_or(0);
+                    let c = if width == 1 { c * 17 } else { c };
+                    rgb = rgb << 8 | (c & 0xFF);
                 }
-                let v = i64::from_str_radix(text, 16).unwrap_or(0);
-                let rgb = if text.len() == 3 {
-                    let d = |i: u32| ((v >> (8 - 4 * i)) & 15) * 17;
-                    (d(0) << 16) | (d(1) << 8) | d(2)
-                } else {
-                    v
-                };
-                Arg::Int(rgb as i32)
+                Arg::Int(rgb)
             }
             ArgType::Uuid => {
                 // UuidArgument: the longest run of [-A-Fa-f0-9] must be a UUID.

@@ -464,6 +464,52 @@ fn chance(object: &Object, name: &'static str, default: f64) -> Result<f64, Deco
         .transpose()
         .map(|v| v.unwrap_or(default))
 }
+
+/// The blocks along x that [`GeodeFeature::place`] works out together; the default geode is
+/// 33 wide.
+const GEODE_RUN: usize = 64;
+
+fn dist_sqr(a: [i32; 3], b: [i32; 3]) -> f64 {
+    let [x, y, z] = [0, 1, 2].map(|i| {
+        let d = f64::from(a[i]) - f64::from(b[i]);
+        d * d
+    });
+    x + y + z
+}
+
+/// For the blocks from `first` along x (at most 64): the noise a geode adds to each distance
+/// term, and the sum over its `points` (each with its own distance offset) that decides the
+/// block's layer. Whole rows, as most of a geode's 35,937 blocks are outside it and need only this.
+pub fn geode_shells(
+    noise: &impl Noise,
+    noise_multiplier: f64,
+    points: &[([i32; 3], i32)],
+    first: [i32; 3],
+    noise_offsets: &mut [f64],
+    shells: &mut [f64],
+) {
+    let xs: [f64; GEODE_RUN] = std::array::from_fn(|i| f64::from(first[0].wrapping_add(i as i32)));
+    let ys = [f64::from(first[1]); GEODE_RUN];
+    let zs = [f64::from(first[2]); GEODE_RUN];
+    let mut samples = [0.0f32; GEODE_RUN];
+    let run = noise_offsets.len();
+    noise.sample_points(&xs, &ys, &zs, &mut samples[..run]);
+    for (offset, sample) in noise_offsets.iter_mut().zip(&samples[..run]) {
+        *offset = f64::from(*sample) * noise_multiplier;
+    }
+    shells.fill(0.0);
+    // Each block still adds its points in order, so its sum rounds as it does alone.
+    for &(point, add) in points {
+        let [px, py, pz] = point.map(f64::from);
+        let (dy, dz) = (ys[0] - py, zs[0] - pz);
+        let (dy, dz, add) = (dy * dy, dz * dz, f64::from(add));
+        for ((shell, &offset), &x) in shells.iter_mut().zip(&*noise_offsets).zip(&xs) {
+            let dx = x - px;
+            *shell += 1.0 / (dx * dx + dy + dz + add).sqrt() + offset;
+        }
+    }
+}
+
 impl GeodeFeature {
     pub(crate) fn decode(
         json: &str,
@@ -621,77 +667,76 @@ impl GeodeFeature {
                 crack_points.push(tb::offset(origin, cx, y, cz));
             }
         }
-        let dist_sqr = |a: [i32; 3], b: [i32; 3]| -> f64 {
-            (0..3)
-                .map(|i| {
-                    let d = f64::from(a[i]) - f64::from(b[i]);
-                    d * d
-                })
-                .sum()
-        };
         let mut potential = Vec::new();
         let air_state = blocks
             .default_state("minecraft:air")
             .ok_or(FeatureExecutionError::InvalidState)?;
         let (lo, hi) = (self.min_gen_offset, self.max_gen_offset);
+        let (mut noise_offsets, mut shells) = ([0.0; GEODE_RUN], [0.0; GEODE_RUN]);
         // BlockPos.betweenClosed iterates x fastest, then y, then z.
         for dz in lo..=hi {
             for dy in lo..=hi {
-                for dx in lo..=hi {
-                    let p = tb::offset(origin, dx, dy, dz);
-                    let noise_offset =
-                        f64::from(noise.get3(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])))
-                            * self.noise_multiplier;
-                    let mut shell = 0.0;
-                    for (point, offset) in &points {
-                        shell +=
-                            1.0 / (dist_sqr(p, *point) + f64::from(*offset)).sqrt() + noise_offset;
-                    }
-                    if shell < outer_crust {
-                        continue;
-                    }
-                    if shell >= inner_air {
-                        let value = sample_state(&self.filling, world, random, p)?;
-                        safe_set(world, p, value, cannot)?;
-                        continue;
-                    }
-                    let mut crack_sum = 0.0;
-                    for point in &crack_points {
-                        crack_sum += 1.0
-                            / (dist_sqr(p, *point) + f64::from(self.crack_point_offset)).sqrt()
-                            + noise_offset;
-                    }
-                    if crack && crack_sum >= crack_size {
-                        safe_set(world, p, air_state, cannot)?;
-                        for direction in Direction::ALL {
-                            let q = tb::relative(p, direction, 1);
-                            let fluid = world.fluid_state(q).map_err(query)?;
-                            if fluid.kind() != crate::fluid::FluidKind::Empty {
-                                world
-                                    .schedule_fluid_tick(q, fluid.kind(), 0)
-                                    .map_err(query)?;
+                for start in (lo..=hi).step_by(GEODE_RUN) {
+                    let run = (i64::from(hi) - i64::from(start) + 1).min(GEODE_RUN as i64) as usize;
+                    let first = tb::offset(origin, start, dy, dz);
+                    geode_shells(
+                        &noise,
+                        self.noise_multiplier,
+                        &points,
+                        first,
+                        &mut noise_offsets[..run],
+                        &mut shells[..run],
+                    );
+                    for (i, (&noise_offset, &shell)) in
+                        noise_offsets[..run].iter().zip(&shells[..run]).enumerate()
+                    {
+                        let p = tb::offset(first, i as i32, 0, 0);
+                        if shell < outer_crust {
+                            continue;
+                        }
+                        if shell >= inner_air {
+                            let value = sample_state(&self.filling, world, random, p)?;
+                            safe_set(world, p, value, cannot)?;
+                            continue;
+                        }
+                        let mut crack_sum = 0.0;
+                        for point in &crack_points {
+                            crack_sum += 1.0
+                                / (dist_sqr(p, *point) + f64::from(self.crack_point_offset)).sqrt()
+                                + noise_offset;
+                        }
+                        if crack && crack_sum >= crack_size {
+                            safe_set(world, p, air_state, cannot)?;
+                            for direction in Direction::ALL {
+                                let q = tb::relative(p, direction, 1);
+                                let fluid = world.fluid_state(q).map_err(query)?;
+                                if fluid.kind() != crate::fluid::FluidKind::Empty {
+                                    world
+                                        .schedule_fluid_tick(q, fluid.kind(), 0)
+                                        .map_err(query)?;
+                                }
                             }
+                        } else if shell >= innermost {
+                            let alternate = f64::from(random.next_float()) < self.alternate_chance;
+                            let provider = if alternate {
+                                &self.alternate_inner
+                            } else {
+                                &self.inner
+                            };
+                            let value = sample_state(provider, world, random, p)?;
+                            safe_set(world, p, value, cannot)?;
+                            if (!self.require_alternate || alternate)
+                                && f64::from(random.next_float()) < self.potential_chance
+                            {
+                                potential.push(p);
+                            }
+                        } else if shell >= inner_crust {
+                            let value = sample_state(&self.middle, world, random, p)?;
+                            safe_set(world, p, value, cannot)?;
+                        } else if shell >= outer_crust {
+                            let value = sample_state(&self.outer, world, random, p)?;
+                            safe_set(world, p, value, cannot)?;
                         }
-                    } else if shell >= innermost {
-                        let alternate = f64::from(random.next_float()) < self.alternate_chance;
-                        let provider = if alternate {
-                            &self.alternate_inner
-                        } else {
-                            &self.inner
-                        };
-                        let value = sample_state(provider, world, random, p)?;
-                        safe_set(world, p, value, cannot)?;
-                        if (!self.require_alternate || alternate)
-                            && f64::from(random.next_float()) < self.potential_chance
-                        {
-                            potential.push(p);
-                        }
-                    } else if shell >= inner_crust {
-                        let value = sample_state(&self.middle, world, random, p)?;
-                        safe_set(world, p, value, cannot)?;
-                    } else if shell >= outer_crust {
-                        let value = sample_state(&self.outer, world, random, p)?;
-                        safe_set(world, p, value, cannot)?;
                     }
                 }
             }
@@ -757,6 +802,50 @@ mod dungeon_spawner_data_tests {
                 write_network(&Tag::Compound(actual), Limits::default()).unwrap(),
                 write_network(&Tag::Compound(expected), Limits::default()).unwrap()
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod geode_tests {
+    use super::*;
+
+    /// Rows are only a faster way to ask for vanilla's per-block sums: every bit must match, on
+    /// both sides of the axes, through y = 0 (which has a sampler of its own) and far out.
+    #[test]
+    fn a_geode_row_has_the_bits_of_its_single_blocks() {
+        let noise = NormalNoise::create_parity(-4, &[1.0])
+            .unwrap()
+            .create(&mut LegacyRandom::new(-7_336_521))
+            .unwrap();
+        for origin in [
+            [5, 20, -9],
+            [-1_203, -3, 88],
+            [29_999_984, -58, -29_999_984],
+            [i32::MAX - 3, 0, i32::MIN + 3],
+        ] {
+            let points = [
+                (tb::offset(origin, 4, 5, 6), 1),
+                (tb::offset(origin, 6, 4, 4), 2),
+                (tb::offset(origin, 5, 6, 5), 1),
+            ];
+            for (dy, dz) in (-16..=16).flat_map(|dy| [-16, -1, 5, 16].map(|dz| (dy, dz))) {
+                let (mut offsets, mut shells) = ([0.0; 33], [0.0; 33]);
+                let first = tb::offset(origin, -16, dy, dz);
+                geode_shells(&noise, 0.05, &points, first, &mut offsets, &mut shells);
+                for i in 0..33 {
+                    let p = tb::offset(first, i as i32, 0, 0);
+                    let offset =
+                        f64::from(noise.get3(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])))
+                            * 0.05;
+                    let mut shell = 0.0;
+                    for (point, add) in points {
+                        shell += 1.0 / (dist_sqr(p, point) + f64::from(add)).sqrt() + offset;
+                    }
+                    assert_eq!(offsets[i].to_bits(), offset.to_bits(), "noise at {p:?}");
+                    assert_eq!(shells[i].to_bits(), shell.to_bits(), "shell at {p:?}");
+                }
+            }
         }
     }
 }

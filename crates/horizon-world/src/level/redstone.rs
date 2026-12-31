@@ -526,28 +526,15 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     fn torch_toggled_too_frequently(&mut self, pos: BlockPos, add: bool) -> bool {
         if add {
             let time = self.level.game_time();
-            self.ticks.torch_toggles.push((pos, time));
+            self.ticks.torch_toggles.push(pos, time);
         }
-        self.ticks
-            .torch_toggles
-            .iter()
-            .filter(|(p, _)| *p == pos)
-            .take(8)
-            .count()
-            >= 8
+        self.ticks.torch_toggles.count(pos) >= 8
     }
     pub(crate) fn torch_tick(&mut self, pos: BlockPos, state: BlockStateId) {
         let b = self.b;
         let signal = self.torch_has_neighbor_signal(pos, state);
         let time = self.level.game_time();
-        while self
-            .ticks
-            .torch_toggles
-            .first()
-            .is_some_and(|(_, when)| time - when > 60)
-        {
-            self.ticks.torch_toggles.remove(0);
-        }
+        self.ticks.torch_toggles.expire(time);
         if b.table.bool(state, b.props.lit) {
             if signal {
                 self.set_block_and_update(pos, b.table.set_bool(state, b.props.lit, false));
