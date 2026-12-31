@@ -5038,9 +5038,14 @@ mod tests {
             )]),
         )
         .unwrap();
-        let broken_region = world.join("dimensions/minecraft/overworld/region/broken.mca");
-        fs::create_dir_all(broken_region.parent().unwrap()).unwrap();
-        fs::write(&broken_region, b"x").unwrap();
+        // A `.datafix` file where the region upgrade's staging folder goes
+        // stops the upgrade (`failed_upgrade_keeps_old_data_version`); a
+        // damaged region file alone no longer does: it is left as it is and
+        // logged. The region file must parse as `r.X.Z.mca` to be scanned.
+        let region = world.join("dimensions/minecraft/overworld/region");
+        fs::create_dir_all(&region).unwrap();
+        fs::write(region.join("r.0.0.mca"), b"x").unwrap();
+        fs::write(region.join(".datafix"), b"x").unwrap();
 
         let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
         options.execution_role = crate::game::execution_role::ExecutionRole::DedicatedServer;
