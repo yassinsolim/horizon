@@ -1,0 +1,3 @@
+horizon-client-lib mobs::equine::tests::a_horse_under_a_mob_steps_and_gallops_like_a_ridden_one lib daily resources
+horizon-client-lib mobs::equine::tests::a_horse_under_a_mob_does_not_graze lib daily resources
+horizon-client-lib mobs::equine::tests::a_hurt_horse_panics_under_a_rider_who_cannot_steer lib daily resources

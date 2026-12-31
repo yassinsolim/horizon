@@ -14,7 +14,9 @@ use horizon_gameplay::piglin_level::PiglinLevel;
 
 impl Game<'_> {
     /// `ZombifiedPiglin.alertOthers`: keep the source's player binding and
-    /// refuse recipients that already have a target or are allied to it.
+    /// refuse recipients that already have a target or are allied to it. With no
+    /// target it is `ResetUniversalAngerTargetGoal.start`'s call to the others:
+    /// `NeutralMob.forgetCurrentTargetAndRefreshUniversalAnger`.
     pub(in crate::game) fn piglin_alert_target(
         &mut self,
         alert: horizon_client::mobs::undead::PiglinAlert,
@@ -24,6 +26,13 @@ impl Game<'_> {
             source,
             target,
         } = alert;
+        let Some(target) = target else {
+            self.set_event_ai_target(mob, None, None);
+            if let Some(m) = self.mobs.iter_mut().find(|m| m.id == mob) {
+                horizon_client::mobs::neutral_anger::refresh_universal(m);
+            }
+            return;
+        };
         let player = self
             .lan
             .as_ref()
@@ -1287,6 +1296,43 @@ mod tests {
                     "piglin {id} goes for its nearest player"
                 );
             }
+        });
+    }
+
+    /// `ResetUniversalAngerTargetGoal.start` with `alertOthersOfSameType`: the
+    /// alerted zombified piglin drops its target and is angry at nobody in
+    /// particular (`forgetCurrentTargetAndRefreshUniversalAnger`).
+    #[test]
+    #[ignore = "daily"]
+    fn a_universal_anger_call_makes_a_zombified_piglin_forget_its_target() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use horizon_client::mobs::{Mob, MobEvent, Who, undead::PiglinAlert};
+        use horizon_core::geometry::Vec3;
+
+        with_game(|game| {
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:zombified_piglin")
+                .unwrap()
+                .clone();
+            for (id, x) in [(9001, 0.0), (9002, 4.0)] {
+                game.mobs
+                    .push(Mob::new(id, kind.clone(), Vec3::new(x, 64.0, 0.0), 0.0));
+            }
+            let other = game.mobs.iter_mut().find(|m| m.id == 9002).unwrap();
+            other.ai.target = Some(Who::Mob(9001));
+            other.extra.angry_at = Some(Who::Mob(9001));
+            game.handle_mob_events(vec![MobEvent::PiglinAlertTarget(PiglinAlert {
+                mob: 9002,
+                source: 9001,
+                target: None,
+            })])
+            .unwrap();
+            let other = game.mobs.iter().find(|m| m.id == 9002).unwrap();
+            assert_eq!((other.ai.target, other.extra.angry_at), (None, None));
+            // `TimeUtil.rangeOfSeconds(20, 39)`.
+            assert!((400..=780).contains(&other.extra.anger));
         });
     }
 }

@@ -44,6 +44,8 @@ pub fn register(m: &mut Mob) {
         3,
         NearestTarget::species(&[Species::Endermite], true).reach(),
     );
+    m.ai.targets
+        .add(4, super::golem::ResetUniversalAnger::default());
     m.set_malus(super::path::PathType::Water, -1.0);
 }
 /// Enderman.isBeingStaredBy: the player's look within a cone of 0.025 / distance

@@ -20,14 +20,25 @@ use horizon_core::{geometry::Vec3, random::RandomSource};
 pub(super) fn golem_prey(s: &super::Seen) -> bool {
     s.hostile && s.species != Species::Creeper
 }
-/// `ResetUniversalAngerTargetGoal` with `alertOthersOfSameType` false (the
-/// iron golem's): with the `universal_anger` rule on, a golem whose latest
-/// attacker is a player, hit after the one it last handled, forgets its
-/// target and starts its anger timer over.
+/// `ResetUniversalAngerTargetGoal`: with the `universal_anger` rule on, a
+/// `NeutralMob` whose latest attacker is a player, hit after the one it last
+/// handled, forgets its target and starts its anger timer over.
 #[derive(Clone, Debug, Default)]
 pub struct ResetUniversalAnger {
     /// `lastHurtByPlayerTimestamp`.
     timestamp: i32,
+    /// `alertOthersOfSameType`: the others of its species within its follow
+    /// range do the same.
+    alert_others: bool,
+}
+impl ResetUniversalAnger {
+    /// `new ResetUniversalAngerTargetGoal<>(this, true)`.
+    pub fn alerting() -> Self {
+        Self {
+            alert_others: true,
+            ..Self::default()
+        }
+    }
 }
 impl Goal for ResetUniversalAnger {
     goal_clone!();
@@ -43,17 +54,30 @@ impl Goal for ResetUniversalAnger {
             && m.ai.last_hurt_by == Some(Who::Player)
             && m.ai.last_hurt_by_time > self.timestamp
     }
-    /// `NeutralMob.forgetCurrentTargetAndRefreshUniversalAnger`:
-    /// `stopBeingAngry`, then `startPersistentAngerTimer`.
+    /// `NeutralMob.forgetCurrentTargetAndRefreshUniversalAnger`, for the mob
+    /// and then for `getNearbyMobsOfSameType` (follow range, 10 up and down).
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         self.timestamp = m.ai.last_hurt_by_time;
-        // setLastHurtByMob(null) also stamps the time.
-        m.ai.forget_hurt_by(m.age as i32);
         m.set_ai_target(cx.w, None);
-        m.extra.angry_at = None;
-        m.extra.angry_at_ref = None;
-        // `TimeUtil.rangeOfSeconds(20, 39)`.
-        m.extra.anger = 400 + m.random.next_int_bound(381).unwrap_or(0);
+        super::neutral_anger::refresh_universal(m);
+        if self.alert_others {
+            let range = m.attrs.follow_range + 1.0;
+            for other in cx.w.others.iter().filter(|s| {
+                s.id != m.id
+                    && s.alive
+                    && s.species == m.species()
+                    && (s.position.x - m.position.x).abs() <= range
+                    && (s.position.y - m.position.y).abs() <= 11.0
+                    && (s.position.z - m.position.z).abs() <= range
+            }) {
+                cx.events
+                    .push(MobEvent::PiglinAlertTarget(super::undead::PiglinAlert {
+                        mob: other.id,
+                        source: m.id,
+                        target: None,
+                    }));
+            }
+        }
     }
 }
 /// `IronGolem.registerGoals`.

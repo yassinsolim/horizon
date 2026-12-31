@@ -294,11 +294,13 @@ pub fn link_slots<L: super::mob_slot::MobSlots + ?Sized>(mobs: &mut L, rider: u3
 }
 /// `canAddPassenger` with `aboard` passengers on `v`: a camel takes another
 /// while it carries at most two (`Camel`: `getPassengers().size() <= 2`, a baby
-/// too), a happy ghast up to four, anything else only when empty (`Entity`).
+/// too), a happy ghast up to four, a strider one while its eyes are out of
+/// lava (`Strider`), anything else only when empty (`Entity`).
 pub fn can_add_passenger(v: &Mob, aboard: usize) -> bool {
     match v.species() {
         s if super::camel::is_camel(s) => aboard <= 2,
         Species::HappyGhast => aboard < 4,
+        Species::Strider => aboard == 0 && !v.fluids.eye_in_lava,
         _ => aboard == 0,
     }
 }

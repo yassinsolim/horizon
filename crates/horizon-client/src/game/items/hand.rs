@@ -351,12 +351,14 @@ impl Game<'_> {
             if let Some(r) = self.remote.as_ref()
                 && r.session.is_recording()
             {
+                // `ClientboundSwingAnimationPacket`: the animation's own duration;
+                // each client applies the swinger's haste and fatigue to it.
                 let pkt = horizon_protocol::packets::play::Clientbound::SwingAnimation(
                     horizon_protocol::packets::play::SwingAnimation {
                         id: r.entity_id,
                         hand: if hand == Hand::Off { 1 } else { 0 },
                         kind: animation.kind as i32,
-                        duration,
+                        duration: animation.duration,
                     },
                 );
                 r.session.record_clientbound(&pkt);

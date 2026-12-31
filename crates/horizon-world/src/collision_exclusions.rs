@@ -175,6 +175,14 @@ impl<W: BlockCollisionWorld> BlockCollisionWorld for Excluding<'_, W> {
     ) -> Result<bool, Self::Error> {
         self.world.section_is_empty(chunk, section_y)
     }
+    // A cut only takes from a shape: what is empty without the boxes is empty with them.
+    fn scan_finds_nothing(&mut self, bounds: Aabb) -> bool {
+        self.world.scan_finds_nothing(bounds)
+    }
+    // Asked of a block without its position, so with boxes any cube may be a cut one.
+    fn is_full_cube(&self, block: CollisionBlock) -> bool {
+        self.boxes.is_empty() && self.world.is_full_cube(block)
+    }
     fn missing_chunks_stay_missing(&self) -> bool {
         self.world.missing_chunks_stay_missing()
     }

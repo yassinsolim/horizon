@@ -1,0 +1,2 @@
+# The blaze's MoveTowardsRestrictionGoal: the test loads prepared game resources.
+horizon-client-lib mobs::nether::blaze_goal_tests::a_blaze_outside_its_home_heads_back_to_it lib daily resources

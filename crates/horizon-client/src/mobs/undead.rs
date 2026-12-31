@@ -22,12 +22,15 @@ use horizon_core::{
 };
 use horizon_world::move_gate::MoveGate;
 
-/// `ZombifiedPiglin.alertOthers` keeps the source's player identity.
+/// A zombified piglin's call to another: `ZombifiedPiglin.alertOthers` keeps
+/// the source's player identity.
 #[derive(Clone, Debug)]
 pub struct PiglinAlert {
     pub mob: u32,
     pub source: u32,
-    pub target: Who,
+    /// The target to take, or `None` to forget its own and be angry at every
+    /// player (`ResetUniversalAngerTargetGoal` with `alertOthersOfSameType`).
+    pub target: Option<Who>,
 }
 
 /// `Zombie.hurtServer`, once the hit landed: a zombie with a target (its own,
@@ -121,6 +124,7 @@ pub fn register(m: &mut Mob) {
                     .interval(10)
                     .when(super::tame::angry_at_player),
             );
+            t.add(3, super::golem::ResetUniversalAnger::alerting());
         }
         S::Drowned => {
             // Zombie.registerGoals, then Drowned.addBehaviourGoals.
@@ -787,7 +791,7 @@ fn zombified_piglin_step(m: &mut Mob, cx: &mut Cx) {
                     cx.events.push(MobEvent::PiglinAlertTarget(PiglinAlert {
                         mob: other,
                         source: m.id,
-                        target,
+                        target: Some(target),
                     }));
                 }
             }
