@@ -857,8 +857,11 @@ pub(crate) fn light_chunk_with_scratch(
         }
     }
     // One extra section above the highest occupied one: block light rises
-    // up to 14 blocks into it (sky light there is always 15).
-    let h = ((top_section + 1) * 16).min(sections * 16);
+    // up to 14 blocks into it (sky light there is always 15). Over an occupied
+    // top section it is the air above the world, where `ChunkSkyLightSources`
+    // starts: only sky light comes from there, and nothing of it is stored.
+    let h = (top_section + 1) * 16;
+    let world_h = h.min(sections * 16);
     let total = W * W * h;
     debug_assert!(h <= (1 << (DIR_SHIFT - Y_SHIFT)));
 
@@ -1063,7 +1066,7 @@ pub(crate) fn light_chunk_with_scratch(
     // Flood block light while the high nibble is zero. Sky light then
     // reuses the same buckets and preserves the completed low nibble.
     if buckets.iter().any(|b| !b.is_empty()) {
-        spread_pass::<0>(light, buckets, states, present, block_masks, types, h);
+        spread_pass::<0>(light, buckets, states, present, block_masks, types, world_h);
     }
 
     if sky_light && h > 0 {
@@ -1213,7 +1216,7 @@ pub(crate) fn light_chunk_with_scratch(
         }
     }
 
-    let result = pack_lighting(sections, h, light, sky_light);
+    let result = pack_lighting(sections, world_h, light, sky_light);
     scratch.clear_queues();
     result
 }
@@ -1872,7 +1875,8 @@ fn classes_differing_light(old: &Light, new: &[u8; 4096]) -> u32 {
 }
 
 /// `ChunkSkyLightSources`: the Y of the upper block of the highest occluded
-/// edge in the column (every block at or above it is a sky source).
+/// edge in the column (every block at or above it is a sky source). It is
+/// `max_y`, the air above the world, when the top block itself stops the sky.
 /// Reads sections directly from `world` without cloning `Arc<Section>` into
 /// `Region::slots`.
 fn lowest_sky_source(world: &Region<'_, '_>, tables: &LightTables, x: i32, z: i32) -> i32 {
@@ -1890,6 +1894,10 @@ fn lowest_sky_source(world: &Region<'_, '_>, tables: &LightTables, x: i32, z: i3
     };
     let mut y = max_y - 1;
     let mut top = tables.packed_of(section.get((15 << 8) | col_i) as usize);
+    const AIR_ABOVE: u16 = 0;
+    if tables.packed_edge_occluded(AIR_ABOVE, top) {
+        return max_y;
+    }
     while y > min_y {
         let next_y = y - 1;
         let next_s = ((next_y - min_y) >> 4) as usize;
@@ -2273,6 +2281,7 @@ fn relight_layer(
     let mut last_lowest = 0;
     crate::spans::time("lt_sources", || {
         if sky {
+            let max_y = world.layout.max_y();
             for &p in &*cleared {
                 let lowest = if (p.0, p.2) == last_xz {
                     last_lowest
@@ -2303,6 +2312,26 @@ fn relight_layer(
                             0
                         };
                         increase[13].push(IncreaseEntry::new(p, dirs | shaped));
+                    }
+                } else if p.1 + 1 == lowest
+                    && lowest == max_y
+                    && let Some(slot_idx) = world.slot(p.0, p.1, p.2)
+                {
+                    // The source is the air above the world, which has no
+                    // cell to spread from: what its light leaves in the top
+                    // block (water, leaves) is seeded here.
+                    let i = index(p.0, p.1, p.2);
+                    let state = tables.packed_of(world.slots[slot_idx].section.get(i) as usize);
+                    let level = 15u8.saturating_sub((state & 0xF).max(1) as u8);
+                    if level > world.slots[slot_idx].level_at(true, i)
+                        && !tables.packed_blocked(0, state, Direction::Down as usize)
+                    {
+                        world.slots[slot_idx].set_level_at(true, i, level);
+                        if level > 1 {
+                            let shaped = if state >= 16 { FROM_SHAPED } else { 0 };
+                            increase[(level - 2) as usize]
+                                .push(IncreaseEntry::new(p, ALL_DIRS_U8 & !DIR_UP_U8 | shaped));
+                        }
                     }
                 }
             }
@@ -3082,6 +3111,59 @@ pub(crate) mod tests {
         let mut lit = other.clone();
         apply_lighting(&mut lit, vec![Light::Uniform(0xF0); 131]);
         assert!(Arc::ptr_eq(&chunk.sections[top], &lit.sections[top]));
+    }
+    /// Sky light over the centre chunk whose whole top layer is `state`: in the layer, and
+    /// just below it. (8, _, 8) is 8 blocks from the nearest open column.
+    fn under_a_top_layer(w: &HashMap<(i32, i32), Arc<Chunk>>) -> (u8, u8) {
+        (sky(w, 8, 319, 8), sky(w, 8, 318, 8))
+    }
+    /// `findLowestSourceY` starts from the air above the world, so a block in the top layer
+    /// stops the sky as it does anywhere else.
+    #[test]
+    fn the_top_layer_of_the_world_shades_what_is_below_it() {
+        let tables = rich_tables();
+        let top_layer = |state| {
+            lit_world(crate::chunk::ColumnLayout::VANILLA, &tables, |c| {
+                for i in 0..256 {
+                    c.set(i & 15, 319, i >> 4, state);
+                }
+            })
+        };
+        // Stone is dark, and only light from the sides comes in under it: 15 - 8.
+        assert_eq!(under_a_top_layer(&top_layer(STONE)), (0, 7));
+        // Water dims the sky above the world by one, then each block down by one.
+        assert_eq!(under_a_top_layer(&top_layer(WATER)), (14, 13));
+        // A block without dampening or faces is a source itself.
+        assert_eq!(under_a_top_layer(&top_layer(TORCH)), (15, 15));
+    }
+    #[test]
+    fn edits_in_the_top_layer_of_the_world_relight_what_is_below_them() {
+        let tables = rich_tables();
+        let layer: Vec<Pos> = (0..256).map(|i| (i & 15, 319, i >> 4)).collect();
+        let mut w = lit_world(crate::chunk::ColumnLayout::VANILLA, &tables, |_| {});
+        for (state, expected) in [
+            (STONE, (0, 7)),
+            (WATER, (14, 13)),
+            (STONE, (0, 7)),
+            (AIR, (15, 15)),
+            (WATER, (14, 13)),
+        ] {
+            for force in [false, true] {
+                let centre = Arc::make_mut(w.get_mut(&(0, 0)).unwrap());
+                for &(x, y, z) in &layer {
+                    centre.set(x, y, z, state);
+                }
+                relight(
+                    &mut w,
+                    &tables,
+                    true,
+                    &layer,
+                    force,
+                    &mut LightChanges::default(),
+                );
+                assert_eq!(under_a_top_layer(&w), expected, "state {state}");
+            }
+        }
     }
     #[test]
     #[ignore = "daily"]
@@ -3907,7 +3989,9 @@ pub(crate) mod tests {
                 }
             }
         }
-        let h = ((top_section + 1) * 16).min(sections * 16);
+        // The section above the world is where the sky comes from; block light stays below it.
+        let h = (top_section + 1) * 16;
+        let world_h = h.min(sections * 16);
         let at = |x: usize, y: usize, z: usize| (y * W + z) * W + x;
         let mut states = vec![0u16; W * W * h];
         let mut sky = vec![0u8; W * W * h];
@@ -3992,7 +4076,7 @@ pub(crate) mod tests {
                 }
             }
         }
-        let spread = |light: &mut [u8], queue: &mut VecDeque<u32>| {
+        let spread = |light: &mut [u8], queue: &mut VecDeque<u32>, limit: usize| {
             while let Some(p) = queue.pop_front() {
                 let p = p as usize;
                 let level = light[p];
@@ -4020,7 +4104,7 @@ pub(crate) mod tests {
                 if y > 0 {
                     neighbour!(0, p - W * W, col);
                 }
-                if y + 1 < h {
+                if y + 1 < limit {
                     neighbour!(1, p + W * W, col);
                 }
                 if z > 0 {
@@ -4037,10 +4121,10 @@ pub(crate) mod tests {
                 }
             }
         };
-        spread(&mut sky, &mut sky_queue);
-        spread(&mut block, &mut queue);
+        spread(&mut sky, &mut sky_queue, h);
+        spread(&mut block, &mut queue, world_h);
         let packed: Vec<_> = sky.iter().zip(&block).map(|(s, b)| s << 4 | b).collect();
-        pack_lighting(sections, h, &packed, sky_light)
+        pack_lighting(sections, world_h, &packed, sky_light)
     }
 
     /// 600 states of every dampening, the last 300 of them light sources (a
@@ -4522,6 +4606,9 @@ pub(crate) mod tests {
             let Some(mut top) = state_of(w, (x, y, z)) else {
                 return min_y;
             };
+            if tables.edge_occluded(AIR as usize, top as usize) {
+                return max_y;
+            }
             while y > min_y {
                 let Some(bottom) = state_of(w, (x, y - 1, z)) else {
                     break;
@@ -4586,7 +4673,18 @@ pub(crate) mod tests {
                     let lowest = *sources
                         .entry((p.0, p.2))
                         .or_insert_with(|| lowest_sky(w, p.0, p.2));
-                    if p.1 >= lowest { 15 } else { 0 }
+                    if p.1 >= lowest {
+                        15
+                    } else if lowest == max_y
+                        && p.1 == max_y - 1
+                        && let Some(state) = state_of(w, p)
+                        && !tables.blocked(AIR as usize, state as usize, Direction::Down as usize)
+                    {
+                        // Down from the air above the world.
+                        15 - tables.cells[state as usize].dampening.clamp(1, 15)
+                    } else {
+                        0
+                    }
                 } else {
                     emission_of(w, p)
                 };

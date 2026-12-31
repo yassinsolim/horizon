@@ -3,6 +3,7 @@
 //! partial NBT comparison (`NbtUtils.compareNbt`) selectors and conditions use.
 pub use horizon_core::nbt::compare_nbt;
 use horizon_core::nbt::{Compound, JavaString, Tag, parse_snbt};
+use std::borrow::Cow;
 
 /// An error carrying the translation key and its arguments.
 #[derive(Clone, Debug, PartialEq)]
@@ -228,13 +229,15 @@ impl NbtPath {
 
     // ---- reading --------------------------------------------------------
 
-    fn step<'a>(node: &Node, parent: &'a Tag, out: &mut Vec<&'a Tag>) {
+    /// The tags `node` reaches from `parent`. The elements of a numeric array are made here;
+    /// every other tag is borrowed from the tree.
+    fn step<'a>(node: &Node, parent: &'a Tag, out: &mut Vec<Cow<'a, Tag>>) {
         match node {
             Node::Child(name) => {
                 if let Tag::Compound(c) = parent
                     && let Some(t) = get_child(c, name)
                 {
-                    out.push(t);
+                    out.push(Cow::Borrowed(t));
                 }
             }
             Node::MatchChild(name, pattern) => {
@@ -242,61 +245,62 @@ impl NbtPath {
                     && let Some(t) = get_child(c, name)
                     && compare_nbt(pattern, Some(t))
                 {
-                    out.push(t);
+                    out.push(Cow::Borrowed(t));
                 }
             }
             Node::AllElements => {
                 if let Tag::List(l) = parent {
-                    out.extend(l.iter());
+                    out.extend(l.iter().map(Cow::Borrowed));
+                } else if let Some(l) = elements(parent) {
+                    out.extend(l.into_iter().map(Cow::Owned));
                 }
             }
             Node::Index(i) => {
-                if let Tag::List(l) = parent {
-                    let n = l.len() as i64;
-                    let idx = if *i < 0 {
-                        n + i64::from(*i)
-                    } else {
-                        i64::from(*i)
-                    };
-                    if (0..n).contains(&idx) {
-                        out.push(&l[idx as usize]);
-                    }
-                }
+                let at = |len: usize| {
+                    let i = i64::from(*i);
+                    let i = if i < 0 { len as i64 + i } else { i };
+                    usize::try_from(i).ok()
+                };
+                out.extend(match parent {
+                    Tag::List(l) => at(l.len()).and_then(|i| l.get(i)).map(Cow::Borrowed),
+                    Tag::ByteArray(a) => at(a.len())
+                        .and_then(|i| a.get(i))
+                        .map(|v| Cow::Owned(Tag::Byte(*v as i8))),
+                    Tag::IntArray(a) => at(a.len())
+                        .and_then(|i| a.get(i))
+                        .map(|v| Cow::Owned(Tag::Int(*v))),
+                    Tag::LongArray(a) => at(a.len())
+                        .and_then(|i| a.get(i))
+                        .map(|v| Cow::Owned(Tag::Long(*v))),
+                    _ => None,
+                });
             }
             Node::MatchElement(pattern) => {
                 if let Tag::List(l) = parent {
-                    out.extend(l.iter().filter(|t| compare_nbt(pattern, Some(t))));
+                    out.extend(
+                        l.iter()
+                            .filter(|t| compare_nbt(pattern, Some(t)))
+                            .map(Cow::Borrowed),
+                    );
                 }
             }
             Node::MatchRoot(pattern) => {
                 if matches!(parent, Tag::Compound(_)) && compare_nbt(pattern, Some(parent)) {
-                    out.push(parent);
+                    out.push(Cow::Borrowed(parent));
                 }
             }
         }
     }
-    /// Array tags read as lists of their elements.
-    fn read_steps(&self, root: &Tag) -> Result<Vec<Tag>, PathError> {
-        let mut current: Vec<Tag> = vec![root.clone()];
+    /// Every tag at the path.
+    fn read_steps<'a>(&self, root: &'a Tag) -> Result<Vec<Cow<'a, Tag>>, PathError> {
+        let mut current = vec![Cow::Borrowed(root)];
         for (i, node) in self.nodes.iter().enumerate() {
             let mut next = Vec::new();
             for parent in &current {
-                // Arrays expose their elements to element nodes.
-                let list;
-                let p = if matches!(node, Node::AllElements | Node::Index(_)) {
-                    match elements(parent) {
-                        Some(l) if !matches!(parent, Tag::List(_)) => {
-                            list = Tag::List(l);
-                            &list
-                        }
-                        _ => parent,
-                    }
-                } else {
-                    parent
-                };
-                let mut out = Vec::new();
-                Self::step(node, p, &mut out);
-                next.extend(out.into_iter().cloned());
+                // An owned tag is a numeric array's element, which holds nothing.
+                if let Cow::Borrowed(parent) = *parent {
+                    Self::step(node, parent, &mut next);
+                }
             }
             if next.is_empty() {
                 return Err(self.not_found(i));
@@ -307,7 +311,8 @@ impl NbtPath {
     }
     /// `get`: every matching tag (an error when nothing matches).
     pub fn get(&self, root: &Tag) -> Result<Vec<Tag>, PathError> {
-        self.read_steps(root)
+        let found = self.read_steps(root)?;
+        Ok(found.into_iter().map(Cow::into_owned).collect())
     }
     /// `countMatching`.
     pub fn count(&self, root: &Tag) -> usize {
@@ -324,8 +329,11 @@ impl NbtPath {
         f: &mut dyn FnMut(&mut Tag),
     ) -> Result<(), PathError> {
         self.descend(0, self.nodes.len().saturating_sub(1), root, create, None, f)
+            .map_err(|node| self.not_found(node))
     }
-    /// Walk `nodes[from..to]` from `tag`, calling `f` on every tag reached.
+    /// Walk `nodes[from..to]` from `tag`, calling `f` on every tag reached. A tag without the
+    /// rest of the path does not stop its siblings; when no tag has it, the error is the
+    /// furthest node that matched nothing, as vanilla walks all tags one node at a time.
     fn descend(
         &self,
         from: usize,
@@ -334,7 +342,7 @@ impl NbtPath {
         create: bool,
         last_value: Option<&dyn Fn() -> Tag>,
         f: &mut dyn FnMut(&mut Tag),
-    ) -> Result<(), PathError> {
+    ) -> Result<(), usize> {
         if from >= to {
             f(tag);
             return Ok(());
@@ -350,29 +358,20 @@ impl NbtPath {
                 _ => Tag::Compound(Compound::new()),
             }
         };
-        let mut found = false;
-        let mut error = None;
-        let mut visit = |child: &mut Tag| {
-            found = true;
-            if error.is_none()
-                && let Err(e) = self.descend(from + 1, to, child, create, last_value, f)
-            {
-                error = Some(e);
-            }
-        };
+        let mut reached = false;
+        let mut missing = from;
+        let mut visit =
+            |child: &mut Tag| match self.descend(from + 1, to, child, create, last_value, f) {
+                Ok(()) => reached = true,
+                Err(node) => missing = missing.max(node),
+            };
         step_mut(
             node,
             tag,
             create.then_some(&default_child as &dyn Fn() -> Tag),
             &mut visit,
         );
-        if let Some(e) = error {
-            return Err(e);
-        }
-        if !found {
-            return Err(self.not_found(from));
-        }
-        Ok(())
+        if reached { Ok(()) } else { Err(missing) }
     }
     /// `getOrCreate`: the tags at the path, creating missing ones as
     /// `new_value` (used for the last node).
@@ -383,6 +382,7 @@ impl NbtPath {
         f: &mut dyn FnMut(&mut Tag),
     ) -> Result<(), PathError> {
         self.descend(0, self.nodes.len(), root, true, Some(new_value), f)
+            .map_err(|node| self.not_found(node))
     }
     /// `set`: returns how many tags changed.
     pub fn set(&self, root: &mut Tag, value: &Tag) -> Result<usize, PathError> {
@@ -431,7 +431,6 @@ impl NbtPath {
             if error.is_some() {
                 return;
             }
-            let shown = crate::snbt::to_snbt(target);
             let result = with_elements(target, |list, kind| {
                 let start = if index < 0 {
                     list.len() as i64 + i64::from(index) + 1
@@ -454,7 +453,10 @@ impl NbtPath {
                 Ok(any)
             });
             match result {
-                None => error = Some(CollectionError::ExpectedList(shown)),
+                None => {
+                    let shown = crate::snbt::to_snbt(target);
+                    error = Some(CollectionError::ExpectedList(shown));
+                }
                 Some(Err(e)) => error = Some(e),
                 Some(Ok(any)) => modified += usize::from(any),
             }
@@ -989,6 +991,26 @@ mod tests {
         let mut root = tag("{}");
         assert_eq!(path("x[].y").set(&mut root, &tag("1")).unwrap(), 1);
         assert_eq!(crate::snbt::to_snbt(&root), "{x:[{y:1}]}");
+    }
+
+    /// `NbtPath.getOrCreateParents` walks level by level over every match and gives up only
+    /// where a whole level is empty, so a sibling without the path does not end the walk.
+    #[test]
+    fn a_sibling_without_the_path_does_not_stop_the_others() {
+        let mut root = tag("{l:[{},{a:{b:1}},{a:{b:2}}]}");
+        assert_eq!(path("l[].a.b").remove(&mut root), 2);
+        assert_eq!(crate::snbt::to_snbt(&root), "{l:[{},{a:{}},{a:{}}]}");
+
+        let mut root = tag("{l:[{a:[]},{a:[{}]}]}");
+        assert_eq!(path("l[].a[0].b").set(&mut root, &tag("1")).unwrap(), 1);
+        assert_eq!(crate::snbt::to_snbt(&root), "{l:[{a:[]},{a:[{b:1}]}]}");
+
+        // No sibling gets there: the error names the first level nothing matched.
+        let mut root = tag("{l:[{a:[]},{a:[{b:[]}]}]}");
+        let e = path("l[].a[0].b[0].c")
+            .set(&mut root, &tag("1"))
+            .unwrap_err();
+        assert_eq!(e.args, ["l[].a[0].b[0]"]);
     }
 
     #[test]

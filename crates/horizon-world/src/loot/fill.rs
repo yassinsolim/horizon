@@ -83,11 +83,12 @@ impl LootData {
             thrown: false,
         };
         let mut items = Vec::new();
+        let mut sink = |c: &mut Context<'_, R>, stack| c.data.split(stack, &mut items);
         match context.place {
-            Some(place) => with_native_loot_place(place.clone(), || {
-                c.table_raw(table, json, &mut |c, stack| c.data.split(stack, &mut items))
-            }),
-            None => c.table_raw(table, json, &mut |c, stack| c.data.split(stack, &mut items)),
+            Some(place) => {
+                with_native_loot_place(place.clone(), || c.table_raw(Some(table), json, &mut sink))
+            }
+            None => c.table_raw(Some(table), json, &mut sink),
         }
         c.query.finish(Some(table));
         *random = c.random;

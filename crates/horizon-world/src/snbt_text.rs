@@ -3,26 +3,19 @@
 //! a tag's string form.
 use horizon_core::java_number::{double_to_string, float_to_string};
 use horizon_core::nbt::{JavaString, Tag};
-use std::fmt::Write as _;
+use std::fmt::{Display, Write as _};
 
-/// `SnbtGrammar.escapeControlCharacters`: the named escapes, and for any
-/// other character below a space, `x` plus two uppercase hex digits.
-fn escape_control(c: char) -> Option<String> {
-    Some(match c {
-        '\u{8}' => "b".to_owned(),
-        '\u{c}' => "f".to_owned(),
-        '\n' => "n".to_owned(),
-        '\r' => "r".to_owned(),
-        '\t' => "t".to_owned(),
-        c if c < ' ' => format!("x{:02X}", c as u32),
-        _ => return None,
-    })
-}
 /// Java can append a lone surrogate directly. UTF-8 text must use an SNBT
 /// escape instead; hashing that escape would give a different Java string.
 enum Output<'a> {
     Text(&'a mut String),
     Units(&'a mut Vec<u16>),
+}
+impl std::fmt::Write for Output<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.push_str(s);
+        Ok(())
+    }
 }
 impl Output<'_> {
     fn push(&mut self, c: char) {
@@ -36,6 +29,35 @@ impl Output<'_> {
         match self {
             Self::Text(text) => text.push_str(s),
             Self::Units(units) => units.extend(s.encode_utf16()),
+        }
+    }
+
+    fn number(&mut self, value: impl Display, suffix: &str) {
+        write!(self, "{value}{suffix}").expect("writing to memory");
+    }
+
+    fn array(&mut self, open: &str, values: impl IntoIterator<Item: Display>, suffix: &str) {
+        self.push_str(open);
+        for (i, value) in values.into_iter().enumerate() {
+            if i > 0 {
+                self.push(',');
+            }
+            self.number(value, suffix);
+        }
+        self.push(']');
+    }
+
+    /// `SnbtGrammar.escapeControlCharacters`: the named escapes, and for any
+    /// other character below a space, `x` plus two uppercase hex digits.
+    fn escape_control(&mut self, c: char) {
+        self.push('\\');
+        match c {
+            '\u{8}' => self.push('b'),
+            '\u{c}' => self.push('f'),
+            '\n' => self.push('n'),
+            '\r' => self.push('r'),
+            '\t' => self.push('t'),
+            c => write!(self, "x{:02X}", c as u32).expect("writing to memory"),
         }
     }
 
@@ -57,13 +79,8 @@ impl Output<'_> {
                     self.push(c);
                 }
                 Ok('\\') => self.push_str("\\\\"),
-                Ok(c) => match escape_control(c) {
-                    Some(e) => {
-                        self.push('\\');
-                        self.push_str(&e);
-                    }
-                    None => self.push(c),
-                },
+                Ok(c) if c < ' ' => self.escape_control(c),
+                Ok(c) => self.push(c),
                 Err(error) => {
                     let unit = error.unpaired_surrogate();
                     match self {
@@ -149,10 +166,10 @@ pub fn to_snbt_utf16(tag: &Tag) -> Vec<u16> {
 fn visit(tag: &Tag, out: &mut Output<'_>) {
     match tag {
         Tag::End => out.push_str("END"),
-        Tag::Byte(v) => out.push_str(&format!("{v}b")),
-        Tag::Short(v) => out.push_str(&format!("{v}s")),
-        Tag::Int(v) => out.push_str(&v.to_string()),
-        Tag::Long(v) => out.push_str(&format!("{v}L")),
+        Tag::Byte(v) => out.number(v, "b"),
+        Tag::Short(v) => out.number(v, "s"),
+        Tag::Int(v) => out.number(v, ""),
+        Tag::Long(v) => out.number(v, "L"),
         Tag::Float(v) => {
             out.push_str(&float_to_string(f32::from_bits(*v)));
             out.push('f');
@@ -162,31 +179,9 @@ fn visit(tag: &Tag, out: &mut Output<'_>) {
             out.push('d');
         }
         Tag::String(s) => out.quoted(char::decode_utf16(s.0.iter().copied())),
-        Tag::ByteArray(a) => {
-            out.push_str("[B;");
-            out.push_str(
-                &a.iter()
-                    .map(|v| format!("{}B", *v as i8))
-                    .collect::<Vec<_>>()
-                    .join(","),
-            );
-            out.push(']');
-        }
-        Tag::IntArray(a) => {
-            out.push_str("[I;");
-            out.push_str(&a.iter().map(i32::to_string).collect::<Vec<_>>().join(","));
-            out.push(']');
-        }
-        Tag::LongArray(a) => {
-            out.push_str("[L;");
-            out.push_str(
-                &a.iter()
-                    .map(|v| format!("{v}L"))
-                    .collect::<Vec<_>>()
-                    .join(","),
-            );
-            out.push(']');
-        }
+        Tag::ByteArray(a) => out.array("[B;", a.iter().map(|v| *v as i8), "B"),
+        Tag::IntArray(a) => out.array("[I;", a, ""),
+        Tag::LongArray(a) => out.array("[L;", a, "L"),
         Tag::List(l) => {
             out.push('[');
             for (i, t) in l.iter().enumerate() {

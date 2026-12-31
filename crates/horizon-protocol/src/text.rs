@@ -1,6 +1,7 @@
 //! Chat components as sent on the network (ComponentSerialization in NBT form)
 //! flattened to display strings, with `translate` keys resolved through a
 //! language table (en_us.json) and Java `String.format` style arguments.
+use horizon_core::java_number::{double_to_string, float_to_string};
 use horizon_core::nbt::{JavaString, Tag};
 use std::collections::HashMap;
 
@@ -56,8 +57,8 @@ fn append(tag: &Tag, lang: &Language, out: &mut String, depth: usize) {
         Tag::Short(v) => push_capped(out, &v.to_string()),
         Tag::Int(v) => push_capped(out, &v.to_string()),
         Tag::Long(v) => push_capped(out, &v.to_string()),
-        Tag::Float(v) => push_capped(out, &f32::from_bits(*v).to_string()),
-        Tag::Double(v) => push_capped(out, &f64::from_bits(*v).to_string()),
+        Tag::Float(v) => push_capped(out, &float_to_string(f32::from_bits(*v))),
+        Tag::Double(v) => push_capped(out, &double_to_string(f64::from_bits(*v))),
         // A list is its first element with the rest appended as siblings.
         Tag::List(items) => {
             for item in items {
@@ -115,48 +116,45 @@ fn append(tag: &Tag, lang: &Language, out: &mut String, depth: usize) {
 }
 
 /// TranslatableContents.decomposeTemplate: `%s`, `%n$s` and `%%`, at most [`MAX_TEXT`] bytes.
+/// A template with any other `%`, or naming an argument that is not there, is shown as written.
 pub fn format_java(pattern: &str, args: &[String]) -> String {
     let mut out = String::new();
-    let mut next = 0usize;
-    let mut chars = pattern.char_indices().peekable();
-    while let Some((_, c)) = chars.next() {
-        if out.len() >= MAX_TEXT {
-            break;
-        }
-        if c != '%' {
-            out.push(c);
-            continue;
-        }
-        let mut digits = String::new();
-        while let Some(&(_, d)) = chars.peek() {
-            if d.is_ascii_digit() {
-                digits.push(d);
-                chars.next();
-            } else {
-                break;
-            }
-        }
-        match chars.next() {
-            Some((_, '%')) if digits.is_empty() => out.push('%'),
-            Some((_, '$')) if !digits.is_empty() => {
-                if chars.next().map(|(_, c)| c) == Some('s') {
-                    let i = digits.parse::<usize>().unwrap_or(1).saturating_sub(1);
-                    push_capped(&mut out, args.get(i).map_or("", String::as_str));
-                }
-            }
-            Some((_, 's')) if digits.is_empty() => {
-                push_capped(&mut out, args.get(next).map_or("", String::as_str));
-                next += 1;
-            }
-            Some((_, other)) => {
-                out.push('%');
-                push_capped(&mut out, &digits);
-                out.push(other);
-            }
-            None => out.push('%'),
-        }
+    if decompose(pattern, args, &mut out).is_none() {
+        out.clear();
+        push_capped(&mut out, pattern);
     }
     out
+}
+/// `None` where vanilla throws a `TranslatableFormatException`.
+fn decompose(pattern: &str, args: &[String], out: &mut String) -> Option<()> {
+    let mut next = 0;
+    let mut rest = pattern;
+    while let Some((literal, spec)) = rest.split_once('%') {
+        push_capped(out, literal);
+        if out.len() >= MAX_TEXT {
+            return Some(());
+        }
+        if let Some(after) = spec.strip_prefix('%') {
+            push_capped(out, "%");
+            rest = after;
+            continue;
+        }
+        let index = if let Some(after) = spec.strip_prefix('s') {
+            rest = after;
+            next += 1;
+            next - 1
+        } else {
+            let (number, after) = spec.split_once("$s")?;
+            if !number.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            rest = after;
+            usize::try_from(number.parse::<i32>().ok()? - 1).ok()?
+        };
+        push_capped(out, args.get(index)?);
+    }
+    push_capped(out, rest);
+    Some(())
 }
 
 /// A literal text component.
@@ -241,6 +239,38 @@ mod tests {
         assert_eq!(format_java("<%s> %s", &args), "<Steve> hi");
         assert_eq!(format_java("%2$s by %1$s", &args), "hi by Steve");
         assert_eq!(format_java("100%% sure", &[]), "100% sure");
+    }
+
+    /// `TranslatableContents.decompose` shows the whole template as written when any part of
+    /// it is not a format it knows or names an argument that is not there.
+    #[test]
+    fn a_template_that_cannot_be_formatted_is_shown_as_written() {
+        let args = vec!["Steve".to_owned()];
+        for pattern in [
+            "%s and %s",
+            "%2$s",
+            "%0$s",
+            "%s has %d",
+            "%s %1$",
+            "%s %1$d",
+            "%s %1$%",
+            "%99999999999$s",
+            "%s at 100%",
+            "100% of %s",
+            "%s %5",
+        ] {
+            assert_eq!(format_java(pattern, &args), pattern);
+        }
+    }
+
+    /// Number arguments are shown by Java's `Object.toString`.
+    #[test]
+    fn float_arguments_print_as_java_does() {
+        let number = |tag| plain(&Tag::compound([("", tag)]), &Language::new());
+        assert_eq!(number(Tag::Float(1f32.to_bits())), "1.0");
+        assert_eq!(number(Tag::Float(1e10f32.to_bits())), "1.0E10");
+        assert_eq!(number(Tag::Double(0.5f64.to_bits())), "0.5");
+        assert_eq!(number(Tag::Double(1e-5f64.to_bits())), "1.0E-5");
     }
 
     #[test]

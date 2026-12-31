@@ -7,8 +7,8 @@
 //! methods and its record builder; a component's codec form is built from them.
 use horizon_core::nbt::Tag;
 
-/// Guava `Hashing.crc32c()`: the CRC-32C (Castagnoli) of the bytes.
-pub fn crc32c(bytes: &[u8]) -> u32 {
+/// One byte into a running CRC-32C, which starts as all ones and is inverted at the end.
+fn crc32c_step(crc: u32, byte: u8) -> u32 {
     const TABLE: [u32; 256] = {
         let mut table = [0u32; 256];
         let mut i = 0;
@@ -28,11 +28,12 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
         }
         table
     };
-    let mut crc = !0u32;
-    for &b in bytes {
-        crc = TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
-    }
-    !crc
+    TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8)
+}
+
+/// Guava `Hashing.crc32c()`: the CRC-32C (Castagnoli) of the bytes.
+pub fn crc32c(bytes: &[u8]) -> u32 {
+    Hasher::default().bytes(bytes).hash().0
 }
 
 /// A Guava `HashCode` of CRC32C: four bytes (`IntHashCode`).
@@ -49,20 +50,22 @@ impl HashCode {
     }
 }
 
-/// A Guava `Hasher`: little-endian primitives, then the CRC of everything put.
-#[derive(Default)]
-struct Hasher(Vec<u8>);
-impl Hasher {
-    fn byte(mut self, v: u8) -> Self {
-        self.0.push(v);
-        self
+/// A Guava `Hasher`: little-endian primitives, folded into the CRC as they are put.
+struct Hasher(u32);
+impl Default for Hasher {
+    fn default() -> Self {
+        Self(!0)
     }
-    fn bytes(mut self, v: &[u8]) -> Self {
-        self.0.extend_from_slice(v);
-        self
+}
+impl Hasher {
+    fn byte(self, v: u8) -> Self {
+        Self(crc32c_step(self.0, v))
+    }
+    fn bytes(self, v: &[u8]) -> Self {
+        Self(v.iter().fold(self.0, |crc, &b| crc32c_step(crc, b)))
     }
     fn hash(self) -> HashCode {
-        HashCode(crc32c(&self.0))
+        HashCode(!self.0)
     }
 }
 
@@ -112,8 +115,13 @@ impl HashOps {
         h.hash()
     }
     pub fn create_string(v: &str) -> HashCode {
-        let units: Vec<u16> = v.encode_utf16().collect();
-        Self::create_string_units(&units)
+        let mut h = Hasher::default()
+            .byte(12)
+            .bytes(&(v.encode_utf16().count() as i32).to_le_bytes());
+        for u in v.encode_utf16() {
+            h = h.bytes(&u.to_le_bytes());
+        }
+        h.hash()
     }
     pub fn create_boolean(v: bool) -> HashCode {
         Hasher::default().byte(13).byte(v as u8).hash()

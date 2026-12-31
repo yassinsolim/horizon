@@ -725,10 +725,11 @@ pub fn level_value(v: &Value, level: i32) -> f32 {
             }
             "minecraft:constant" => level_value(&v["value"], level),
             "minecraft:clamped" => {
+                // `Mth.clamp`'s order: `f32::clamp` panics when a pack crosses the bounds.
                 let value = level_value(&v["value"], level);
                 let min = v["min"].as_f64().unwrap_or(0.) as f32;
                 let max = v["max"].as_f64().unwrap_or(0.) as f32;
-                value.clamp(min, max)
+                if value < min { min } else { value.min(max) }
             }
             "minecraft:fraction" => {
                 level_value(&v["numerator"], level) / level_value(&v["denominator"], level)
@@ -1664,39 +1665,6 @@ fn container_contents_tag(
     }
 }
 
-/// `CompoundTag.merge`: a nested compound on both sides merges key by key,
-/// any other value replaces the one the target had.
-/// A compound as `TagParser.LENIENT_CODEC` reads it: a JSON object, or the
-/// SNBT text of a compound. `None` for anything else.
-fn compound_json(v: &Value) -> Option<Value> {
-    match v {
-        Value::Object(_) => Some(v.clone()),
-        Value::String(text) => match horizon_core::nbt::parse_snbt(text) {
-            Ok((tag @ horizon_core::nbt::Tag::Compound(_), _)) => {
-                Some(crate::worldgen::tag_json(&tag))
-            }
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn merge_json(into: &mut Value, from: &Value) {
-    let (Value::Object(target), Value::Object(source)) = (into, from) else {
-        return;
-    };
-    for (key, value) in source {
-        if matches!(value, Value::Object(_))
-            && matches!(target.get(key), Some(Value::Object(_)))
-            && let Some(existing) = target.get_mut(key)
-        {
-            merge_json(existing, value);
-        } else {
-            target.insert(key.clone(), value.clone());
-        }
-    }
-}
-
 /// A JSON number read by an int codec (`Number.intValue`): `3.0`, which
 /// 1.21.1 mods write for rolls and counts, is 3.
 fn int_value(v: &Value) -> Option<i64> {
@@ -2247,7 +2215,9 @@ impl LootData {
             thrown: false,
         };
         let mut items = Vec::new();
-        c.table_raw(table, json, &mut |c, stack| c.data.split(stack, &mut items));
+        c.table_raw(Some(table), json, &mut |c, stack| {
+            c.data.split(stack, &mut items)
+        });
         c.query.finish(Some(table));
         *random = c.random;
         items
@@ -3036,11 +3006,11 @@ impl<R: RandomSource> Context<'_, R> {
             "minecraft:limit_count" => {
                 let limit = &f["limit"];
                 let mut count = stack.get_count();
-                if let Some(min) = int_value(&limit["min"]) {
-                    count = count.max(min as i32);
+                if !limit["min"].is_null() {
+                    count = count.max(self.int(&limit["min"]));
                 }
-                if let Some(max) = int_value(&limit["max"]) {
-                    count = count.min(max as i32);
+                if !limit["max"].is_null() {
+                    count = count.min(self.int(&limit["max"]));
                 }
                 stack.count = count;
             }
@@ -3080,8 +3050,8 @@ impl<R: RandomSource> Context<'_, R> {
                         .unwrap_or(0) as usize;
                     let e = &data.enchantments[options[pick]];
                     let level = next_int(&mut self.random, 1, e.max_level);
-                    if book {
-                        stack.item = "minecraft:enchanted_book".into();
+                    if book && stack.count > 0 {
+                        stack = LootStack::new("minecraft:enchanted_book");
                     }
                     enchant(&mut stack, &e.name, level);
                 }
@@ -3097,8 +3067,8 @@ impl<R: RandomSource> Context<'_, R> {
                     None => (0..data.enchantments.len()).collect(),
                 };
                 let chosen = self.select_enchantments(&stack.item, cost, &source);
-                if stack.item == "minecraft:book" {
-                    stack.item = "minecraft:enchanted_book".into();
+                if stack.item == "minecraft:book" && stack.count > 0 {
+                    stack = LootStack::new("minecraft:enchanted_book");
                 }
                 for (i, level) in chosen {
                     enchant(&mut stack, &data.enchantments[i].name, level);
@@ -3133,7 +3103,8 @@ impl<R: RandomSource> Context<'_, R> {
                 }
             }
             "minecraft:set_ominous_bottle_amplifier" => {
-                stack.ominous_amplifier = Some(self.int(&f["amplifier"]));
+                let amplifier = self.int(&f["amplifier"]);
+                stack.ominous_amplifier = Some(amplifier.clamp(0, 4));
             }
             // SetInstrumentFunction: `options.getRandomElement(random)` becomes the item's
             // `instrument` component (a goat horn's tune).
@@ -3219,18 +3190,25 @@ impl<R: RandomSource> Context<'_, R> {
                 let id = "minecraft:custom_data";
                 // `TagParser.LENIENT_CODEC`: the tag, and the component, may
                 // be a compound or its SNBT text ("tag": "{a:1b}").
-                let Some(tag) = compound_json(&f["tag"]) else {
+                let Some(Tag::Compound(tag)) = nbt_predicate_tag(&f["tag"]) else {
                     return stack;
                 };
-                let mut data = stack
-                    .components
-                    .iter()
-                    .find(|(k, _)| k == id)
-                    .and_then(|(_, v)| v.as_ref().map(crate::worldgen::tag_json))
-                    .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-                merge_json(&mut data, &tag);
+                let held = stack.components.iter().rev().find(|(k, _)| k == id);
+                let mut data = match held.and_then(|(_, v)| v.as_ref()) {
+                    Some(Tag::Compound(map)) => map.clone(),
+                    Some(Tag::String(text)) => {
+                        match horizon_core::nbt::parse_snbt(&text.to_string_lossy()) {
+                            Ok((Tag::Compound(map), _)) => map,
+                            _ => Default::default(),
+                        }
+                    }
+                    _ => Default::default(),
+                };
+                tag_merge_into(&mut data, &tag);
                 stack.components.retain(|(k, _)| k != id);
-                stack.components.push((id.to_owned(), json_tag(&data)));
+                stack
+                    .components
+                    .push((id.to_owned(), Some(Tag::Compound(data))));
             }
             "minecraft:enchanted_count_increase" => {
                 let level = self.attacker_level(f["enchantment"].as_str().unwrap_or(""));
@@ -3602,8 +3580,15 @@ impl<R: RandomSource> Context<'_, R> {
             // absent here.
             "minecraft:copy_custom_data" => {
                 let provider = &f["source"];
-                let target = provider["target"].as_str().unwrap_or("");
-                let source_tag: Option<Tag> = match provider["type"].as_str().unwrap_or("") {
+                // `NbtProviders.CODEC`: a context provider may be its bare target.
+                let (kind, target) = match provider.as_str() {
+                    Some(target) => ("minecraft:context", target),
+                    None => (
+                        provider["type"].as_str().unwrap_or(""),
+                        provider["target"].as_str().unwrap_or(""),
+                    ),
+                };
+                let source_tag: Option<Tag> = match kind {
                     "minecraft:context" | "context" => {
                         if target == "block_entity" {
                             current_native_loot_place().and_then(|p| p.block_entity.clone())
@@ -4090,12 +4075,13 @@ impl<R: RandomSource> Context<'_, R> {
         }
         results
     }
-    /// LootTable.getRandomItemsRaw.
-    fn table_raw(&mut self, name: &str, table: &Value, sink: &mut Sink<'_, R>) {
-        if self.thrown || self.visited.iter().any(|v| v == name) {
+    /// LootTable.getRandomItemsRaw. A table never rolls inside itself; an inline one, which
+    /// has no `name`, cannot hold itself.
+    fn table_raw(&mut self, name: Option<&str>, table: &Value, sink: &mut Sink<'_, R>) {
+        if self.thrown || name.is_some_and(|name| self.visited.iter().any(|v| v == name)) {
             return;
         }
-        self.visited.push(name.to_owned());
+        self.visited.extend(name.map(str::to_owned));
         let table_modifier = &table["modifier"];
         for pool in table["pools"].as_array().into_iter().flatten() {
             if self.thrown {
@@ -4130,7 +4116,9 @@ impl<R: RandomSource> Context<'_, R> {
                 });
             }
         }
-        self.visited.pop();
+        if name.is_some() {
+            self.visited.pop();
+        }
     }
     /// LootPool.addRandomItem.
     fn add_random_item(&mut self, pool: &Value, sink: &mut Sink<'_, R>) {
@@ -4223,11 +4211,11 @@ impl<R: RandomSource> Context<'_, R> {
                 match &entry["value"] {
                     Value::String(name) => {
                         if let Some(table) = data.tables.get(name) {
-                            self.table_raw(name, table, &mut |_, stack| rolled.push(stack));
+                            self.table_raw(Some(name), table, &mut |_, stack| rolled.push(stack));
                         }
                     }
                     inline @ Value::Object(_) => {
-                        self.table_raw("<inline>", inline, &mut |_, stack| rolled.push(stack))
+                        self.table_raw(None, inline, &mut |_, stack| rolled.push(stack))
                     }
                     _ => {}
                 }
@@ -4345,10 +4333,10 @@ impl<R: RandomSource> Context<'_, R> {
             "minecraft:loot_table" => match &entry["value"] {
                 Value::String(name) => {
                     if let Some(table) = self.data.tables.get(name) {
-                        self.table_raw(name, table, &mut out);
+                        self.table_raw(Some(name), table, &mut out);
                     }
                 }
-                inline @ Value::Object(_) => self.table_raw("<inline>", inline, &mut out),
+                inline @ Value::Object(_) => self.table_raw(None, inline, &mut out),
                 _ => {}
             },
             _ => {}
@@ -6609,6 +6597,9 @@ mod native_kinds_tests {
 #[cfg(test)]
 #[path = "recipe_result_tests.rs"]
 mod recipe_result_tests;
+
+#[cfg(test)]
+mod modifier_tests;
 
 #[cfg(test)]
 mod location_check_biome_tests {
