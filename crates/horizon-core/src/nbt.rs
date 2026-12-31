@@ -1,6 +1,8 @@
 //! Java Edition NBT with lossless UTF-16 strings and 26.3 mixed-list wrappers.
 use std::collections::BTreeMap;
 
+use crate::number_bytes::extend_number_bytes;
+
 /// Java strings can contain unpaired surrogates, which Rust UTF-8 strings cannot.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct JavaString(pub Vec<u16>);
@@ -1086,6 +1088,19 @@ impl Writer<'_> {
         let len = i32::try_from(len).map_err(|_| self.error("collection too long"))?;
         self.put(&len.to_be_bytes())
     }
+    fn array<T: Copy, const N: usize>(
+        &mut self,
+        values: &[T],
+        to_bytes: impl Fn(T) -> [u8; N],
+    ) -> Result<(), Error> {
+        self.count(values.len())?;
+        let room = (self.max_len - self.bytes.len()) / N;
+        extend_number_bytes(self.bytes, &values[..values.len().min(room)], to_bytes);
+        if values.len() > room {
+            return Err(self.error("byte limit exceeded"));
+        }
+        Ok(())
+    }
     fn string(&mut self, string: &JavaString) -> Result<(), Error> {
         // Single-pass ASCII fast path: most strings are one byte per unit, so reserve the
         // length prefix, convert in 64-byte chunks straight into the output, then backpatch
@@ -1230,18 +1245,8 @@ impl Writer<'_> {
                 }
                 self.put(&[0])?;
             }
-            Tag::IntArray(v) => {
-                self.count(v.len())?;
-                for item in v {
-                    self.put(&item.to_be_bytes())?;
-                }
-            }
-            Tag::LongArray(v) => {
-                self.count(v.len())?;
-                for item in v {
-                    self.put(&item.to_be_bytes())?;
-                }
-            }
+            Tag::IntArray(v) => self.array(v, i32::to_be_bytes)?,
+            Tag::LongArray(v) => self.array(v, i64::to_be_bytes)?,
         }
         Ok(())
     }

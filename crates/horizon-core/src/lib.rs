@@ -36,6 +36,7 @@ pub mod neighbour_update;
 pub mod no_ai;
 pub mod no_follow;
 pub mod noise;
+pub mod number_bytes;
 pub mod paletted;
 pub mod position;
 pub mod prepared_files;

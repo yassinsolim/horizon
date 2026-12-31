@@ -692,7 +692,7 @@ pub fn serverbound(
                 match action {
                     0 => 0,
                     1 | 8 => return Ok(None),
-                    n => n - 1,
+                    n => n.wrapping_sub(1),
                 }
             } else {
                 action
@@ -3579,6 +3579,7 @@ mod tests {
         assert_eq!(action(7), None); // cancel_use_item, new in 26.4
         assert_eq!(action(8), Some(6)); // swap held items: 8 in 26.4, 6 in 26.2
         assert_eq!(action(9), None); // stab, new in 26.3
+        assert_eq!(action(i32::MIN), Some(0xff)); // no such action: passed on, wrapped as Java's int
     }
 }
 

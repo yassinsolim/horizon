@@ -166,6 +166,45 @@ fn a_saved_list_of_more_tags_than_the_cap_is_refused() {
     assert_eq!(error.reason, "byte limit exceeded");
 }
 #[test]
+fn an_array_past_the_byte_limit_is_refused_after_its_last_whole_element() {
+    let write = |tag, max_bytes| {
+        let root = NamedTag {
+            name: JavaString::default(),
+            tag,
+        };
+        let limits = Limits {
+            max_bytes,
+            ..Limits::default()
+        };
+        write_named(&root, limits)
+    };
+    let ints = || Tag::IntArray(vec![1, -2]);
+    let longs = || Tag::LongArray(vec![1, -2]);
+    assert_eq!(
+        write(ints(), 15).unwrap(),
+        [11, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 255, 255, 255, 254]
+    );
+    assert_eq!(
+        write(longs(), 23).unwrap(),
+        [
+            12, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1, 255, 255, 255, 255, 255, 255, 255, 254
+        ]
+    );
+    // The header takes 7 bytes: the error is where the element that no longer fits would start.
+    for (tag, max_bytes, offset) in [
+        (ints(), 14, 11),
+        (ints(), 10, 7),
+        (longs(), 22, 15),
+        (longs(), 14, 7),
+    ] {
+        let error = write(tag, max_bytes).unwrap_err();
+        assert_eq!(
+            (error.offset, error.reason),
+            (offset, "byte limit exceeded")
+        );
+    }
+}
+#[test]
 fn depth_boundary_and_every_truncated_prefix() {
     let mut tag = Tag::Int(1);
     for _ in 0..512 {

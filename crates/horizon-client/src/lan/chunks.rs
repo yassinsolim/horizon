@@ -595,26 +595,65 @@ type Entities = Arc<[(u16, u32)]>;
 /// and each entry's index in it, from a list palette's stored ids (`raw`
 /// indexes `list`), with how many entries use each stored id. A value the
 /// stored palette holds twice still gets one network index.
+///
+/// Terrain is mostly rows of one block, so a row is counted at once where it can be. Elsewhere
+/// neighbours count in separate lanes: adding to the counter the last block just wrote waits
+/// for that store.
 fn network_palette(list: &[u32], raw: &[u16]) -> (Vec<i32>, Vec<u32>, Vec<i16>) {
-    let mut map = vec![u32::MAX; list.len()];
-    let mut uses = vec![0i16; list.len()];
+    const UNSEEN: u32 = u32::MAX;
+    let mut map = vec![UNSEEN; list.len()];
+    let mut uses = vec![[0i16; 4]; list.len()];
     let mut palette: Vec<i32> = Vec::with_capacity(list.len());
-    let mut ids = Vec::with_capacity(raw.len());
-    for &r in raw {
+    let mut unseen = list.len();
+    // Numbers a stored id the first time it comes; gives how many have not come yet.
+    let mut see = |r: u16| {
         let r = usize::from(r);
-        uses[r] += 1;
-        if map[r] == u32::MAX {
+        if map[r] == UNSEEN {
             let v = list[r] as i32;
-            map[r] = match palette.iter().position(|&p| p == v) {
-                Some(i) => i as u32,
-                None => {
-                    palette.push(v);
-                    palette.len() as u32 - 1
-                }
-            };
+            map[r] = palette.iter().position(|&p| p == v).unwrap_or_else(|| {
+                palette.push(v);
+                palette.len() - 1
+            }) as u32;
+            unseen -= 1;
         }
-        ids.push(map[r]);
+        unseen
+    };
+    let mut left = list.len();
+    let (rows, rest) = raw.as_chunks::<16>();
+    for row in rows {
+        if *row == [row[0]; 16] {
+            if left != 0 {
+                left = see(row[0]);
+            }
+            uses[usize::from(row[0])][0] += 16;
+            continue;
+        }
+        if left != 0 {
+            for &r in row {
+                left = see(r);
+            }
+        }
+        for four in row.as_chunks::<4>().0 {
+            for (lane, &r) in four.iter().enumerate() {
+                uses[usize::from(r)][lane] += 1;
+            }
+        }
     }
+    for &r in rest {
+        see(r);
+        uses[usize::from(r)][0] += 1;
+    }
+    // A palette stored in first-seen order already (as loaded ones are) keeps its ids.
+    let in_order = map
+        .iter()
+        .enumerate()
+        .all(|(i, &m)| m == UNSEEN || m as usize == i);
+    let ids = if in_order {
+        raw.iter().map(|&r| u32::from(r)).collect()
+    } else {
+        raw.iter().map(|&r| map[usize::from(r)]).collect()
+    };
+    let uses = uses.iter().map(|lanes| lanes.iter().sum()).collect();
     (palette, ids, uses)
 }
 
@@ -3533,18 +3572,28 @@ mod tests {
             let mut list = list;
             list[len - 1] = list[0];
             let used = (len - 1).max(1) as u64;
-            let raw: Vec<u16> = (0..BLOCKS).map(|_| next(used) as u16).collect();
-            let values: Vec<i32> = raw.iter().map(|&r| list[usize::from(r)] as i32).collect();
-            let (palette, ids, uses) = network_palette(&list, &raw);
-            assert_eq!(
-                Paletted::from_palette(palette, &ids, Strategy::Blocks, 15),
-                Paletted::from_values(&values, Strategy::Blocks, 15),
-                "{len} stored ids"
-            );
-            assert_eq!(
-                uses.iter().map(|&n| i32::from(n)).sum::<i32>(),
-                BLOCKS as i32
-            );
+            let noise: Vec<u16> = (0..BLOCKS).map(|_| next(used) as u16).collect();
+            // As terrain is: whole rows of one block, some with another in them.
+            let mut rows: Vec<u16> = (0..BLOCKS / 16)
+                .flat_map(|_| [next(used) as u16; 16])
+                .collect();
+            for _ in 0..60 {
+                rows[next(BLOCKS as u64) as usize] = next(used) as u16;
+            }
+            for raw in [noise, rows] {
+                let values: Vec<i32> = raw.iter().map(|&r| list[usize::from(r)] as i32).collect();
+                let (palette, ids, uses) = network_palette(&list, &raw);
+                assert_eq!(
+                    Paletted::from_palette(palette, &ids, Strategy::Blocks, 15),
+                    Paletted::from_values(&values, Strategy::Blocks, 15),
+                    "{len} stored ids"
+                );
+                let mut counted = vec![0i16; len];
+                for &r in &raw {
+                    counted[usize::from(r)] += 1;
+                }
+                assert_eq!(uses, counted, "{len} stored ids");
+            }
         }
     }
 
