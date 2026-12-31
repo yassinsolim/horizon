@@ -96,6 +96,9 @@ pub fn split_child(parent: &mut Mob, child: &mut Mob, index: u32) {
     if parent.species() == Species::SulfurCube {
         super::sulfur_cube::set_size(child, parent.extra.size / 2, true);
         super::finalize::set_baby(child, true);
+        // convertCommon: `toBucketable.setFromBucket(fromBucketable.fromBucket())`,
+        // which `requiresCustomPersistence` reads.
+        child.extra.scratch[3] = parent.extra.scratch[3];
     } else {
         set_size(child, parent.extra.size / 2);
     }
@@ -557,6 +560,36 @@ mod golem_touch_tests {
                 assert_eq!(parent.random.state(), 205_749_139_540_596);
                 assert_eq!(child.extra.size, 1);
                 assert!(child.is_baby());
+            }),
+            "vanilla data is missing"
+        );
+    }
+
+    /// `ConversionType.convertCommon`: both cubes are `Bucketable`, so the
+    /// halves of a cube that came out of a bucket stay as it did
+    /// (`from_bucket` in their saves), and a wild cube's halves do not.
+    #[test]
+    #[ignore = "daily"]
+    fn halves_of_a_bucketed_sulfur_cube_keep_from_bucket() {
+        use horizon_core::nbt::Tag;
+        assert!(
+            with_test_world(&[], |_, types| {
+                let ty = Arc::new(types.types["minecraft:sulfur_cube"].clone());
+                for flag in [1, 0] {
+                    let mut parent = Mob::new(1, ty.clone(), Vec3::ZERO, 0.0);
+                    let saved =
+                        Tag::compound([("Size", Tag::Int(1)), ("from_bucket", Tag::Byte(flag))]);
+                    super::super::sulfur_cube::from_nbt(&mut parent, &saved);
+                    let mut child = Mob::new(2, ty.clone(), parent.position, 0.0);
+                    split_child(&mut parent, &mut child, 0);
+                    let mut map = horizon_core::nbt::Compound::new();
+                    super::super::sulfur_cube::to_nbt(&child, &mut map);
+                    assert_eq!(map.get(&"from_bucket".into()), Some(&Tag::Byte(flag)));
+                    assert_eq!(
+                        super::super::ai::requires_custom_persistence(&child),
+                        flag == 1
+                    );
+                }
             }),
             "vanilla data is missing"
         );

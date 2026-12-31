@@ -104,6 +104,49 @@ impl SimplexNoise {
         70.0 * (first + second + third)
     }
 
+    /// `get2` at four `y`s that share an `x`, bit for bit. Which corner is nearest and which
+    /// corners reach a point are coin flips, so one point at a time mispredicts them; lanes
+    /// select instead.
+    #[inline]
+    pub fn get2_row(&self, x: f64, y: [f64; 4]) -> [f32; 4] {
+        use std::array::from_fn;
+        let x = x + self.table.offsets[0];
+        let y = y.map(|y| y + self.table.offsets[1]);
+        let root3 = 3.0_f64.sqrt();
+        let skew = 0.5 * (root3 - 1.0);
+        let unskew = (3.0 - root3) / 6.0;
+        let i = y.map(|y| floor_i32(x + (x + y) * skew));
+        let j = y.map(|y| floor_i32(y + (x + y) * skew));
+        let shift: [f64; 4] = from_fn(|n| f64::from(i[n].wrapping_add(j[n])) * unskew);
+        let dx: [f64; 4] = from_fn(|n| x - (f64::from(i[n]) - shift[n]));
+        let dy: [f64; 4] = from_fn(|n| y[n] - (f64::from(j[n]) - shift[n]));
+        let corner = |step: [(usize, usize); 4], px: [f64; 4], py: [f64; 4]| -> [f64; 4] {
+            let gradient: [[f64; 3]; 4] = from_fn(|n| {
+                let i = (i[n] & 255) as usize + step[n].0;
+                let j = (j[n] & 255) as usize + step[n].1;
+                SIMPLEX_GRADIENTS[usize::from(self.perm_mod12[i + usize::from(self.perm[j])])]
+            });
+            from_fn(|n| {
+                let attenuation = 0.5 - px[n] * px[n] - py[n] * py[n];
+                let squared = attenuation * attenuation;
+                let value = squared * squared * (gradient[n][0] * px[n] + gradient[n][1] * py[n]);
+                if attenuation < 0.0 { 0.0 } else { value }
+            })
+        };
+        let first = corner([(0, 0); 4], dx, dy);
+        let second = corner(
+            from_fn(|n| (usize::from(dx[n] > dy[n]), usize::from(dx[n] <= dy[n]))),
+            from_fn(|n| dx[n] - if dx[n] > dy[n] { 1.0 } else { 0.0 } + unskew),
+            from_fn(|n| dy[n] - if dx[n] > dy[n] { 0.0 } else { 1.0 } + unskew),
+        );
+        let third = corner(
+            [(1, 1); 4],
+            dx.map(|dx| dx - 1.0 + 2.0 * unskew),
+            dy.map(|dy| dy - 1.0 + 2.0 * unskew),
+        );
+        from_fn(|n| (70.0 * (first[n] + second[n] + third[n])) as f32)
+    }
+
     #[inline]
     pub fn get3(&self, x: f64, y: f64, z: f64) -> f32 {
         self.get3_f64(x, y, z) as f32
@@ -166,6 +209,28 @@ mod tests {
     use super::*;
     use crate::noise::reference::{ref_simplex_get2_f64, ref_simplex_get3_f64};
     use crate::random::LegacyRandom;
+
+    #[test]
+    fn a_row_equals_its_four_points() {
+        for seed in [0_i64, -1, 1234] {
+            for skip_offsets in [false, true] {
+                let noise =
+                    SimplexNoise::with_skipped_offsets(&mut LegacyRandom::new(seed), skip_offsets);
+                for x in (-300..300).chain([-134_217_728, 1_875_000, 134_217_727]) {
+                    for y in [-1_875_000, -261, -5, 0, 3, 250, 511, 134_217_724] {
+                        let x = f64::from(x) * 0.75;
+                        let ys = [0, 1, 2, 3].map(|n| f64::from(y + n));
+                        assert_eq!(
+                            noise.get2_row(x, ys).map(f32::to_bits),
+                            ys.map(|y| (ref_simplex_get2_f64(noise.table(), x, y) as f32)
+                                .to_bits()),
+                            "seed {seed}, skip {skip_offsets}, x {x}, y {y}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     /// Compares `SimplexNoise::get2_f64` and `get3_f64` (and their `f32` wrappers)
     /// bit-for-bit against `main`'s pre-PR `permute` + `% 12` reference over several

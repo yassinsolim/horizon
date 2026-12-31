@@ -169,7 +169,8 @@ pub fn common(from: &Mob, to: &mut Mob, preserve_can_pick_up_loot: bool) {
     to.invulnerable_time = from.invulnerable_time;
     to.no_gravity = from.no_gravity;
     to.silent = from.silent;
-    // COMPONENTS_TO_COPY: the custom name.
+    // COMPONENTS_TO_COPY: the custom name. CUSTOM_DATA is in the entity's saved
+    // compound, which the game layer copies (`transfer_conversion_identity`).
     to.custom_name = from.custom_name.clone();
     to.custom_name_text = from.custom_name_text.clone();
 }

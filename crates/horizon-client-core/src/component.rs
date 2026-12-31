@@ -579,7 +579,8 @@ pub fn inline_object_fields(
         Some("player") | None if object.contains_key("player") => {
             Some(InlineObjectFields::Player {
                 profile: object.get("player")?,
-                hat: object.get("hat").and_then(Value::as_bool).unwrap_or(true),
+                // `Codec.BOOL` over NBT reads the byte SNBT's `false` becomes.
+                hat: style_flag(object.get("hat")).unwrap_or(true),
             })
         }
         Some("atlas") | None if object.contains_key("sprite") => Some(InlineObjectFields::Atlas {
@@ -1007,6 +1008,23 @@ mod tests {
         let no_shadow = serde_json::json!({"text": "A", "shadow_color": 0});
         let text = to_text(&no_shadow, &mut |_| Text::empty());
         assert_eq!(text.rendered.spans[0].style.shadow_color, Some(0));
+    }
+
+    /// `PlayerSprite.MAP_CODEC`'s `hat` is a `Codec.BOOL`: a component written
+    /// as SNBT holds it as a byte.
+    #[test]
+    fn a_player_object_from_snbt_can_leave_its_hat_off() {
+        for (hat, expected) in [("false", false), ("0b", false), ("true", true)] {
+            let input = format!("{{object:\"player\",player:{{name:\"Steve\"}},hat:{hat}}}");
+            let (component, _) = parse_snbt(&input).unwrap();
+            let text = to_text(&component, &mut |_| Text::empty());
+            let Some(InlineObject::Player { hat: shown, .. }) =
+                &text.rendered.spans[0].style.inline_object
+            else {
+                panic!("{input} is no player object");
+            };
+            assert_eq!(*shown, expected, "{input}");
+        }
     }
 
     #[test]

@@ -18,9 +18,39 @@ impl Game<'_> {
         if !tags.is_empty() {
             self.set_entity_tags(Target::Mob(to), &tags);
         }
+        self.copy_custom_data(from, to);
+        // `convertCommon`: `setPortalCooldown(getPortalCooldown())`, so a mob
+        // that turns in a portal does not travel again at once.
+        let mut cooldown = horizon_core::nbt::Tag::Compound(Default::default());
+        self.save_portal_cooldown(from, &mut cooldown);
+        self.restore_portal_cooldown(to, &cooldown);
         if let Some(team) = self.conversion_team(from) {
             self.join_conversion_team(to, &team);
             self.leave_conversion_team(from, &team);
+        }
+    }
+    /// `ConversionType.COMPONENTS_TO_COPY`: the new mob takes the old one's
+    /// `CUSTOM_DATA`, saved as `data`. The custom name, the other component,
+    /// is on `Mob` (`conversion::common`).
+    fn copy_custom_data(&mut self, from: u32, to: u32) {
+        use horizon_core::nbt::Tag;
+
+        let Some(data @ Tag::Compound(_)) = self
+            .persist
+            .raw
+            .get(&from)
+            .and_then(|raw| raw.get("data"))
+            .cloned()
+        else {
+            return;
+        };
+        if let Tag::Compound(raw) = self
+            .persist
+            .raw
+            .entry(to)
+            .or_insert_with(|| Tag::Compound(Default::default()))
+        {
+            raw.insert("data".into(), data);
         }
     }
     /// The scoreboard team `from` belongs to, if any: what `Mob.convertTo`
@@ -179,6 +209,54 @@ mod tests {
                 .unwrap();
             assert_eq!(game.last_hurt_by_player.get(&witch), Some(&credit));
             assert!(!game.last_hurt_by_player.contains_key(&500), "moved, not copied");
+        });
+    }
+
+    /// The villager at 500 with this saved state, struck into a witch.
+    fn struck_witch(game: &mut crate::game::Game<'_>, saved: Tag) -> u32 {
+        game.options.dedicated = Some(Vec::new());
+        let kind = game
+            .res
+            .mob_types()
+            .get("minecraft:villager")
+            .unwrap()
+            .clone();
+        let villager = Mob::new(500, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+        game.mobs.push(villager.clone());
+        game.next_entity = 500;
+        game.restore_portal_cooldown(500, &saved);
+        game.persist.raw.insert(500, saved);
+        game.convert_to(&villager, "minecraft:witch", Params::NONE, false, |_, _| {})
+            .unwrap()
+    }
+
+    /// `ConversionType.COMPONENTS_TO_COPY` has `CUSTOM_DATA` next to the
+    /// custom name: a data pack's `data` follows the mob, so
+    /// `@e[nbt={data:{...}}]` still finds it. Other saved fields do not.
+    #[test]
+    #[ignore = "daily"]
+    fn a_converted_mob_keeps_its_custom_data() {
+        use crate::game::commands::Target;
+
+        with_game(|game| {
+            let data = Tag::compound([("quest", Tag::Int(7))]);
+            let saved = Tag::compound([("data", data.clone()), ("Xp", Tag::Int(30))]);
+            let witch = struck_witch(game, saved);
+            assert_eq!(game.custom_data_of(Target::Mob(witch)), Some(data));
+            assert_eq!(game.persist.raw[&witch].get("Xp"), None);
+        });
+    }
+
+    /// `convertCommon`: `to.setPortalCooldown(from.getPortalCooldown())`. A mob
+    /// that turns just after a trip waits out the rest before it travels again.
+    #[test]
+    #[ignore = "daily"]
+    fn a_converted_mob_keeps_its_portal_cooldown() {
+        with_game(|game| {
+            let witch = struck_witch(game, Tag::compound([("PortalCooldown", Tag::Int(120))]));
+            let mut saved = Tag::Compound(horizon_core::nbt::Compound::new());
+            game.save_portal_cooldown(witch, &mut saved);
+            assert_eq!(saved.get("PortalCooldown"), Some(&Tag::Int(120)));
         });
     }
 

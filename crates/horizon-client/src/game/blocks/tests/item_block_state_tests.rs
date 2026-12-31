@@ -98,3 +98,27 @@ fn a_block_state_component_does_not_update_neighbours() {
         "an ordinary placement still notifies its neighbours"
     );
 }
+
+/// `BlockItemStateProperties.apply` goes property by property and keeps the
+/// state for a value it can't parse, so the valid ones beside it still apply.
+#[test]
+#[ignore = "daily"]
+fn an_unknown_block_state_value_leaves_the_others_applied() {
+    let mut resources = None;
+    let mut game = server_game(&mut resources);
+    let pos = [2, 4, 0];
+    let lever = game
+        .pack
+        .assets
+        .registry
+        .default_state("minecraft:lever")
+        .unwrap();
+    game.world.set(pos[0], pos[1], pos[2], lever).unwrap();
+    assert_eq!(property(&game, pos, "powered").as_deref(), Some("false"));
+    let face = property(&game, pos, "face");
+    let stack = with_block_state("minecraft:lever", &[("powered", "true"), ("face", "bogus")]);
+    let state = game.apply_item_block_state(pos, lever, &stack).unwrap();
+    assert_eq!(state, game.world.block(pos[0], pos[1], pos[2]));
+    assert_eq!(property(&game, pos, "powered").as_deref(), Some("true"));
+    assert_eq!(property(&game, pos, "face"), face);
+}

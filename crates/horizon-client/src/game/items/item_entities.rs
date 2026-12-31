@@ -196,7 +196,7 @@ impl Game<'_> {
     /// `Player.aiStep`'s `pickupArea`, shared by item and orb pickup:
     /// standing, the player's box inflated by (1, 0.5, 1); riding, the union
     /// with the vehicle's box inflated by (1, 0, 1).
-    fn pickup_area(&self, p: &horizon_client::motion::PlayerMotion) -> Aabb {
+    pub(super) fn pickup_area(&self, p: &horizon_client::motion::PlayerMotion) -> Aabb {
         let w = f64::from(p.dimensions.width) / 2.0;
         let own = Aabb::new(
             Vec3::new(p.position.x - w, p.position.y, p.position.z - w),

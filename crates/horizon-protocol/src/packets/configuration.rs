@@ -206,13 +206,14 @@ impl Codec<ClientInformation> for ClientInformation {
         Ok(Self {
             language: StrN::<16>::read(r)?,
             view_distance: Byte::read(r)?,
-            chat_visibility: VarInt::read(r)?,
+            // `ChatVisiblity.BY_ID` and `ParticleStatus.BY_ID` wrap an id out of range.
+            chat_visibility: VarInt::read(r)?.rem_euclid(3),
             chat_colors: Bool::read(r)?,
             model_customisation: UByte::read(r)?,
             main_hand: VarInt::read(r)?,
             text_filtering: Bool::read(r)?,
             allows_listing: Bool::read(r)?,
-            particle_status: VarInt::read(r)?,
+            particle_status: VarInt::read(r)?.rem_euclid(3),
         })
     }
     fn write(v: &Self, w: &mut Writer) {
@@ -454,6 +455,25 @@ mod tests {
                 Serverbound::encode,
                 Serverbound::decode,
             );
+        }
+    }
+
+    /// `ChatVisiblity.BY_ID` and `ParticleStatus.BY_ID` are built with
+    /// `OutOfBoundsStrategy.WRAP`: any id a client sends names one of the three.
+    #[test]
+    fn client_information_wraps_ids_out_of_range() {
+        for (sent, read) in [(0, 0), (1, 1), (2, 2), (3, 0), (5, 2), (-1, 2)] {
+            let mut w = Writer::new();
+            ClientInformation::write(
+                &ClientInformation {
+                    chat_visibility: sent,
+                    particle_status: sent,
+                    ..ClientInformation::new(12)
+                },
+                &mut w,
+            );
+            let info = ClientInformation::read(&mut Reader::new(&w.data)).unwrap();
+            assert_eq!((info.chat_visibility, info.particle_status), (read, read));
         }
     }
 
