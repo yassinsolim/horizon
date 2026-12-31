@@ -459,6 +459,16 @@ fn splash_instance(e: &EffectInstance, duration: i32) -> EffectInstance {
     }
     .with_flags(e.ambient, e.visible)
 }
+/// `ThrownSplashPotion.onHitAsPotion`'s `mapDuration` for a timed effect hit at
+/// `intensity`: an infinite one (-1) stays infinite, and one that
+/// `endsWithin(20)` is not given.
+fn splash_duration(duration: i32, intensity: f64, duration_scale: f64) -> Option<i32> {
+    if duration == -1 {
+        return Some(duration);
+    }
+    let scaled = (intensity * f64::from(duration) * duration_scale + 0.5) as i32;
+    (scaled > 20).then_some(scaled)
+}
 pub(super) fn mob_effect_id(id: &str) -> Option<&'static str> {
     brewing::effect(id).map(|e| brewing::namespaced(e.id))
 }
@@ -477,8 +487,9 @@ pub(super) fn mob_can_be_affected(
     let effect = effect.trim_start_matches("minecraft:");
     let kind = kind.trim_start_matches("minecraft:");
     let tag = match effect {
-        "infested" | "freezing" | "oozing" | "regeneration" | "poison" | "wither"
-        | "weakness" => format!("minecraft:immune_to_{effect}"),
+        "infested" | "freezing" | "oozing" | "regeneration" | "poison" | "wither" | "weakness" => {
+            format!("minecraft:immune_to_{effect}")
+        }
         _ => return true,
     };
     !tags
@@ -1182,6 +1193,8 @@ impl Game<'_> {
             return false;
         }
         let eye = self.eye_position().unwrap_or_default();
+        // `ItemStack.applyAfterUseComponentSideEffects`' `UseCooldown.apply`.
+        self.apply_use_cooldown(stack);
         self.using = None;
         self.send_use_item_complete();
         // Consumable.onConsume: the used statistic and the consume_item
@@ -1193,18 +1206,7 @@ impl Game<'_> {
             self.drink_ominous_bottle(slot, stack);
             return true;
         }
-        // PotionContents.onConsume: the potion's and the custom effects, at the
-        // stack's POTION_DURATION_SCALE, each with its own flags.
-        let (lasting, now) = PlayerEffects::contents_effects(
-            brewing::contents_instances(stack),
-            stack.potion_duration_scale(),
-        );
-        for e in lasting {
-            self.add_player_effect(e);
-        }
-        for a in now {
-            self.apply_effect_action(a);
-        }
+        self.apply_potion_contents(stack);
         if !self.creative {
             if let Some(s) = self.stack_in_mut(slot).as_mut() {
                 s.count -= 1;
@@ -1212,14 +1214,41 @@ impl Game<'_> {
                     *self.stack_in_mut(slot) = None;
                 }
             }
-            let bottle = ItemStack::new("minecraft:glass_bottle", 1);
-            if self.stack_in(slot).is_none() {
-                *self.stack_in_mut(slot) = Some(bottle);
-            } else if let Some(rest) = self.add_stack_to_inventory(bottle) {
-                self.spawn_item(rest, eye, [0.0, 0.1, 0.0], 40);
+            // `UseRemainder.convertIntoRemainder`: the stack's own remainder, a
+            // potion's default being its glass bottle.
+            let remainder = horizon_client::item_sync::use_remainder(
+                stack,
+                Some("minecraft:glass_bottle".to_owned()),
+            );
+            if let Some(remainder) = remainder {
+                let remainder = ItemStack::new(&remainder, 1);
+                if self.stack_in(slot).is_none() {
+                    *self.stack_in_mut(slot) = Some(remainder);
+                } else if let Some(rest) = self.add_stack_to_inventory(remainder) {
+                    self.spawn_item(rest, eye, [0.0, 0.1, 0.0], 40);
+                }
             }
         }
         true
+    }
+    /// `PotionContents.onConsume`: the potion's and the custom effects of the
+    /// consumed `stack`, at its `potion_duration_scale`, each with its own flags.
+    /// An instant one is the consumer's own `indirectMagic(player, player)`.
+    pub(super) fn apply_potion_contents(&mut self, stack: &ItemStack) {
+        let (lasting, now) = PlayerEffects::contents_effects(
+            brewing::contents_instances(stack),
+            stack.potion_duration_scale(),
+        );
+        for e in lasting {
+            self.add_player_effect(e);
+        }
+        if now.is_empty() {
+            return;
+        }
+        let consumer = self.potion_owner(Some(Who::Player), self.lan_acting);
+        for a in now {
+            self.apply_indirect_effect_action(a, &consumer);
+        }
     }
     /// `Arrow.doPostHurtEffects` and `SpectralArrow.doPostHurtEffects`: the
     /// arrow's item gives its target Glowing (spectral) or its potion contents
@@ -2468,10 +2497,12 @@ impl Game<'_> {
         (owner, guest): (Option<Who>, Option<u32>),
     ) {
         // `indirectMagic(cloud, owner)` names the cloud in the death message
-        // (it gives no kill credit).
+        // (it gives no kill credit); the owner still answers `canHarmPlayer`.
         let cloud_owner = PotionOwner {
             name: Some(source.clone()),
-            ..Default::default()
+            attacker: None,
+            player: owner == Some(Who::Player),
+            guest,
         };
         // MobEffectInstance.withScaledDuration: floor(duration * scale), at least 1; an infinite
         // effect stays infinite.
@@ -2742,11 +2773,31 @@ impl Game<'_> {
             self.submit_item_world(&state, pose, vertex_light(light), out);
         }
     }
+    /// `ServerPlayer.canHarmPlayer` of the player in place against the player a
+    /// potion or cloud belongs to (`ServerPlayer.hurtServer` asks it of the
+    /// damage's causing entity, the victim itself included).
+    fn potion_owner_may_harm(&self, owner: &PotionOwner) -> bool {
+        if !owner.player {
+            return true;
+        }
+        let attacker = match owner.guest {
+            Some(conn) => match self.command_guest(conn) {
+                Some(guest) => guest.name.as_str(),
+                // `Projectile.getOwner` no longer finds a thrower who left.
+                None => return true,
+            },
+            None => crate::game::chat::PLAYER_NAME,
+        };
+        self.player_may_harm(self.player_team(), self.score.board.players_team(attacker))
+    }
     /// `HealOrHarmMobEffect.applyInstantaneousEffect` with a source (a
     /// potion or a cloud): indirectMagic, not plain magic, credited to the
     /// mob that threw it when there is one.
     fn apply_indirect_effect_action(&mut self, a: EffectAction, owner: &PotionOwner) {
         let a = match a {
+            EffectAction::Hurt("minecraft:magic", _) if !self.potion_owner_may_harm(owner) => {
+                return;
+            }
             EffectAction::Hurt("minecraft:magic", amount) => {
                 match (owner.attacker, &owner.name) {
                     (Some(id), Some(name)) => {
@@ -2803,11 +2854,8 @@ impl Game<'_> {
                         {
                             self.apply_indirect_effect_action(a, owner);
                         }
-                    } else {
-                        let d = (intensity * f64::from(e.duration) * duration_scale + 0.5) as i32;
-                        if d > 20 {
-                            self.add_player_effect(splash_instance(e, d));
-                        }
+                    } else if let Some(d) = splash_duration(e.duration, intensity, duration_scale) {
+                        self.add_player_effect(splash_instance(e, d));
                     }
                 }
             }
@@ -2947,8 +2995,12 @@ impl Game<'_> {
                         ..CloudSettings::lingering()
                     },
                     effects: brewing::contents_effects(stack),
-                    hidden: Vec::new(),
-                    ambient: Vec::new(),
+                    hidden: effects
+                        .iter()
+                        .filter(|e| !e.visible)
+                        .map(|e| e.id)
+                        .collect(),
+                    ambient: effects.iter().filter(|e| e.ambient).map(|e| e.id).collect(),
                     radius_per_tick: -3.0 / 600.0,
                     color,
                     custom_particle: None,
@@ -3016,8 +3068,7 @@ impl Game<'_> {
                     _ => {
                         // `Potion.applySplash`: timed effects last in
                         // proportion to how close the mob was.
-                        let d = (intensity * f64::from(e.duration) * duration_scale + 0.5) as i32;
-                        if d > 20
+                        if let Some(d) = splash_duration(e.duration, intensity, duration_scale)
                             && let Some(name) = mob_effect_id(e.id)
                         {
                             let mob = self.mobs[i].id;
@@ -4660,14 +4711,14 @@ mod xp_bottle_tests {
 }
 
 #[cfg(test)]
+#[path = "potions/mob_instant_splash_tests.rs"]
+mod mob_instant_splash_tests;
+#[cfg(test)]
 #[path = "potions/potion_contents_tests.rs"]
 mod potion_contents_tests;
 #[cfg(test)]
 #[path = "potions/spectator_potion_tests.rs"]
 mod spectator_potion_tests;
-#[cfg(test)]
-#[path = "potions/mob_instant_splash_tests.rs"]
-mod mob_instant_splash_tests;
 
 #[cfg(test)]
 #[path = "potions/cloud_dose_order_tests.rs"]

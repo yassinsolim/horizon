@@ -2017,13 +2017,14 @@ impl Game<'_> {
         });
         (Vec3::new(c.position.x, top, c.position.z), fit)
     }
-    /// `MinecartItem.useOn`: a cart on the clicked rail.
+    /// `MinecartItem.useOn`: a cart on the clicked rail; any other block is FAIL, which ends the click.
     pub(super) fn place_minecart(&mut self, hit: &Hit, stack: &ItemStack) -> bool {
         let Some(kind) = CartKind::from_id(&stack.item) else {
             return false;
         };
         let Some(rail) = self.rail(None, hit.pos[0], hit.pos[1], hit.pos[2]) else {
-            return false;
+            self.use_failed = true;
+            return true;
         };
         let offset = if rail.shape.is_slope() { 0.5 } else { 0.0 };
         let at = Vec3::new(

@@ -1216,39 +1216,30 @@ impl Game<'_> {
             }
             S::SetGameRule(p) if permission >= 2 => {
                 for entry in p.entries {
-                    if self.ui.rules.set_string(&entry.name, &entry.value) {
-                        if let Some(rule) = self.ui.rules.rule(&entry.name).cloned()
-                            && let Some(value) = self.ui.rules.get(&rule.name)
-                        {
-                            let Some(host) = self.lan.as_ref() else {
-                                return;
-                            };
-                            let guest = &host.hub.guests[gi];
-                            let (uuid, entity_id, name) =
-                                (guest.uuid, guest.entity_id, guest.name.clone());
-                            let actor = mod_api::GameRuleActor {
-                                uuid,
-                                entity_id,
-                                name: &name,
-                            };
-                            self.game_rule_changed(&rule.name, value, Some(&actor));
-                        }
-                        let message = horizon_client::text::Text::tr(
-                            "commands.gamerule.set",
-                            &[&entry.name, &entry.value],
-                        );
-                        let content =
-                            horizon_client::lan::data::component_nbt(&message.component());
+                    if self.ui.rules.set_string(&entry.name, &entry.value)
+                        && let Some(rule) = self.ui.rules.rule(&entry.name).cloned()
+                        && let Some(value) = self.ui.rules.get(&rule.name)
+                    {
                         let Some(host) = self.lan.as_ref() else {
                             return;
                         };
-                        for g in &host.hub.guests {
-                            if g.permission >= 2 {
-                                g.send(&C::SystemChat(play::SystemChat {
-                                    content: content.clone(),
-                                    overlay: false,
-                                }));
-                            }
+                        let guest = &host.hub.guests[gi];
+                        let (uuid, entity_id, name) =
+                            (guest.uuid, guest.entity_id, guest.name.clone());
+                        let actor = mod_api::GameRuleActor {
+                            uuid,
+                            entity_id,
+                            name: &name,
+                        };
+                        self.game_rule_changed(&rule.name, value, Some(&actor));
+                        // broadcastGameRuleChangeToOperators: the rule's
+                        // own id and value, to every operator.
+                        let message = horizon_client::text::Text::tr(
+                            "commands.gamerule.set",
+                            &[&rule.id(), &value],
+                        );
+                        if let Some(host) = self.lan.as_ref() {
+                            super::commands::send_admin_feedback_to_hub(&host.hub, None, &message);
                         }
                         if !self.is_logical_server() && self.allow_commands() {
                             self.system_message(message);

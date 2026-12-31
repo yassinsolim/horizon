@@ -306,3 +306,48 @@ fn the_guests_off_hand_candle_goes_on_the_cake() {
     );
     assert!(game.offhand.is_none(), "the candle was used up");
 }
+
+/// `MinecartItem.useOn`, `CushionItem.useOn` and `ArmorStandItem.useOn` are FAIL where nothing can be placed, and
+/// `Minecraft.startUseItem` ends the click there: the off hand's torch stays in the hand.
+#[test]
+#[ignore = "daily"]
+fn an_entity_item_that_does_not_fit_ends_the_click() {
+    for (item, face) in [
+        ("minecraft:minecart", [0, 1, 0]),
+        ("minecraft:white_cushion", [1, 0, 0]),
+        ("minecraft:armor_stand", [0, -1, 0]),
+    ] {
+        let mut resources = None;
+        let mut game = cake_game(item, "minecraft:torch", &mut resources).unwrap();
+        let stone = state(&game, "minecraft:stone");
+        game.world.set(POS[0], POS[1], POS[2], stone).unwrap();
+        let hit = game.forced_hit.as_mut().unwrap();
+        hit.face = face;
+        hit.point = std::array::from_fn(|i| f64::from(POS[i]) + 0.5 + 0.5 * f64::from(face[i]));
+        game.use_item().unwrap();
+        assert!(game.held().is_some(), "{item} was not placed");
+        assert!(game.offhand.is_some(), "{item}: the torch was placed");
+    }
+}
+
+/// The same items on a joined client: a minecart on a rail is SUCCESS there too, so the main hand swings and the off
+/// hand's stone is not sent to the server.
+#[test]
+#[ignore = "daily"]
+fn the_prediction_ends_the_click_on_an_entity_item() {
+    let mut resources = None;
+    let Some(mut game) = client_game(
+        "minecraft:minecart",
+        Some("minecraft:stone"),
+        &mut resources,
+    ) else {
+        return;
+    };
+    for (block, swings) in [("minecraft:rail", 1), ("minecraft:stone", 0)] {
+        let block = state(&game, block);
+        game.world.set(POS[0], POS[1], POS[2], block).unwrap();
+        let before = game.swings_started;
+        assert!(game.remote_use_block(Hand::Main), "the click ended");
+        assert_eq!(game.swings_started - before, swings);
+    }
+}

@@ -25,7 +25,7 @@ pub fn gamerule(host: &mut dyn GameRuleHost, ctx: &Context) -> R<i32> {
         return Ok(0);
     };
     // GameRule.id(): only the default namespace is omitted in messages.
-    let rule_id = rule.name.strip_prefix("minecraft:").unwrap_or(&rule.name);
+    let rule_id = rule.id();
     let current = host.rule_value(&rule.name).unwrap_or(rule.default);
     let value = match ctx.get("value") {
         Some(Arg::Bool(b)) => Value::Bool(*b),

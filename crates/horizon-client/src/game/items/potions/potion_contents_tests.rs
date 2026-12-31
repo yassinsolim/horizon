@@ -551,3 +551,172 @@ fn a_harming_splash_spares_the_shoulder_parrot_it_just_released() {
         "the same splash did not also hit the parrot it released"
     );
 }
+
+/// `Projectile.getOwner` of what the player in place threw.
+fn thrown_by_player(game: &Game<'_>) -> PotionOwner {
+    game.potion_owner(Some(Who::Player), None)
+}
+
+fn health(game: &Game<'_>) -> f32 {
+    game.player.as_ref().unwrap().health.health()
+}
+
+/// `ServerPlayer.hurtServer` asks `canHarmPlayer` of an `indirectMagic`'s causing player, so
+/// neither a splash, a cloud nor a drink of Harming hurts with `pvp` off or in a team without
+/// friendly fire. A dispensed potion has no such player and still hurts.
+#[test]
+#[ignore = "daily"]
+fn a_players_harming_obeys_pvp_and_friendly_fire() {
+    use horizon_client::gamerules::Value;
+    let harming = |item: &str| ItemStack::new(item, 1).with_potion("minecraft:harming");
+    let splash = |game: &mut Game<'_>, owner: &PotionOwner| {
+        game.splash(
+            &harming("minecraft:splash_potion"),
+            Vec3::new(0.5, 64.0, 0.5),
+            None,
+            None,
+            0,
+            owner,
+            true,
+            Vec3::ZERO,
+        );
+    };
+    let cloud = |game: &mut Game<'_>| {
+        game.cloud_affect(
+            Victim::Player(FightWho::Host),
+            &[("instant_damage", 1, 0)],
+            (&[], &[], 1.0),
+            [0.5, 64.0, 0.5],
+            &Text::literal("cloud"),
+            (Some(Who::Player), None),
+        );
+    };
+    for by_team in [false, true] {
+        let mut resources = None;
+        let mut game = player_game(&mut resources);
+        game.set_game_mode(horizon_client::command::args::GameMode::Survival);
+        game.world.game_time = 100;
+        if by_team {
+            game.score.board.add_team("red").allow_friendly_fire = false;
+            game.score
+                .board
+                .add_to_team(crate::game::chat::PLAYER_NAME, "red");
+        } else {
+            assert!(game.ui.rules.set("pvp", Value::Bool(false)));
+        }
+        let owner = thrown_by_player(&game);
+        splash(&mut game, &owner);
+        assert_eq!(health(&game), 20.0, "own splash, by_team {by_team}");
+        cloud(&mut game);
+        assert_eq!(health(&game), 20.0, "own cloud, by_team {by_team}");
+        assert!(game.finish_drinking(0, &harming("minecraft:potion")));
+        assert_eq!(health(&game), 20.0, "own drink, by_team {by_team}");
+        splash(&mut game, &PotionOwner::default());
+        assert!(health(&game) < 20.0, "nobody's splash, by_team {by_team}");
+    }
+}
+
+/// `ItemStack.finishUsingItem` ends in `applyAfterUseComponentSideEffects`: a drunk potion
+/// leaves its own `use_remainder` and starts its `use_cooldown`.
+#[test]
+#[ignore = "daily"]
+fn a_drunk_potion_leaves_its_remainder_and_starts_its_cooldown() {
+    let mut resources = None;
+    let mut game = player_game(&mut resources);
+    game.set_game_mode(horizon_client::command::args::GameMode::Survival);
+    let mut stack = ItemStack::new("minecraft:potion", 1).with_potion("minecraft:swiftness");
+    let data = stack.data_mut();
+    data.set_other(
+        "minecraft:use_remainder",
+        Some(Tag::compound([(
+            "id",
+            Tag::String("minecraft:bowl".into()),
+        )])),
+    );
+    data.set_other(
+        "minecraft:use_cooldown",
+        Some(Tag::compound([("seconds", Tag::Float(5.0f32.to_bits()))])),
+    );
+    game.inventory[0] = Some(stack.clone());
+    assert!(game.finish_drinking(0, &stack));
+    assert_eq!(
+        game.inventory[0].as_ref().map(|s| (&*s.item, s.count)),
+        Some(("minecraft:bowl", 1))
+    );
+    let group = horizon_client::cooldowns::group(&stack, None);
+    assert!(game.cooldowns.is_on_cooldown(&group));
+}
+
+/// `Consumable.onConsume` runs every `ConsumableListener` of the stack, `PotionContents` among
+/// them, whatever the item: food given a potion's contents has its effects.
+#[test]
+#[ignore = "daily"]
+fn food_with_potion_contents_gives_their_effects() {
+    let mut resources = None;
+    let mut game = player_game(&mut resources);
+    let stack = ItemStack::new("minecraft:apple", 1).with_potion("minecraft:strength");
+    let info = game.items().get("minecraft:apple").unwrap().clone();
+    let consumable = game.consumable(&stack).expect("an apple is eaten");
+    game.inventory[game.selected] = Some(stack.clone());
+    game.finish_consuming(&info, &consumable, &stack);
+    assert_eq!(
+        flags(&game, "strength").map(|(.., duration)| duration),
+        Some(3600)
+    );
+}
+
+/// `MobEffectInstance.mapDuration` leaves an infinite effect alone, so a splash gives it for good.
+#[test]
+#[ignore = "daily"]
+fn a_splash_gives_an_infinite_effect() {
+    let mut resources = None;
+    let mut game = player_game(&mut resources);
+    let stack = with_custom_effects(
+        ItemStack::new("minecraft:splash_potion", 1),
+        &[("speed", -1, 0), ("haste", 20, 0)],
+    );
+    game.splash(
+        &stack,
+        Vec3::new(0.5, 64.0, 0.5),
+        None,
+        None,
+        0,
+        &PotionOwner::default(),
+        true,
+        Vec3::ZERO,
+    );
+    assert_eq!(
+        flags(&game, "speed").map(|(.., duration)| duration),
+        Some(-1)
+    );
+    assert_eq!(flags(&game, "haste"), None, "it ends within 20 ticks");
+}
+
+/// `AreaEffectCloud.applyComponentsFromItemStack` keeps the stack's `PotionContents`, whose
+/// custom effects reach a victim with their own ambient and particle flags.
+#[test]
+#[ignore = "daily"]
+fn a_lingering_potion_keeps_its_custom_effects_flags() {
+    let mut resources = None;
+    let mut game = player_game(&mut resources);
+    let stack = with_flagged_effects(
+        ItemStack::new("minecraft:lingering_potion", 1),
+        &[
+            ("speed", 600, &[("show_particles", 0)]),
+            ("haste", 600, &[("ambient", 1)]),
+        ],
+    );
+    game.splash(
+        &stack,
+        Vec3::new(0.5, 64.0, 0.5),
+        None,
+        None,
+        0,
+        &PotionOwner::default(),
+        true,
+        Vec3::ZERO,
+    );
+    let cloud = game.breath_clouds.last().unwrap().potion.as_ref().unwrap();
+    assert_eq!(cloud.hidden, ["speed"]);
+    assert_eq!(cloud.ambient, ["haste"]);
+}

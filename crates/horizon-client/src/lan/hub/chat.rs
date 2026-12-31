@@ -123,7 +123,9 @@ impl ChatMessage {
     }
     /// hasExpiredServer.
     pub fn expired(&self, now: i64) -> bool {
-        now > self.timestamp + secure_chat::EXPIRES_AFTER_SERVER
+        now > self
+            .timestamp
+            .saturating_add(secure_chat::EXPIRES_AFTER_SERVER)
     }
     /// PlayerList.verifyChatTrusted: signed and not expired.
     pub fn trusted(&self, now: i64) -> bool {
@@ -908,5 +910,27 @@ mod decorate_tests {
             },
             before
         );
+    }
+}
+
+#[cfg(test)]
+mod expiry_tests {
+    use super::*;
+
+    /// A client picks its message's timestamp; the latest one there is must not
+    /// overflow into the past.
+    #[test]
+    fn the_latest_timestamp_has_not_expired() {
+        let message = ChatMessage {
+            sender: 1,
+            index: 0,
+            signature: None,
+            content: "hello".into(),
+            timestamp: i64::MAX,
+            salt: 0,
+            last_seen: Vec::new(),
+            unsigned_content: None,
+        };
+        assert!(!message.expired(0));
     }
 }

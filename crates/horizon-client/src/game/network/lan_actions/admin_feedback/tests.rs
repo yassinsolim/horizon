@@ -322,6 +322,82 @@ fn a_level_zero_splitscreen_seat_hears_no_admin_line() {
     );
 }
 
+/// The `[rule, value]` of each game rule message a guest was sent.
+fn game_rule_messages(rx: &mpsc::Receiver<Out>) -> Vec<[String; 2]> {
+    let mut messages = Vec::new();
+    for out in rx.try_iter() {
+        let bodies = match out {
+            Out::Packet(body) => vec![body],
+            Out::Packets(bodies) => bodies,
+            Out::Disconnect(_) => panic!("unexpected disconnect"),
+        };
+        for body in bodies {
+            let mut reader = horizon_protocol::buf::Reader::new(&body);
+            let id = reader.varint().unwrap();
+            if let C::SystemChat(packet) = C::decode(id, reader.rest()).unwrap()
+                && packet.content.get("translate").and_then(string).as_deref()
+                    == Some("commands.gamerule.set")
+            {
+                let Some(Tag::List(arguments)) = packet.content.get("with") else {
+                    panic!("commands.gamerule.set without its arguments");
+                };
+                let argument = |i: usize| {
+                    let argument = &arguments[i];
+                    let plain = argument.get("text").unwrap_or(argument);
+                    // A whole number is sent as one, and reads the same.
+                    string(plain).unwrap_or_else(|| match plain {
+                        Tag::Int(value) => value.to_string(),
+                        other => format!("{other:?}"),
+                    })
+                };
+                messages.push([argument(0), argument(1)]);
+            }
+        }
+    }
+    messages
+}
+
+/// `ServerGamePacketListenerImpl.broadcastGameRuleChangeToOperators`: the rule's
+/// id (no `minecraft:`) and its value as the rule writes it, to the players
+/// `PlayerList.isOp` names, whatever their level.
+#[test]
+#[ignore = "daily"]
+fn every_operator_hears_a_game_rule_set_from_the_screen() {
+    use horizon_protocol::packets::play::{Serverbound, SetGameRule, SetGameRuleEntry};
+    let mut resources = None;
+    let mut game = crate::game::native_machines::tests::server_game(&mut resources);
+    host(&mut game, false, 3, &[]);
+    let mut host = game.lan.take().unwrap();
+    host.hub.ops.insert(100 + u128::from(ISSUER), 4);
+    host.hub.ops.insert(100 + u128::from(LEVEL_ZERO_OP), 0);
+    let (issuer, issuer_rx) = guest(ISSUER, "OperatorA", 4, [8.5, 200.0, 8.5]);
+    let (level_zero, level_zero_rx) = guest(LEVEL_ZERO_OP, "OperatorB", 0, [9.5, 200.0, 9.5]);
+    let (bystander, bystander_rx) = guest(BYSTANDER, "Bystander", 0, [10.5, 200.0, 10.5]);
+    host.hub.guests.extend([issuer, level_zero, bystander]);
+    game.lan = Some(host);
+    game.lan_guest_packet(
+        ISSUER,
+        Serverbound::SetGameRule(SetGameRule {
+            entries: vec![SetGameRuleEntry {
+                name: "minecraft:random_tick_speed".into(),
+                value: "+07".into(),
+            }],
+        }),
+    );
+
+    let line = [["random_tick_speed".to_owned(), "7".to_owned()]];
+    assert_eq!(game_rule_messages(&issuer_rx), line, "the one who set it");
+    assert_eq!(
+        game_rule_messages(&level_zero_rx),
+        line,
+        "a level-0 operator"
+    );
+    assert!(
+        game_rule_messages(&bystander_rx).is_empty(),
+        "a player who is no operator"
+    );
+}
+
 /// Probe for the burp-on-remote-consume verdict: `FoodProperties.onConsume`
 /// burps with `level.playSound(null, ...)` — a packet to everyone in range,
 /// the eater included (vanilla's client-side copy of the call is a

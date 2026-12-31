@@ -255,8 +255,10 @@ impl Game<'_> {
                 _ => None,
             });
         let color = dye_index(color_override.as_deref().unwrap_or(default_color));
+        // `CushionItem.useOn` is FAIL where the cushion does not fit, which ends the click.
         let Some((position, bounds)) = self.cushion_spawn(hit) else {
-            return false;
+            self.use_failed = true;
+            return true;
         };
         // `getEntitiesOfClass(Cushion.class, spawnAABB).isEmpty()`.
         if self
@@ -264,7 +266,8 @@ impl Game<'_> {
             .iter()
             .any(|c| overlaps(aabb(c.bounds()), bounds))
         {
-            return false;
+            self.use_failed = true;
+            return true;
         }
         self.next_entity += 1;
         let id = self.next_entity;

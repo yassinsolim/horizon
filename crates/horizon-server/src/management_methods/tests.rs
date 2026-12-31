@@ -409,3 +409,46 @@ fn a_permission_level_is_clamped_as_vanillas_codec_reads_it() {
     let op = operator(&json!({ "player": { "name": "Kim" } })).unwrap();
     assert_eq!(op["permissionLevel"], Value::Null);
 }
+
+/// `JsonOps` reads a null field as one left out, so an optional field may be sent as null.
+#[test]
+fn a_null_optional_field_is_a_missing_one() {
+    let ban = user_ban(&json!({
+        "player": { "id": null, "name": "Kim" },
+        "reason": null, "source": null, "expires": null,
+    }))
+    .unwrap();
+    assert_eq!(
+        ban,
+        json!({
+            "player": { "id": null, "name": "Kim" },
+            "reason": null, "source": null, "expires": null,
+        })
+    );
+    let op = operator(&json!({
+        "player": { "name": "Kim" }, "permissionLevel": null, "bypassesPlayerLimit": null,
+    }))
+    .unwrap();
+    assert_eq!(op["permissionLevel"], Value::Null);
+    assert_eq!(op["bypassesPlayerLimit"], Value::Null);
+    let ip = incoming_ip_ban(&json!({ "ip": "203.0.113.7", "player": null })).unwrap();
+    assert!(ip.get("player").is_none(), "{ip}");
+    // A required one is still missing.
+    assert!(user_ban(&json!({ "player": null })).is_err());
+}
+
+/// The settings' numbers are `Codec.INT` too, which reads `60.0` as 60: the request reaches the game
+/// (which isn't up here) instead of being refused as no number.
+#[test]
+fn a_whole_float_is_a_setting() {
+    let shared = shared();
+    for method in [
+        "serversettings/pause_when_empty_seconds/set",
+        "serversettings/max_players/set",
+    ] {
+        let (code, _) = call(&shared, 1, method, &json!(60.0)).unwrap_err();
+        assert_eq!(code, INTERNAL_ERROR, "{method}");
+        let (code, _) = call(&shared, 1, method, &json!("60")).unwrap_err();
+        assert_eq!(code, management::INVALID_PARAMS, "{method}");
+    }
+}

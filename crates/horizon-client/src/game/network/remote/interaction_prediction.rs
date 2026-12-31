@@ -2,6 +2,26 @@ use super::*;
 use crate::game::remote_vehicles::{EntityPick, PickKind};
 
 impl Game<'_> {
+    /// `ArmorStandItem.useOn`, `MinecartItem.useOn` and `CushionItem.useOn` on
+    /// a client level, before the server spawns the entity: SUCCESS once it
+    /// fits (true), else FAIL (false). None for any other item.
+    fn predict_entity_item(&self, stack: &ItemStack, hit: &crate::game::Hit) -> Option<bool> {
+        if &*stack.item == "minecraft:armor_stand" {
+            Some(self.armor_stand_spawn(hit, stack).is_some())
+        } else if crate::game::minecarts::CartKind::from_id(&stack.item).is_some() {
+            let [x, y, z] = hit.pos;
+            Some(self.rail(None, x, y, z).is_some())
+        } else if self
+            .items()
+            .get(&stack.item)
+            .is_some_and(|i| i.cushion_color.is_some())
+        {
+            Some(self.cushion_spawn(hit).is_some())
+        } else {
+            None
+        }
+    }
+
     /// `Minecraft.startUseItem`'s entity turn for `hand`: Interact goes to
     /// the server, and whether the click ends there is what this client's
     /// copy of the entity answers (`MultiPlayerGameMode.interact`).
@@ -427,15 +447,12 @@ impl Game<'_> {
                 (result, changes)
             };
             let reacts = result.consumes_action();
-            // ArmorStandItem.useOn runs in startPrediction before the packet
-            // goes out (the server may spawn the stand at once).
-            let stand_fits = item_used
-                && held
-                    .as_ref()
-                    .is_some_and(|s| &*s.item == "minecraft:armor_stand")
-                && held
-                    .as_ref()
-                    .is_some_and(|s| self.armor_stand_spawn(&hit, s).is_some());
+            // `useOn` runs in startPrediction before the packet goes out (the
+            // server may spawn the entity at once).
+            let places_entity = held
+                .as_ref()
+                .filter(|_| item_used)
+                .and_then(|stack| self.predict_entity_item(stack, &hit));
             let cursor = [
                 (hit.point[0] - f64::from(hit.pos[0])) as f32,
                 (hit.point[1] - f64::from(hit.pos[1])) as f32,
@@ -529,11 +546,12 @@ impl Game<'_> {
                 // ends, so the other hand (a torch) is never tried.
                 self.with_hand(hand, Game::swing_arm);
                 return true;
-            } else if stand_fits {
-                // ArmorStandItem.useOn on a client level: SUCCESS once the
-                // stand fits, before the server spawns it. This hand swings
-                // and the click ends.
-                self.with_hand(hand, Game::swing_arm);
+            } else if let Some(succeeds) = places_entity {
+                // SUCCESS swings this hand; FAIL does not. Either ends the
+                // click, so the other hand gets no turn.
+                if succeeds {
+                    self.with_hand(hand, Game::swing_arm);
+                }
                 return true;
             } else if let Some(stack) = held.as_ref().filter(|_| item_used).filter(|s| {
                 horizon_client::block_entity_item::is_spawn_egg(s, world_items!(self).get(&s.item))

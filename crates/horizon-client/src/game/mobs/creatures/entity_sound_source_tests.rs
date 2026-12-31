@@ -203,3 +203,25 @@ fn a_returning_trident_is_heard_on_neutral() {
         assert_eq!(sources, [NEUTRAL]);
     });
 }
+
+/// `ArmorStandItem.useOn`: `level.getEntities(null, box)` must be empty, so a cow, or another stand, in the cell
+/// keeps the stand out.
+#[test]
+#[ignore = "daily"]
+fn an_armor_stand_needs_a_cell_without_entities() {
+    fixture(|game| {
+        let stack = ItemStack::new("minecraft:armor_stand", 1);
+        let hit = Hit {
+            pos: [2, 64, 2],
+            face: [0, 1, 0],
+            point: [2.5, 64.0, 2.5],
+            inside: false,
+        };
+        spawn(game, "minecraft:cow", 7);
+        assert!(game.armor_stand_spawn(&hit, &stack).is_none());
+        game.mobs.clear();
+        assert!(game.armor_stand_spawn(&hit, &stack).is_some());
+        assert!(game.place_armor_stand(&hit, &stack));
+        assert!(game.armor_stand_spawn(&hit, &stack).is_none());
+    });
+}

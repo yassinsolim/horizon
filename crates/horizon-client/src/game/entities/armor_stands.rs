@@ -738,12 +738,8 @@ impl Game<'_> {
             binding: self.collision,
             subject: None,
         };
-        if !scene.unobstructed(bounds).unwrap_or(false)
-            || self
-                .armor_stands
-                .iter()
-                .any(|o| overlaps(o.bounds(), bounds))
-        {
+        // `noCollision(null, box) && getEntities(null, box).isEmpty()`.
+        if !scene.unobstructed(bounds).unwrap_or(false) || self.entity_in(bounds) {
             return None;
         }
         Some((pos, stand))
@@ -753,7 +749,9 @@ impl Game<'_> {
             return false;
         }
         let Some((pos, mut stand)) = self.armor_stand_spawn(hit, stack) else {
-            return false;
+            // `ArmorStandItem.useOn` is FAIL here, which ends the click.
+            self.use_failed = true;
+            return true;
         };
         // EntityType.create(.., tryMoveDown, movedUp): the new stand falls onto what is under it,
         // up to two blocks (a bottom slab, the block under replaced grass).
@@ -3171,15 +3169,6 @@ fn apply_pose(poses: &mut Poses, pose: &[[f32; 3]; 6]) {
             }
         }
     }
-}
-fn overlaps(a: Aabb, b: Aabb) -> bool {
-    let (a0, a1, b0, b1) = (
-        a.min_position(),
-        a.max_position(),
-        b.min_position(),
-        b.max_position(),
-    );
-    a0.x < b1.x && b0.x < a1.x && a0.y < b1.y && b0.y < a1.y && a0.z < b1.z && b0.z < a1.z
 }
 /// What `Equippable.swapWithEquipmentSlot` leaves once it has passed its
 /// checks: the piece worn in the slot, the hand, and the old piece bound for

@@ -99,9 +99,11 @@ impl Game<'_> {
                 }
             }
         }
-        // Consumable.onConsume applies these entries on the logical server only;
+        // `PotionContents.onConsume`, a ConsumableListener too, acts on the
+        // logical server only, and so do Consumable.onConsume's own entries;
         // the client's listener, particles and sounds above still run there.
         if self.is_logical_server() {
+            self.apply_potion_contents(stack);
             for effect in &consumable.effects {
                 self.apply_consume_effect(stack, effect, None);
             }

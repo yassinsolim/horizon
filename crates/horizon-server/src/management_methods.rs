@@ -45,15 +45,9 @@ pub fn call(shared: &Shared, client: u32, short: &str, argument: &Value) -> Resu
             ),
         ),
         "serversettings/pause_when_empty_seconds" => game.pause_when_empty_seconds(client, None),
-        "serversettings/pause_when_empty_seconds/set" => game.pause_when_empty_seconds(
-            client,
-            Some(
-                argument
-                    .as_i64()
-                    .and_then(|value| i32::try_from(value).ok())
-                    .ok_or_else(|| invalid_params(format!("Not a number: {argument}")))?,
-            ),
-        ),
+        "serversettings/pause_when_empty_seconds/set" => {
+            game.pause_when_empty_seconds(client, Some(management_int(argument)?))
+        }
         "gamerules" => game.gamerules(client, None),
         "gamerules/update" => game.gamerules(client, Some(argument)),
         "serversettings/motd" => game.motd(client, None),
@@ -164,10 +158,8 @@ pub fn call(shared: &Shared, client: u32, short: &str, argument: &Value) -> Resu
         "serversettings/max_players/set" => game.max_players(
             client,
             Some(
-                argument
-                    .as_i64()
-                    .and_then(|value| usize::try_from(value).ok())
-                    .ok_or_else(|| invalid_params(format!("Not a number: {argument}")))?,
+                usize::try_from(management_int(argument)?)
+                    .map_err(|_| invalid_params(format!("Not a number: {argument}")))?,
             ),
         ),
         "serversettings/use_allowlist" => game.allowlist_setting(client, "use_allowlist", None),
@@ -290,12 +282,17 @@ fn parse_uuid(text: &str) -> Option<u128> {
         .flatten()
 }
 
+/// `JsonOps`' `MapLike.get`: a null field is as if it were left out.
+fn field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    value.get(key).filter(|field| !field.is_null())
+}
+
 /// A `PlayerDto` from a request: an id, a name, or both.
 fn player_dto(value: &Value) -> Result<(Option<u128>, Option<String>), Failure> {
-    let Some(object) = value.as_object() else {
+    if !value.is_object() {
         return Err(invalid_params("Not a player"));
-    };
-    let id = match object.get("id") {
+    }
+    let id = match field(value, "id") {
         None => None,
         Some(id) => Some(
             id.as_str()
@@ -303,7 +300,7 @@ fn player_dto(value: &Value) -> Result<(Option<u128>, Option<String>), Failure> 
                 .ok_or_else(|| invalid_params(format!("Invalid UUID: {id}")))?,
         ),
     };
-    let name = match object.get("name") {
+    let name = match field(value, "name") {
         None => None,
         Some(name) => Some(
             name.as_str()
@@ -340,7 +337,7 @@ fn list_or_none(argument: &Value) -> Result<Vec<Value>, Failure> {
 
 /// An optional string field.
 fn text(value: &Value, key: &str) -> Result<Option<String>, Failure> {
-    match value.get(key) {
+    match field(value, key) {
         None => Ok(None),
         Some(v) => v
             .as_str()
@@ -378,7 +375,7 @@ fn user_ban(value: &Value) -> Result<Value, Failure> {
 fn incoming_ip_ban(value: &Value) -> Result<Value, Failure> {
     let mut ban = ban_terms(value)?;
     ban["ip"] = json!(text(value, "ip")?);
-    if let Some(dto) = value.get("player") {
+    if let Some(dto) = field(value, "player") {
         ban["player"] = player(dto)?;
     }
     Ok(ban)
@@ -404,11 +401,11 @@ fn operator(value: &Value) -> Result<Value, Failure> {
     let Some(dto) = value.get("player") else {
         return Err(invalid_params("No key player"));
     };
-    let level = match value.get("permissionLevel") {
+    let level = match field(value, "permissionLevel") {
         None => None,
         Some(level) => Some(permission_level(level)?),
     };
-    let bypass = match value.get("bypassesPlayerLimit") {
+    let bypass = match field(value, "bypassesPlayerLimit") {
         None => None,
         Some(b) => Some(
             b.as_bool()

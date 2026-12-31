@@ -18,7 +18,7 @@ MacroFunction.lookupValues	inline	crates/horizon-client-render/src/datapack.rs::
 MacroFunction.substituteAndParse	port	crates/horizon-client-render/src/datapack.rs::Function::instantiate	gap: minor: substitutes only; no new function with a per-call id, and lines are parsed when they run
 MacroFunction.MacroEntry.instantiate	port	crates/horizon-client-render/src/datapack.rs::Function::instantiate	gap: minor: substitutes only; a parse error is raised when the line runs, not as commands.function.error.parse
 StringTemplate.fromString	port	crates/horizon-client-render/src/datapack.rs::macro_parameters	gap: minor: keeps the variable names only, and accepts a $ line with no $(name) (vanilla rejects it)
-StringTemplate.isValidVariableName	inline	crates/horizon-client-render/src/datapack.rs::macro_parameters	checks ASCII letters, digits and _; Java also accepts other Unicode letters and digits
+StringTemplate.isValidVariableName	inline	crates/horizon-client-render/src/datapack.rs::macro_parameters	java_character::is_letter_or_digit or _
 StringTemplate.substitute	port	crates/horizon-client-render/src/datapack.rs::substitute	gap: minor: no 2,000,000-character length check
 ArgumentTypeInfos.register	skip:data		bootstrap registration of argument type infos
 ArgumentTypeInfos.byClass	skip:java		lookup by Java class; Horizon's argument types are an enum
