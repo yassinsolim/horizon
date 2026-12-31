@@ -1996,7 +1996,7 @@ mod death_message_tests;
 
 #[cfg(test)]
 #[path = "combat/criterion_trigger_tests.rs"]
-mod criterion_trigger_tests;
+pub(super) mod criterion_trigger_tests;
 #[cfg(test)]
 #[path = "combat/mob_weapon_hit_tests.rs"]
 mod mob_weapon_hit_tests;

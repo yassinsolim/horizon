@@ -159,6 +159,7 @@ pub const fn supported_for_species(species: Species) -> StockLayerMask {
         Species::Zombie
         | Species::Husk
         | Species::Drowned
+        | Species::Frostbite
         | Species::ZombieVillager
         | Species::Skeleton
         | Species::Stray
@@ -261,5 +262,15 @@ mod tests {
             assert!(!hidden_stock_layers().contains(StockLayer::SnowGolemHead));
         }
         assert_eq!(hidden_stock_layers(), StockLayerMask::EMPTY);
+    }
+
+    /// `FrostbiteRenderer` extends `AbstractZombieRenderer`, so it has the
+    /// zombie's armour, head, wings and held-item layers.
+    #[test]
+    fn a_frostbite_supports_the_zombies_layers() {
+        assert_eq!(
+            supported_for_species(Species::Frostbite),
+            supported_for_species(Species::Zombie)
+        );
     }
 }

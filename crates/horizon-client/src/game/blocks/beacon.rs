@@ -294,8 +294,12 @@ impl Game<'_> {
         }
     }
     /// `BeaconBlockEntity.tick` after activating: `CONSTRUCT_BEACON` for a
-    /// player in the box `AABB(x, y, z, x, y - 4, z).inflate(10, 5, 10)`.
+    /// player in the box `AABB(x, y, z, x, y - 4, z).inflate(10, 5, 10)`,
+    /// spectators left out (`getEntitiesOfClass`).
     fn beacon_constructed(&mut self, p: [i32; 3], levels: i32) {
+        if self.spectator() {
+            return;
+        }
         let Some(bb) = self
             .player
             .as_ref()
@@ -349,12 +353,15 @@ impl Game<'_> {
         }
         levels
     }
-    /// `applyEffects`: the powers for players within `levels * 10 + 10` (any height above).
-    /// `BeaconBlockEntity.applyEffects`: every player in range.
+    /// `BeaconBlockEntity.applyEffects`: the powers for players within
+    /// `levels * 10 + 10` (any height above), spectators left out.
     fn beacon_effects(&mut self, p: [i32; 3], b: &Beacon) {
         self.for_each_player(|g| g.beacon_effects_on_player(p, b));
     }
     fn beacon_effects_on_player(&mut self, p: [i32; 3], b: &Beacon) {
+        if self.spectator() {
+            return;
+        }
         let Some(primary) = b.primary.as_deref().and_then(effect_id) else {
             return;
         };
@@ -796,6 +803,32 @@ fn effect_box_hits(p: [i32; 3], range: f64, height: f64, lo: [f64; 3], hi: [f64;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::native_entity_refs::tests::with_game;
+    use horizon_client::{command::args::GameMode, motion::PlayerMotion};
+    use horizon_core::geometry::Vec3;
+
+    /// `BeaconBlockEntity.applyEffects` asks `getEntitiesOfClass`, which
+    /// leaves spectators out.
+    #[test]
+    #[ignore = "daily"]
+    fn a_beacon_gives_its_power_to_players_but_not_to_spectators() {
+        with_game(|game| {
+            let at = Vec3::new(8.5, 64.0, 8.5);
+            game.player = Some(PlayerMotion::new(game.motion, at).unwrap());
+            let beacon = Beacon {
+                levels: 1,
+                primary: Some("minecraft:speed".into()),
+                ..Default::default()
+            };
+            game.mode = GameMode::Spectator;
+            game.beacon_effects([8, 60, 8], &beacon);
+            assert!(game.potions.effects.get("speed").is_none(), "spectator");
+            game.mode = GameMode::Survival;
+            game.beacon_effects([8, 60, 8], &beacon);
+            assert!(game.potions.effects.get("speed").is_some(), "survival");
+        });
+    }
+
     /// `BeaconScreen.extractBackground`: netherite 20, emerald 41, diamond
     /// 41+22, gold 42+44, iron 42+66.
     #[test]

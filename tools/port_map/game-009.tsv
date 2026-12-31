@@ -106,7 +106,7 @@ WaterAvoidingRandomStrollGoal.getPosition	inline	crates/horizon-client/src/mobs/
 WrappedGoal.canBeReplacedBy	inline	crates/horizon-client/src/mobs/goals.rs::GoalSelector::tick	interruptable and lower priority number
 WrappedGoal.start	inline	crates/horizon-client/src/mobs/goals.rs::GoalSelector::tick	running flag then goal.start
 WrappedGoal.equals	skip:java		identity of wrapped goals in a set
-HurtByTargetGoal.alertOthers	inline	crates/horizon-client/src/mobs/goals.rs::HurtByTarget::start	alerts same-species mobs within follow range, skipping another owner's pets and pets allied with the hurting player; a bee only alerts with the attacker in sight
+HurtByTargetGoal.alertOthers	inline	crates/horizon-client/src/mobs/goals.rs::HurtByTarget::start	alerts mobs of its own class or a subclass (a zombie alerts husks, not the reverse) within follow range, skipping another owner's pets and pets allied with the hurting player; a bee only alerts with the attacker in sight
 NonTameRandomTargetGoal.canUse	inline	crates/horizon-client/src/mobs/tame.rs::NonTameTarget::can_use	wolf and cat target goals wrap NearestTarget: wild only, then the prey search
 NonTameRandomTargetGoal.canContinueToUse	inline	crates/horizon-client/src/mobs/tame.rs::NonTameTarget::can_continue	re-tests the prey selector (a baby turtle out of water), then the base TargetGoal rules
 ResetUniversalAngerTargetGoal.wasHurtByPlayer	missing		minor: the universal_anger rule is never read by mobs (default off)

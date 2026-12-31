@@ -1179,10 +1179,14 @@ impl Special {
                 out.data_mut().dyed_color = Some(apply_dyes(current, &dyes));
                 out
             }
+            // `ImbueRecipe.assemble`: the source's whole `POTION_CONTENTS`,
+            // custom colour, effects and name included.
             Self::Imbue { result, .. } => {
-                let source = input.get(1, 1)?;
+                let source = input.get(1, 1)?.data();
                 let mut out = result.create();
-                out.data_mut().potion = source.data().and_then(|d| d.potion.clone());
+                let d = out.data_mut();
+                d.potion = source.and_then(|d| d.potion.clone());
+                d.potion_extra = source.map(|d| d.potion_extra.clone()).unwrap_or_default();
                 out
             }
             Self::BookCloning {
@@ -4029,6 +4033,41 @@ mod crafting_remainder_tests {
             .unwrap();
         assert_eq!(written.generation, 1);
         assert_eq!(written.pages, ["page"]);
+    }
+
+    /// `ImbueRecipe.assemble` copies the source's whole `POTION_CONTENTS`, so
+    /// a custom colour reaches the arrows.
+    #[test]
+    fn tipped_arrows_keep_the_potions_custom_contents() {
+        let mut recipes = Recipes::empty();
+        recipes.crafting.push((
+            "tipped".into(),
+            Recipe::Special(Special::Imbue {
+                source: Ingredient::of(vec!["minecraft:lingering_potion".into()]),
+                material: Ingredient::of(vec!["minecraft:arrow".into()]),
+                result: Template {
+                    item: Some("minecraft:tipped_arrow".into()),
+                    count: 8,
+                    damage: 0,
+                    extra: None,
+                    components: None,
+                },
+            }),
+        ));
+        let color = vec![("custom_color".to_string(), Tag::Int(0x12_34_56))];
+        let mut potion = ItemStack::new("minecraft:lingering_potion", 1);
+        potion.data_mut().potion = Some("minecraft:swiftness".into());
+        potion.data_mut().potion_extra = color.clone();
+        let mut grid = vec![Some(ItemStack::new("minecraft:arrow", 1)); 9];
+        grid[4] = Some(potion);
+
+        let arrows = recipes
+            .craft(crate::test_resources::server_loop_context(), &grid, 3)
+            .expect("the recipe matches");
+
+        let data = arrows.data().expect("the arrows carry a potion");
+        assert_eq!(data.potion.as_deref(), Some("minecraft:swiftness"));
+        assert_eq!(data.potion_extra, color);
     }
 
     #[test]

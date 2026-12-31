@@ -102,6 +102,7 @@ const EMPTY_SOUND: &str = "minecraft:intentionally_empty";
 pub fn vanilla_villager_distance(s: Species) -> Option<f32> {
     Some(match s {
         Species::Drowned
+        | Species::Frostbite
         | Species::Husk
         | Species::Vex
         | Species::Zombie
@@ -467,6 +468,7 @@ mod tests {
         assert_eq!(first.villager_distance("test:wraith"), Some(21.0));
         assert_eq!(second.villager_distance("test:wraith"), None);
         assert_eq!(first.villager_distance("minecraft:zombie"), Some(8.0));
+        assert_eq!(first.villager_distance("minecraft:frostbite"), Some(8.0));
         assert_eq!(first.villager_distance("minecraft:pillager"), Some(15.0));
         assert_eq!(first.villager_distance("test:zombie_template"), None);
         assert_eq!(first.villager_distance("minecraft:cow"), None);

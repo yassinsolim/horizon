@@ -23,6 +23,8 @@
 //!   (physics/collision).
 //! - `pathfind`: `Finder::find` probes (wall gap, lava detour, fire
 //!   neighbours, 1-high vs 2-high tunnel, swim, fly-over-wall, long route).
+//! - `hive`: one full goal tick of a bee with nectar and no hive, in a level
+//!   with a few thousand other block entities loaded.
 //!
 //! Setup (world, mob creation, first path) is always outside the timed
 //! region. `--small` shrinks ticks/mobs/queries for callgrind.
@@ -42,6 +44,7 @@ use horizon_client::{
     blocks::BlockFacts,
     chunk::Chunk,
     collisions,
+    containers::BlockEntity,
     health::TestLevel,
     items::Items,
     mobs::{
@@ -539,6 +542,49 @@ fn is_walk_mob(m: &Mob, placements: &[Placement]) -> bool {
     )
 }
 
+// ---------- block-entity searches ----------
+
+const BEES: usize = 100;
+
+fn nectar_bees(res: &Resources, seed: i64) -> Vec<Mob> {
+    (0..BEES)
+        .map(|i| {
+            let id = i as u32 + 1;
+            let kind = Arc::new(res.types.types["minecraft:bee"].clone());
+            let at = Vec3::new(-20.0 + (i % 10) as f64, 66.0, (i / 10) as f64);
+            let random = EntityRandom::own(LegacyRandom::new(seed ^ i64::from(id)));
+            let mut m = Mob::with_random(id, kind, at, 0.0, random);
+            horizon_client::mobs::bee::set_has_nectar(&mut m, true);
+            m
+        })
+        .collect()
+}
+
+/// The fixture world with five nests by the bees, and eight chests in each
+/// of the 21x21 chunks a 10-chunk view keeps loaded.
+fn build_hive_world(registry: &horizon_world::registry::BlockRegistry, seed: i64) -> World {
+    let mut world = build_world(registry, seed);
+    for cx in -10..=10 {
+        for cz in -10..=10 {
+            for i in 0..8 {
+                let at = (cx * 16 + 2 * i, 50, cz * 16 + 3);
+                world
+                    .block_entities
+                    .insert(at, BlockEntity::Chest(Vec::new()));
+            }
+        }
+    }
+    let nest = state(registry, "minecraft:bee_nest");
+    for i in 0..5 {
+        let at = (-24 + 4 * i, 67, 12);
+        world.set(at.0, at.1, at.2, nest).expect("a loaded chunk");
+        world
+            .block_entities
+            .insert(at, BlockEntity::Beehive(Box::default()));
+    }
+    world
+}
+
 fn digest(mobs: &[Mob], events_len: usize) -> String {
     let mut hasher = DefaultHasher::new();
     events_len.hash(&mut hasher);
@@ -854,6 +900,7 @@ fn real_main() -> Result<std::process::ExitCode, String> {
     let res = load_resources(&config.resources)?;
     let registry = res.registry;
     let world = build_world(registry, config.seed);
+    let hive_world = build_hive_world(registry, config.seed);
     let placements = placements(config.seed, config.mobs);
     if placements.len() != config.mobs {
         return Err(format!(
@@ -913,6 +960,7 @@ fn real_main() -> Result<std::process::ExitCode, String> {
         "navigation",
         "move",
         "pathfind",
+        "hive",
     ];
     let mut per_phase: BTreeMap<&'static str, Vec<f64>> = BTreeMap::new();
     for name in phase_names {
@@ -1145,6 +1193,43 @@ fn real_main() -> Result<std::process::ExitCode, String> {
             phase_digests.push(format!("{:016x}", hasher.finish()));
         }
 
+        // hive: bees looking for a hive.
+        {
+            let mut bees = nectar_bees(&res, config.seed);
+            let mut test_level = TestLevel::new(config.seed ^ 0x66);
+            let mut events = Vec::new();
+            let mut level = test_level.level();
+            let w = world_view(&res, &hive_world, registry, &player, &[], 6000);
+            let started = Instant::now();
+            for m in &mut bees {
+                let mut goals = std::mem::take(&mut m.ai.goals);
+                let mut cx = Cx {
+                    w: &w,
+                    level: &mut level,
+                    events: &mut events,
+                };
+                goals.tick(m, &mut cx);
+                m.ai.goals = goals;
+            }
+            let ns = started.elapsed().as_secs_f64() * 1e9 / bees.len() as f64;
+            per_phase.get_mut("hive").unwrap().push(black_box(ns));
+            let hives: Vec<_> = bees
+                .iter()
+                .filter_map(|m| horizon_client::mobs::bee::get(m)?.hive)
+                .collect();
+            if hives.len() != bees.len() {
+                return Err(format!(
+                    "{} of {} bees found a hive",
+                    hives.len(),
+                    bees.len()
+                ));
+            }
+            let mut hasher = DefaultHasher::new();
+            hives.hash(&mut hasher);
+            digest(&bees, events.len()).hash(&mut hasher);
+            phase_digests.push(format!("{:016x}", hasher.finish()));
+        }
+
         let mut hasher = DefaultHasher::new();
         phase_digests.hash(&mut hasher);
         let hash = format!("{:016x}", hasher.finish());
@@ -1169,6 +1254,7 @@ fn real_main() -> Result<std::process::ExitCode, String> {
         ("navigation", ("ns_per_tick", 0)),
         ("move", ("ns_per_tick", 0)),
         ("pathfind", ("ns_per_query", queries.len())),
+        ("hive", ("ns_per_bee", BEES)),
     ]
     .into_iter()
     .collect();

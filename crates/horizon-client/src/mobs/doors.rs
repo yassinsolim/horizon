@@ -28,17 +28,18 @@ pub fn set_can_break_doors(m: &mut Mob, can_break: bool) {
     m.extra.can_break_doors = can_break;
     m.ai.nav.can_open_doors = can_break;
 }
-/// The species that extend `Zombie` (`CanBreakDoors` is theirs to save).
+/// The species that extend `Zombie`.
+pub const ZOMBIES: [Species; 6] = [
+    Species::Zombie,
+    Species::Husk,
+    Species::Drowned,
+    Species::Frostbite,
+    Species::ZombieVillager,
+    Species::ZombifiedPiglin,
+];
+/// Whether the species extends `Zombie` (`CanBreakDoors` is theirs to save).
 pub fn is_zombie(s: Species) -> bool {
-    matches!(
-        s,
-        Species::Zombie
-            | Species::Husk
-            | Species::Drowned
-            | Species::Frostbite
-            | Species::ZombieVillager
-            | Species::ZombifiedPiglin
-    )
+    ZOMBIES.contains(&s)
 }
 /// `DoorBlock.isWoodenDoor`: a door a hand opens, which is any but iron.
 pub fn wooden_door(w: &MobWorld, p: [i32; 3]) -> bool {

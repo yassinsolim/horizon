@@ -30,7 +30,7 @@ pub(super) struct PlayingSong {
 /// item's default one: `None` when it has none (a removed component,
 /// `!minecraft:jukebox_playable`, included), `Some(None)` for an inline song
 /// definition, which has no id in the song registry.
-fn jukebox_playable(
+pub(super) fn jukebox_playable(
     record: &ItemStack,
     items: &horizon_client::items::Items,
 ) -> Option<Option<String>> {
@@ -204,18 +204,20 @@ impl Game<'_> {
     /// `JukeboxBlockEntity.setTheItem` from a container (a hopper or a dropper
     /// feeding the slot): a disc that lands in a jukebox that is not playing
     /// starts its song, as the player's own use does, with the block state,
-    /// the song's level event and the neighbour and comparator updates.
+    /// the song's level event and the neighbour and comparator updates. A disc
+    /// whose song is not in the registry still gives the block its record.
     pub(super) fn jukebox_inserted(&mut self, pos: [i32; 3]) {
-        let Some(song) = self
+        let Some(record) = self
             .jukebox(pos)
             .filter(|j| !j.playing)
             .and_then(|j| j.record())
-            .and_then(|record| song_of_record(record, self.items()))
         else {
             return;
         };
-        if let Some(BlockEntity::Jukebox(j)) =
-            self.world.block_entities.get_mut(&(pos[0], pos[1], pos[2]))
+        let song = song_of_record(record, self.items());
+        if song.is_some()
+            && let Some(BlockEntity::Jukebox(j)) =
+                self.world.block_entities.get_mut(&(pos[0], pos[1], pos[2]))
         {
             j.playing = true;
             j.song_clock_present = true;
@@ -224,7 +226,9 @@ impl Game<'_> {
             j.playlist_slot = None;
         }
         self.jukebox_record_changed(pos, true);
-        self.start_song(pos, &song);
+        if let Some(song) = song {
+            self.start_song(pos, &song);
+        }
         self.jukebox_changed(pos);
     }
     /// `JukeboxBlockEntity.setTheItem(EMPTY)` from a container (a hopper
@@ -1147,6 +1151,41 @@ mod jukebox_component_tests {
             takes(&game, stone),
             "the stack's own component makes it playable"
         );
+    }
+
+    /// `JukeboxBlockEntity.setTheItem`: a hopper's disc with an inline song
+    /// plays nothing here, but the block still holds a record.
+    #[test]
+    #[ignore = "daily"]
+    fn a_hoppered_disc_with_an_inline_song_gives_the_jukebox_its_record() {
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
+        let registry = &game.pack.assets.registry;
+        let state = registry.default_state("minecraft:jukebox").unwrap();
+        game.world.set(8, 64, 8, state).unwrap();
+        let mut disc = ItemStack::new("minecraft:stone", 1);
+        disc.data_mut().set_other(
+            "minecraft:jukebox_playable",
+            Some(Tag::compound([("comparator_output", Tag::Int(7))])),
+        );
+        game.world.block_entities.insert(
+            (8, 64, 8),
+            BlockEntity::Jukebox(Jukebox {
+                items: [Some(disc)],
+                ticks: 0,
+                song_clock_present: false,
+                playing: false,
+                loaded_clock: false,
+                playlist_slot: None,
+            }),
+        );
+
+        game.jukebox_inserted([8, 64, 8]);
+
+        let state = game.world.block(8, 64, 8);
+        let properties = &game.pack.assets.registry.state(state).unwrap().properties;
+        assert_eq!(properties.get("has_record").map(|v| &**v), Some("true"));
+        assert!(!game.jukebox([8, 64, 8]).unwrap().playing);
     }
 }
 

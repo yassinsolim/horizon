@@ -465,7 +465,7 @@ impl Game<'_> {
     }
     /// `BeehiveBlock.angerNearbyBees`: bees within 8 blocks (6 up and down)
     /// without a target go for a random player in the same box, the window's
-    /// own or a guest (`None` is the window's player).
+    /// own or a guest (`None` is the window's player), never a spectator.
     pub(super) fn anger_nearby_bees(&mut self, at: [i32; 3]) {
         let min = Vec3::new(
             f64::from(at[0]) - 8.0,
@@ -476,7 +476,7 @@ impl Game<'_> {
         let mut players: Vec<Option<u32>> = Vec::new();
         if self
             .player_view()
-            .is_some_and(|p| p.bounds.intersects(area))
+            .is_some_and(|p| !p.spectator && p.bounds.intersects(area))
         {
             players.push(None);
         }
@@ -486,6 +486,7 @@ impl Game<'_> {
                     .guests
                     .iter()
                     .filter(|g| host.hub.here(g) && g.loaded && !g.dead && !g.is_fake())
+                    .filter(|g| !g.spectator())
                     .filter(|g| super::lan_mobs::guest_bounds(g).intersects(area))
                     .map(|g| Some(g.conn)),
             );
@@ -646,6 +647,26 @@ mod changed_tests {
         game.world
             .block_entities
             .insert(key, BlockEntity::Beehive(Box::new(hive)));
+    }
+
+    /// `BeehiveBlock.angerNearbyBees` picks from `getEntitiesOfClass`, which
+    /// leaves spectators out.
+    #[test]
+    #[ignore = "daily"]
+    fn bees_are_angered_at_a_player_but_not_at_a_spectator() {
+        use horizon_client::{command::args::GameMode, motion::PlayerMotion};
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            let at = Vec3::new(8.5, 64.0, 8.5);
+            game.player = Some(PlayerMotion::new(game.motion, at).unwrap());
+            let kind = game.res.mob_types().get("minecraft:bee").unwrap().clone();
+            game.mobs.push(Mob::new(42, kind, at, 0.0));
+            game.mode = GameMode::Spectator;
+            game.anger_nearby_bees([8, 64, 8]);
+            assert!(game.mobs[0].ai.target.is_none(), "spectator");
+            game.mode = GameMode::Survival;
+            game.anger_nearby_bees([8, 64, 8]);
+            assert!(game.mobs[0].ai.target.is_some(), "survival");
+        });
     }
 
     /// `BeehiveBlockEntity.serverTick` -> `tickOccupants` calls `setChanged`

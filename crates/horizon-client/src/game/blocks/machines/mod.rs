@@ -541,10 +541,7 @@ impl Containers<'_> {
             Kind::Composter(level) => {
                 level < 7
                     && slot == 0
-                    && self
-                        .items
-                        .get(&stack.item)
-                        .is_some_and(|i| i.compostable.is_some())
+                    && horizon_client::providers::compostable(self.items, stack).is_some()
             }
             // ShulkerBoxBlockEntity.canPlaceItemThroughFace
             Kind::Shulker => !is_shulker_box(&stack.item),
@@ -552,11 +549,9 @@ impl Containers<'_> {
                 Some(BlockEntity::Crafter(c)) => slot < 9 && !c.disabled[slot],
                 _ => false,
             },
-            // JukeboxBlockEntity.canPlaceItem: a playable disc.
-            Kind::Jukebox => self
-                .items
-                .get(&stack.item)
-                .is_some_and(|i| i.jukebox_song.is_some()),
+            // JukeboxBlockEntity.canPlaceItem: `isMusicDisc`, the stack's own
+            // `JUKEBOX_PLAYABLE`.
+            Kind::Jukebox => super::jukebox::jukebox_playable(stack, self.items).is_some(),
             // ListBackedContainer.canPlaceItem: `acceptsItemType` (the books).
             Kind::Bookshelf => self
                 .items

@@ -1343,6 +1343,7 @@ fn has_wings_layer(species: horizon_client::mobs::Species) -> bool {
         Species::Zombie
             | Species::Husk
             | Species::Drowned
+            | Species::Frostbite
             | Species::ZombieVillager
             | Species::Skeleton
             | Species::Stray

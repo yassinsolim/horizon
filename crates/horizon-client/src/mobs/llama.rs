@@ -36,12 +36,10 @@ pub fn strength(m: &Mob) -> i32 {
 pub fn inventory_columns(m: &Mob) -> i32 {
     if m.extra.chested { strength(m) } else { 0 }
 }
-/// The mob is a zombie of any kind (`Zombie.class`).
+/// `TraderLlama.registerGoals`: a zombie of any kind (`Zombie.class`) but a
+/// zombified piglin.
 fn is_zombie(s: &Seen) -> bool {
-    matches!(
-        s.species,
-        Species::Zombie | Species::Husk | Species::Drowned | Species::ZombieVillager
-    )
+    s.species != Species::ZombifiedPiglin && super::doors::is_zombie(s.species)
 }
 /// The mob is an illager (`AbstractIllager.class`).
 pub fn is_illager(s: &Seen) -> bool {

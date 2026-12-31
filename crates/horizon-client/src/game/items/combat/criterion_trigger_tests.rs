@@ -36,7 +36,7 @@ fn tree_with(criteria: &[(&str, &str, serde_json::Value)]) -> Tree {
     tree
 }
 
-fn game_with(criteria: &[(&str, &str, serde_json::Value)]) -> Game<'static> {
+pub(in crate::game) fn game_with(criteria: &[(&str, &str, serde_json::Value)]) -> Game<'static> {
     // The borrowed-resources slot `server_game` takes, leaked so the
     // returned game is 'static, as the fixture's own wrapper used to do.
     let resources: &'static mut Option<Arc<crate::game::Resources>> = Box::leak(Box::new(None));

@@ -2069,6 +2069,12 @@ impl Goal for NearestTarget {
         m.set_ai_target(cx.w, None);
     }
 }
+/// `HurtByTargetGoal.alertOthers`: `getEntitiesOfClass(mob.getClass())` also
+/// finds subclasses. `Husk`, `Drowned`, `ZombieVillager`, `Frostbite` and
+/// `ZombifiedPiglin` all extend `Zombie`.
+fn alerts_class(own: Species, other: Species) -> bool {
+    own == other || own == Species::Zombie && super::doors::is_zombie(other)
+}
 /// HurtByTargetGoal (optionally alerting others of the same species).
 #[derive(Clone, Debug)]
 pub struct HurtByTarget {
@@ -2207,7 +2213,7 @@ impl Goal for HurtByTarget {
                     .filter(|s| {
                         s.id != id
                             && s.alive
-                            && s.species == species
+                            && alerts_class(species, s.species)
                             && s.target.is_none()
                             && (s.position.x - pos.x).abs() <= range + 1.0
                             && (s.position.y - pos.y).abs() <= 11.0
@@ -2304,19 +2310,19 @@ impl AvoidEntity {
         self
     }
     /// The target the goal flees from, before the random retreat position and
-    /// the path. `AvoidEntityGoal` finds it with `TargetingConditions.forCombat()`:
+    /// the path. `AvoidEntityGoal.canUse` searches the mob's bounding box inflated
+    /// by (`maxDist`, 3, `maxDist`), so a target far above or below is ignored
+    /// however near it is, and tests it with `TargetingConditions.forCombat()`:
     /// for the player that is `canAttack` (`LivingEntity.canAttack` refuses a
-    /// player in Peaceful), the range scaled by `getVisibilityPercent` with a
-    /// floor of 2 and line of sight required; the species arm needs the line of
-    /// sight too, because `checkLineOfSight` defaults to true. Without them an
-    /// animal fled a player behind a wall, a sneaking or invisible one from the
-    /// full range, and in Peaceful where vanilla animals ignore the player.
+    /// player in Peaceful), and for both the range scaled by `getVisibilityPercent`
+    /// with a floor of 2 and line of sight, because `checkLineOfSight` defaults
+    /// to true.
     fn avoid_target(&mut self, m: &mut Mob, cx: &mut Cx) -> Option<Vec3> {
         let max = f64::from(self.max_dist);
+        let area = m.bounds().inflate(Vec3::new(max, 3.0, max));
         if matches!(self.what, Avoid::Player) {
             let wanted = cx.w.selected_player().is_none_or(|p| {
-                self.player_when.is_none_or(|f| f(m, p))
-                    && (p.position.y - m.position.y).abs() <= max + 3.0
+                self.player_when.is_none_or(|f| f(m, p)) && p.bounds.intersects(area)
             });
             // `can_target_player` refuses a player in Peaceful (`spares_players`).
             if !wanted || !m.can_target_player(cx.w, max, true) {
@@ -2328,18 +2334,143 @@ impl AvoidEntity {
             return None;
         };
         let id = m.id;
-        let y = m.position.y;
         let seen_when = self.seen_when;
         let hit = cx.w.nearest_species(m.position, max, list, move |s| {
             s.id != id
                 && list.contains(&s.species)
                 && seen_when.is_none_or(|f| f(s))
-                && (s.position.y - y).abs() <= 3.0 + max
-                && m.distance_sqr(s.position) <= max * max
+                && s.bounds.intersects(area)
+                && m.distance_sqr(s.position) <= cx.w.reach_sqr(s.id, m, max)
                 && m.sees(cx.w, Who::Mob(s.id))
         });
         self.found = hit.map(|s| s.id);
         hit.map(|s| s.position)
+    }
+}
+
+#[cfg(test)]
+mod avoid_entity_search_tests {
+    use super::*;
+    use crate::mobs::world::{test_player, with_test_world};
+    use std::sync::Arc;
+
+    /// A rabbit at the origin with a 10-block avoid range.
+    const RABBIT: Vec3 = Vec3::new(0.5, 64.0, 0.5);
+
+    /// What a rabbit avoiding `what` picks with `others` around it.
+    fn picked(what: Avoid, player: Option<Vec3>, wolf: Option<(Vec3, bool)>) -> Option<Vec3> {
+        let mut out = None;
+        let ran = with_test_world(&[], |w, types| {
+            let kind = |id: &str| Arc::new(types.types[id].clone());
+            let others: Vec<Seen> = wolf
+                .map(|(at, invisible)| {
+                    let mut seen = Mob::new(2, kind("minecraft:wolf"), at, 0.0)
+                        .seen(None, w.items.expect("items"));
+                    seen.invisible = invisible;
+                    seen
+                })
+                .into_iter()
+                .collect();
+            let mut world = w.clone();
+            world.others = &others;
+            world.player = player.map(test_player);
+            let mut m = Mob::new(1, kind("minecraft:rabbit"), RABBIT, 0.0);
+            let mut level = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            let mut cx = Cx {
+                w: &world,
+                level: &mut level.level(),
+                events: &mut events,
+            };
+            out = AvoidEntity::new(what, 10.0, 1.0, 1.0).avoid_target(&mut m, &mut cx);
+        });
+        assert!(ran, "the test world's resources are missing");
+        out
+    }
+
+    /// `AvoidEntityGoal.canUse` inflates the search box by 3 blocks up and down,
+    /// not by the avoid range.
+    #[test]
+    #[ignore = "daily"]
+    fn a_target_more_than_three_blocks_above_is_not_avoided() {
+        let above = |y: f64| Vec3::new(0.5, 64.0 + y, 0.5);
+        let wolf = |y| {
+            picked(
+                Avoid::Species(vec![Species::Wolf]),
+                None,
+                Some((above(y), false)),
+            )
+        };
+        assert_eq!(wolf(3.25), Some(above(3.25)));
+        assert_eq!(wolf(6.0), None);
+        let player = |y| picked(Avoid::Player, Some(above(y)), None);
+        assert_eq!(player(3.25), Some(above(3.25)));
+        assert_eq!(player(6.0), None);
+    }
+
+    /// `TargetingConditions.test` scales the range by `getVisibilityPercent`: an
+    /// invisible wolf without armour is noticed from 2 blocks, not from 10.
+    #[test]
+    #[ignore = "daily"]
+    fn an_invisible_wolf_is_avoided_only_from_two_blocks() {
+        let wolf = |x: f64, invisible| {
+            let at = Vec3::new(0.5 + x, 64.0, 0.5);
+            picked(
+                Avoid::Species(vec![Species::Wolf]),
+                None,
+                Some((at, invisible)),
+            )
+            .is_some()
+        };
+        assert!(wolf(5.0, false));
+        assert!(!wolf(5.0, true));
+        assert!(wolf(1.5, true));
+    }
+
+    /// `AvoidEntityGoal.tick` measures the distance to where the target is now:
+    /// a wolf left 7 blocks behind no longer makes the rabbit sprint.
+    #[test]
+    #[ignore = "daily"]
+    fn the_flee_speed_follows_the_target_as_it_moves() {
+        let mut speeds = None;
+        let ran = with_test_world(&[], |w, types| {
+            let kind = |id: &str| Arc::new(types.types[id].clone());
+            let wolf_at = |x: f64| {
+                vec![
+                    Mob::new(
+                        2,
+                        kind("minecraft:wolf"),
+                        Vec3::new(0.5 + x, 64.0, 0.5),
+                        0.0,
+                    )
+                    .seen(None, w.items.expect("items")),
+                ]
+            };
+            let (near, far) = (wolf_at(5.0), wolf_at(9.0));
+            let mut world = w.clone();
+            let mut m = Mob::new(1, kind("minecraft:rabbit"), RABBIT, 0.0);
+            let mut goal = AvoidEntity::new(Avoid::Species(vec![Species::Wolf]), 10.0, 1.0, 2.0);
+            let mut level = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            let mut speed = |others, pick: bool| {
+                world.others = others;
+                let mut cx = Cx {
+                    w: &world,
+                    level: &mut level.level(),
+                    events: &mut events,
+                };
+                if pick {
+                    goal.from = goal
+                        .avoid_target(&mut m, &mut cx)
+                        .expect("the wolf is near");
+                }
+                goal.tick(&mut m, &mut cx);
+                m.ai.nav.speed_modifier
+            };
+            speeds = Some((speed(&near, true), speed(&far, false)));
+        });
+        assert!(ran, "the test world's resources are missing");
+        assert_eq!(speeds, Some((2.0, 1.0)));
     }
 }
 impl Goal for AvoidEntity {
@@ -2353,15 +2484,9 @@ impl Goal for AvoidEntity {
         {
             return false;
         }
-        let max = f64::from(self.max_dist);
         let Some(from) = self.avoid_target(m, cx) else {
             return false;
         };
-        // The player arm already applied the visibility-scaled range (floor 2);
-        // the species arm only got a box test from `nearby`.
-        if !matches!(self.what, Avoid::Player) && m.distance_sqr(from) > max * max {
-            return false;
-        }
         let Some(pos) = m.default_random_pos_away(cx.w, 16, 7, [from.x, from.y, from.z]) else {
             return false;
         };
@@ -2390,15 +2515,16 @@ impl Goal for AvoidEntity {
         let path = m.ai.pending_path.take();
         m.nav_move_to_path(cx.w, path, self.walk);
     }
+    /// `AvoidEntityGoal.tick`: sprints while the target is within 7 blocks of
+    /// where it stands now, not of where it stood when the goal started.
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
-        let from = match &self.what {
-            Avoid::Player => {
-                cx.w.selected_player()
-                    .map(|p| p.position)
-                    .unwrap_or(self.from)
-            }
-            Avoid::Species(_) => self.from,
+        let now = match &self.what {
+            Avoid::Player => cx.w.selected_player().map(|p| p.position),
+            Avoid::Species(_) => self.found.and_then(|id| cx.w.seen(id)).map(|s| s.position),
         };
+        // A target that left the world keeps its last position.
+        self.from = now.unwrap_or(self.from);
+        let from = self.from;
         m.ai.nav.speed_modifier = if m.distance_sqr(from) < 49.0 {
             self.sprint
         } else {
@@ -4554,6 +4680,29 @@ mod within_home_tests {
         assert!(!within_home([0, 0, 0], 65_536, [0, 0, 0]));
         assert!(!within_home([0, 0, 0], 46_341, [0, 0, 0]));
         assert!(within_home([0, 0, 0], 46_340, [46_339, 0, 0]));
+    }
+}
+
+#[cfg(test)]
+mod alert_class_tests {
+    use super::{Species, alerts_class};
+
+    /// `HurtByTargetGoal.alertOthers`: a plain zombie calls every subclass of
+    /// `Zombie`; a subclass calls only its own kind.
+    #[test]
+    fn a_zombie_alerts_its_subclasses_but_not_the_other_way_round() {
+        for other in [
+            Species::Zombie,
+            Species::Husk,
+            Species::Drowned,
+            Species::ZombieVillager,
+            Species::Frostbite,
+        ] {
+            assert!(alerts_class(Species::Zombie, other), "{other:?}");
+        }
+        assert!(!alerts_class(Species::Husk, Species::Zombie));
+        assert!(alerts_class(Species::Husk, Species::Husk));
+        assert!(!alerts_class(Species::Zombie, Species::Skeleton));
     }
 }
 

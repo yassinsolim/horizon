@@ -998,6 +998,7 @@ fn golem_floor_ok(name: &str) -> bool {
             | "minecraft:beacon"
             | "minecraft:sea_lantern"
             | "minecraft:frosted_ice"
+            | "minecraft:brittle_ice"
             | "minecraft:tinted_glass"
             | "minecraft:glass"
     ) && !name.ends_with("_stained_glass_pane")
@@ -1016,6 +1017,9 @@ fn golem_attempt<L: super::spawn_rules::SpawnLevel>(
     let dx = random.next_int_bound(17).unwrap_or(8) - 8;
     let dz = random.next_int_bound(17).unwrap_or(8) - 8;
     let (x, z) = (start[0] + dx, start[2] + dz);
+    if !l.within_world_border(x, z) {
+        return None;
+    }
     let name = |y: i32| -> &str { &l.facts().get(l.state(x, y, z)).name };
     let mut y = start[1] + 6;
     let mut above = l.state(x, y, z);
@@ -1579,13 +1583,15 @@ mod tests {
     }
 
     /// A flat world for the golem summon: grass at y 0, air above, so every
-    /// drawn column offers the same feet position at y 1.
+    /// drawn column offers the same feet position at y 1. Columns from
+    /// `border_x` on are outside the world border.
     struct GolemFlat {
         facts: BlockFacts,
         data: crate::mobs::data::MobData,
+        border_x: i32,
     }
     impl GolemFlat {
-        fn new() -> Self {
+        fn new(border_x: i32) -> Self {
             let facts = BlockFacts {
                 states: vec![
                     flat_state("minecraft:air", false),
@@ -1599,10 +1605,17 @@ mod tests {
                 contacts: Default::default(),
             };
             let data = crate::mobs::data::MobData::fallback(&facts);
-            Self { facts, data }
+            Self {
+                facts,
+                data,
+                border_x,
+            }
         }
     }
     impl crate::mobs::spawn_rules::SpawnLevel for GolemFlat {
+        fn within_world_border(&self, x: i32, _: i32) -> bool {
+            x < self.border_x
+        }
         fn state(&self, _: i32, y: i32, _: i32) -> BlockStateId {
             if y == 0 {
                 BlockStateId(1)
@@ -1693,12 +1706,45 @@ mod tests {
         )
     }
 
+    /// `SpawnUtil.trySpawnMob`: a column outside the world border is passed
+    /// over before a golem is made, so it draws no yaw and the next attempt
+    /// follows straight on.
+    #[test]
+    fn a_golem_column_outside_the_border_is_passed_over() {
+        let seed = 42;
+        let mut rng = LegacyRandom::new(seed);
+        let mut column = || {
+            let dx = rng.next_int_bound(17).unwrap() - 8;
+            let dz = rng.next_int_bound(17).unwrap() - 8;
+            [dx, 1, dz]
+        };
+        let border_x = column()[0];
+        let inside = (1..10)
+            .map(|_| column())
+            .find(|c| c[0] < border_x)
+            .expect("a later column inside the border within ten attempts");
+        let (at, created) = summon_on(&GolemFlat::new(border_x), seed, &[]);
+        assert_eq!(at, Some(golem_at(inside)));
+        assert_eq!(created, 1, "no golem is made outside the border");
+    }
+
+    /// `SpawnUtil.Strategy.LEGACY_IRON_GOLEM` refuses brittle ice with the
+    /// other ices.
+    #[test]
+    fn a_golem_does_not_stand_on_brittle_ice() {
+        assert!(!golem_floor_ok("minecraft:brittle_ice"));
+        assert!(golem_floor_ok("minecraft:packed_ice"));
+    }
+
     fn summon_with(seed: i64, blockers: &[Aabb]) -> (Option<Vec3>, usize) {
-        let level = GolemFlat::new();
+        summon_on(&GolemFlat::new(i32::MAX), seed, blockers)
+    }
+
+    fn summon_on(level: &GolemFlat, seed: i64, blockers: &[Aabb]) -> (Option<Vec3>, usize) {
         let created = Cell::new(0);
         let mut rng = LegacyRandom::new(seed);
         let at = summon_golem(
-            &level,
+            level,
             [0, 1, 0],
             blockers,
             1.4,
