@@ -19,7 +19,7 @@ fn purchase_live(p: &Purchase) -> bool {
 }
 
 /// A small label: 24 px, round at 8, 12 px medium; green when `live`, else an outline.
-fn chip(live: bool, label: impl Into<SharedString>) -> Div {
+pub(super) fn chip(live: bool, label: impl Into<SharedString>) -> Div {
     let d = div()
         .flex()
         .flex_none()
@@ -38,9 +38,7 @@ fn chip(live: bool, label: impl Into<SharedString>) -> Div {
             ui::color(0xb8f5cf)
         })
     } else {
-        d.border_1()
-            .border_color(ui::white(0.16))
-            .text_color(ui::white(ink::BODY))
+        d.text_color(ui::white(ink::BODY))
     };
     d.child(label.into())
 }

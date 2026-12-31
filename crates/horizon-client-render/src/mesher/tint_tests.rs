@@ -7,9 +7,12 @@ fn biomes() -> Biomes {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../.local/horizon-client/26.3")
+                .join("../../.local/horizon-client/26.4.1")
         });
-    Biomes::load(&root).unwrap()
+    Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
+        root.to_path_buf(),
+    ))
+    .unwrap()
 }
 
 /// A chunk whose every quart cell holds `biome`.
@@ -26,7 +29,7 @@ fn filled(cx: i32, cz: i32, biome: u16) -> Chunk {
 }
 
 #[test]
-#[ignore = "requires prepared 26.3 resources (HORIZON_MESH_TEST_RESOURCES or .local/horizon-client/26.3)"]
+#[ignore = "daily"]
 fn one_biome_shortcut_blends_like_the_full_square() {
     let biomes = biomes();
     let desert = biomes.id("minecraft:desert");
@@ -78,6 +81,7 @@ fn one_biome_shortcut_blends_like_the_full_square() {
                             BiomeZoom::new(seed),
                             radius,
                             [cx, cz, base_y],
+                            &[],
                         )
                     };
                     let mut fast = new();
@@ -100,8 +104,7 @@ fn one_biome_shortcut_blends_like_the_full_square() {
                                     assert_eq!(
                                         fast.get(resolver, x, y, z),
                                         full.get(resolver, x, y, z),
-                                        "{name} resolver {} r{radius} at {x} {y} {z} of y{base_y}",
-                                        resolver as usize
+                                        "{name} resolver {resolver:?} r{radius} at {x} {y} {z} of y{base_y}"
                                     );
                                 }
                             }
@@ -166,7 +169,11 @@ fn a_polytone_colormap_tints_by_biome_and_keeps_the_biome_colour_where_transpare
         ),
     ]);
     let colormaps = vec![Arc::new(
-        crate::environment::Colormap::load(&root, "mypack:water").unwrap(),
+        crate::environment::Colormap::load(
+            &horizon_assets::resource_source::ResourceSource::directory(root.clone()),
+            "mypack:water",
+        )
+        .unwrap(),
     )];
     for (biome, expected) in [(1, 0xFF_0000), (0, 0x3F_76E4)] {
         let chunks: Vec<Vec<Chunk>> = (0..3)
@@ -174,7 +181,7 @@ fn a_polytone_colormap_tints_by_biome_and_keeps_the_biome_colour_where_transpare
             .collect();
         let region: [[Option<&Chunk>; 3]; 3] =
             std::array::from_fn(|rz| std::array::from_fn(|rx| Some(&chunks[rz][rx])));
-        let mut tints = Tints::new(&region, &biomes, BiomeZoom::new(0), 0, [0, 0, 64]);
+        let mut tints = Tints::new(&region, &biomes, BiomeZoom::new(0), 0, [0, 0, 64], &[]);
         tints.colormaps = &colormaps;
         tints.water_colormap = Some(0);
         assert_eq!(tints.water(3, 4, 5), expected, "biome {biome}");
@@ -213,7 +220,11 @@ fn a_biome_colormap_blends_over_a_biome_edge_as_the_vanilla_water_tint_does() {
                 json.into_bytes(),
             ),
         ]);
-        let map = crate::environment::Colormap::load(&root, "mypack:water").unwrap();
+        let map = crate::environment::Colormap::load(
+            &crate::resource_source::ResourceSource::directory(root.clone()),
+            "mypack:water",
+        )
+        .unwrap();
         std::fs::remove_dir_all(root).unwrap();
         vec![Arc::new(map)]
     };
@@ -233,7 +244,7 @@ fn a_biome_colormap_blends_over_a_biome_edge_as_the_vanilla_water_tint_does() {
     let mut edge_differs = false;
     for radius in [1, 3] {
         let tints = || {
-            let mut t = Tints::new(&region, &biomes, BiomeZoom::new(7), radius, [0, 0, 64]);
+            let mut t = Tints::new(&region, &biomes, BiomeZoom::new(7), radius, [0, 0, 64], &[]);
             t.water_colormap = Some(0);
             t
         };
@@ -274,8 +285,13 @@ fn biome_colors_and_a_grass_block_colormap_replace_their_whole_biome_function() 
             br#"{"targets": ["minecraft:oak_leaves"], "colormap": "mypack:leaves"}"#.to_vec(),
         ),
     ]);
-    let modifiers = crate::environment::polytone_colormap_modifiers(&root);
-    let functions = biome_functions(&root, &modifiers);
+    let modifiers = crate::environment::polytone_colormap_modifiers(
+        &horizon_assets::resource_source::ResourceSource::directory(root.clone()),
+    );
+    let functions = biome_functions(
+        &horizon_assets::resource_source::ResourceSource::directory(root.clone()),
+        &modifiers,
+    );
     let tints: Vec<_> = functions.iter().map(|(t, _)| *t).collect();
     assert_eq!(tints.len(), 2);
     assert!(tints[0] == [Tint::Foliage] && tints[1] == [Tint::Water]);
@@ -285,7 +301,7 @@ fn biome_colors_and_a_grass_block_colormap_replace_their_whole_biome_function() 
         .collect();
     let region: [[Option<&Chunk>; 3]; 3] =
         std::array::from_fn(|rz| std::array::from_fn(|rx| Some(&chunks[rz][rx])));
-    let mut tints = Tints::new(&region, &biomes, BiomeZoom::new(0), 0, [0, 0, 64]);
+    let mut tints = Tints::new(&region, &biomes, BiomeZoom::new(0), 0, [0, 0, 64], &[]);
     tints.colormaps = &colormaps;
     tints.water_colormap = Some(1);
     assert_eq!(tints.water(3, 4, 5), 0x00_FF00);
@@ -312,7 +328,13 @@ fn only_a_colormap_that_ignores_the_height_is_shared_up_a_column() {
             br#"{"y_axis": "y_level"}"#.to_vec(),
         ),
     ]);
-    let load = |id| crate::environment::Colormap::load(&root, id).unwrap();
+    let load = |id| {
+        crate::environment::Colormap::load(
+            &horizon_assets::resource_source::ResourceSource::directory(root.clone()),
+            id,
+        )
+        .unwrap()
+    };
     assert!(load("mypack:flat").column);
     assert!(!load("mypack:tall").column);
     std::fs::remove_dir_all(root).unwrap();
@@ -340,7 +362,11 @@ fn colormap_tint_cost() {
         ),
     ]);
     let colormaps = vec![Arc::new(
-        crate::environment::Colormap::load(&root, "mypack:grass").unwrap(),
+        crate::environment::Colormap::load(
+            &horizon_assets::resource_source::ResourceSource::directory(root.clone()),
+            "mypack:grass",
+        )
+        .unwrap(),
     )];
     let chunks: Vec<Vec<Chunk>> = (0..3)
         .map(|rz| (0..3).map(|rx| filled(rx - 1, rz - 1, 0)).collect())
@@ -351,7 +377,7 @@ fn colormap_tint_cost() {
     let start = std::time::Instant::now();
     let mut check = 0u64;
     for _ in 0..rounds {
-        let mut tints = Tints::new(&region, &biomes, BiomeZoom::new(0), RADIUS, [0, 0, 64]);
+        let mut tints = Tints::new(&region, &biomes, BiomeZoom::new(0), RADIUS, [0, 0, 64], &[]);
         tints.colormaps = &colormaps;
         for y in 0..LAYERS {
             for z in 0..16 {
@@ -364,4 +390,42 @@ fn colormap_tint_cost() {
     let per = start.elapsed() / rounds;
     println!("{LAYERS} layers of 256 blended colormap tints: {per:?} (checksum {check})");
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A 26.4 server's columns hold a biome per block, zoomed by the server: tints read each block's
+/// own, across column edges too, and no zoom moves them.
+#[test]
+fn block_biomes_are_read_as_they_are() {
+    use horizon_core::paletted::PalettedContainer;
+    let column = |cx: i32, cz: i32, biome: u32| {
+        let mut chunk = Chunk::empty(cx, cz);
+        for section in &mut chunk.sections {
+            std::sync::Arc::make_mut(section).biomes =
+                PalettedContainer::new(crate::chunk::BLOCK_BIOME_STRATEGY, biome);
+        }
+        chunk
+    };
+    let (cx, cz) = (3, -2);
+    let mut centre = column(cx, cz, 4);
+    // One block of biome 6 at the centre column's (15, 70, 0), and one of 8 in the east column's
+    // (0, 70, 0): the zoom would have taken either from a neighbouring cell.
+    let at = |x: usize, y: i32, z: usize| ((y.rem_euclid(16) as usize) << 8) | z << 4 | x;
+    let section = std::sync::Arc::make_mut(&mut centre.sections[((70 + 64) >> 4) as usize]);
+    section.biomes.set(at(15, 70, 0), 6);
+    let mut east = column(cx + 1, cz, 4);
+    let section = std::sync::Arc::make_mut(&mut east.sections[((70 + 64) >> 4) as usize]);
+    section.biomes.set(at(0, 70, 0), 8);
+    let mut region: [[Option<&Chunk>; 3]; 3] = [[None; 3]; 3];
+    region[1][1] = Some(&centre);
+    region[1][2] = Some(&east);
+    let zoom = BiomeZoom::new(1234);
+    let origin = [cx, cz, 64];
+    let biome = |x, y, z| Tints::biome_id(&zoom, true, &region, 1, origin, [x, y, z]);
+    assert_eq!(biome(15, 6, 0), 6);
+    assert_eq!(biome(14, 6, 0), 4);
+    assert_eq!(biome(15, 7, 0), 4);
+    assert_eq!(biome(16, 6, 0), 8);
+    assert_eq!(biome(17, 6, 0), 4);
+    // A column not loaded reads as plains.
+    assert_eq!(biome(-1, 6, 0), 1);
 }

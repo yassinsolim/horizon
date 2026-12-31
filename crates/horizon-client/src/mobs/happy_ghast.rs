@@ -15,7 +15,8 @@ use horizon_core::{
 };
 
 // Happy ghast state: `head` the harness, `scratch[0]` 1 once set up as a
-// baby and 2 as an adult, `ai.home` the restriction, `counter`
+// baby, 2 as an adult and 3 awaiting the grown-up brain callback,
+// `ai.home` the restriction, `counter`
 // the end tick of the follow-an-adult range pick.
 // `scratch[1]` is `leashHolderTime` on the server and `IS_LEASH_HOLDER` (1 or 0) on a client.
 /// `HappyGhast.notifyLeashHolder` for a leashed mob that supports a quad lead.
@@ -45,14 +46,31 @@ pub fn travel_speed(m: &Mob) -> f32 {
 }
 
 pub fn register(m: &mut Mob) {
-    setup(m, m.is_baby());
+    // No world at construction, and no ghastling to grow out of yet: the
+    // age crossing — the only grown_up — happens where the world is.
+    setup(m, m.is_baby(), None);
 }
 /// `adultGhastSetup` and `babyGhastSetup`: the ghastling flies with a
 /// `FlyingMoveControl` and has no goals (its brain drives it); the adult
 /// floats with `GhastMoveControl` and three goals, its brain stopped.
-fn setup(m: &mut Mob, baby: bool) {
+fn setup(m: &mut Mob, baby: bool, w: Option<&MobWorld<'_>>) {
     let was = m.extra.scratch[0];
-    m.extra.scratch[0] = if baby { 1 } else { 2 };
+    // Feeding crosses the age boundary without a world. Clear vanilla state
+    // immediately, but leave setup pending until behavior stop callbacks can run.
+    let pending = matches!(was, 1 | 3) && !baby && w.is_none();
+    m.extra.scratch[0] = if baby {
+        1
+    } else if pending {
+        3
+    } else {
+        2
+    };
+    if pending {
+        if let Some(b) = m.extra.animal_brain.as_deref_mut() {
+            b.mem = super::animal_brain::Memories::default();
+        }
+        m.nav_stop();
+    }
     m.ai.goals.clear();
     m.ai.nav.stop();
     // A new move and look control (nothing wanted) and navigation.
@@ -78,8 +96,10 @@ fn setup(m: &mut Mob, baby: bool) {
         m.set_required_path_length(48.0);
         return;
     }
-    if was == 1 {
-        super::animal_brain::grown_up(m);
+    if matches!(was, 1 | 3)
+        && let Some(w) = w
+    {
+        super::animal_brain::grown_up(m, w);
     }
     m.ai.mov.kind = MoveKind::Custom;
     m.ai.nav.kind = NavKind::Ground;
@@ -89,8 +109,8 @@ fn setup(m: &mut Mob, baby: bool) {
     g.add(4, GhastTempt::default());
     g.add(5, FloatAround { blocks: 16 });
 }
-fn wearing_harness(m: &Mob) -> bool {
-    m.extra.body.is_some()
+pub fn wearing_harness(m: &Mob) -> bool {
+    m.extra.body_id().is_some()
 }
 /// `getControllingPassenger`: a player on a harnessed adult.
 pub fn controlled(m: &Mob) -> bool {
@@ -102,7 +122,7 @@ pub fn harnessed_adult(m: &Mob) -> bool {
 }
 /// `getHappyGhastRestrictionRadius`.
 fn restriction_radius(m: &Mob) -> i32 {
-    if !m.is_baby() && m.extra.body.is_none() {
+    if !m.is_baby() && m.extra.body_id().is_none() {
         64
     } else {
         32
@@ -321,22 +341,37 @@ pub fn still_tick(m: &mut Mob, w: &MobWorld) {
         m.extra.counter = 10;
     }
 }
-/// `scanPlayerAboveGhast`: a player (not one riding a happy ghast) within
-/// a block around the top, up to half the ghast's height above it.
+/// `scanPlayerAboveGhast`: of every player of the level (`level().players()`),
+/// one not spectating whose root vehicle (they themselves when they ride
+/// nothing) is no happy ghast and stands within a block around the top, up to
+/// half the ghast's height above it.
 pub fn player_above(m: &Mob, w: &MobWorld) -> bool {
-    let Some(p) = w.player.as_ref().filter(|p| !p.spectator) else {
-        return false;
-    };
-    if m.rider.is_some() {
-        return false;
-    }
     let b = m.bounds();
     let (lo, hi) = (b.min_position(), b.max_position());
     let area = Aabb::new(
         Vec3::new(lo.x - 1.0, hi.y - f64::from(1.0e-5_f32), lo.z - 1.0),
         Vec3::new(hi.x + 1.0, hi.y + (hi.y - lo.y) / 2.0, hi.z + 1.0),
     );
-    area.contains(p.position)
+    w.level_players().any(|(_, p)| {
+        if p.spectator {
+            return false;
+        }
+        // `getRootVehicle`: up the chain of vehicles the mobs see.
+        let mut root = (p.position, false);
+        let mut up = p.riding_vehicle;
+        while let Some(id) = up {
+            if id == m.id {
+                root = (m.position, true);
+                break;
+            }
+            let Some(s) = w.seen(id) else {
+                break;
+            };
+            root = (s.position, s.species == super::Species::HappyGhast);
+            up = s.vehicle;
+        }
+        !root.1 && area.contains(root.0)
+    })
 }
 /// `HappyGhastFloatGoal`: a `FloatGoal` off a still timeout.
 #[derive(Clone, Debug)]
@@ -369,12 +404,31 @@ impl Goal for HappyGhastFloat {
 #[derive(Clone, Debug, Default)]
 struct GhastTempt {
     calm_down: i32,
+    /// `TemptGoal.player`.
+    player: Option<super::PlayerKey>,
 }
 impl GhastTempt {
     fn wants(m: &Mob, item: &Option<std::sync::Arc<str>>) -> bool {
         let Some(i) = item else { return false };
         let harness = !wearing_harness(m) && !m.is_baby() && i.ends_with("_harness");
         harness || m.kind.food.iter().any(|f| f.as_str() == &**i)
+    }
+    /// The tempt conditions for the tick's player.
+    fn tempted_by(m: &Mob, w: &MobWorld) -> bool {
+        let Some(p) = w.selected_player() else {
+            return false;
+        };
+        // getNearestPlayer(TargetingConditions.forNonCombat()
+        // .ignoreLineOfSight().range(TEMPT_RANGE 16)): creative players too.
+        // The selector (the held items) comes before the range in
+        // `TargetingConditions.test`, and the range asks the visibility.
+        if !p.alive || p.spectator || !(Self::wants(m, &p.main_hand) || Self::wants(m, &p.off_hand))
+        {
+            return false;
+        }
+        let visibility = w.player_visibility(p, m.id, p.visibility_percent(m.species()));
+        let range = (16.0_f64 * visibility).max(2.0);
+        m.distance_sqr(p.position) <= range * range
     }
 }
 impl Goal for GhastTempt {
@@ -390,23 +444,21 @@ impl Goal for GhastTempt {
             self.calm_down -= 1;
             return false;
         }
-        let Some(p) = &cx.w.player else { return false };
-        // getNearestPlayer(TargetingConditions.forNonCombat()
-        // .ignoreLineOfSight().range(TEMPT_RANGE 16)): creative players too.
-        let range =
-            (16.0_f64 * p.visibility_percent(Some(m.kind.id.as_str()), cx.w.items)).max(2.0);
-        p.alive
-            && !p.spectator
-            && (Self::wants(m, &p.main_hand) || Self::wants(m, &p.off_hand))
-            && m.distance_sqr(p.position) <= range * range
+        // The nearest of every player of the level that tempts it.
+        let at = m.position;
+        self.player = cx.w.nearest_player(m, at, |m, w| Self::tempted_by(m, w));
+        self.player.is_some()
     }
     fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
         // stopNavigation: setWait; calmDown = reducedTickDelay(100).
         m.ai.mov.operation = Operation::Wait;
         self.calm_down = super::goals::reduced(100);
+        self.player = None;
     }
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
-        let Some(p) = cx.w.player.clone() else { return };
+        let Some(p) = self.player.and_then(|key| cx.w.player_view(key)).cloned() else {
+            return;
+        };
         m.look_at(p.eye);
         // stopDistance 7.
         if m.distance_sqr(p.position) < 49.0 {
@@ -542,41 +594,42 @@ pub fn ridden(m: &mut Mob) {
     m.ai.mov.operation = Operation::Wait;
 }
 /// The adult or ghastling setup for its age (`ageBoundaryReached`).
-pub fn ensure_setup(m: &mut Mob) {
+pub fn ensure_setup(m: &mut Mob, w: Option<&MobWorld<'_>>) {
     let baby = m.is_baby();
     if m.extra.scratch[0] != if baby { 1 } else { 2 } {
-        setup(m, baby);
+        setup(m, baby, w);
+    }
+}
+/// `HappyGhast.checkRestriction`: a free ghast with nobody on it takes the block it is in as its
+/// home when it has none, when the old one is `radius + 16` blocks away or more (a teleport can
+/// put it any distance away), or when its radius changed.
+fn check_restriction(m: &mut Mob) {
+    if m.extra.leash.is_some() || super::equine::is_vehicle(m) {
+        return;
+    }
+    let radius = restriction_radius(m);
+    let here = [
+        m.position.x.floor() as i32,
+        m.position.y.floor() as i32,
+        m.position.z.floor() as i32,
+    ];
+    let stays = m
+        .ai
+        .home
+        .is_some_and(|(home, r)| radius == r && super::goals::within_home(home, radius + 16, here));
+    if !stays {
+        m.ai.home = Some((here, radius));
     }
 }
 /// `HappyGhast.aiStep`, `tick` and `checkRestriction`: the adult/baby
 /// setup at the age boundary, the home, face-the-motion and slow healing.
 pub fn ai_step(m: &mut Mob, w: &MobWorld) {
-    ensure_setup(m);
+    ensure_setup(m, Some(w));
     // HappyGhast.tick: `leashHolderTime` runs down (the synced flag follows it).
     if m.extra.scratch[1] > 0 {
         m.extra.scratch[1] -= 1;
     }
-    // checkRestriction.
-    if m.extra.leash.is_none() && m.rider.is_none() {
-        let radius = restriction_radius(m);
-        let here = [
-            m.position.x.floor() as i32,
-            m.position.y.floor() as i32,
-            m.position.z.floor() as i32,
-        ];
-        // !hasHome || !home.closerThan(blockPosition, radius + 16) || radius changed
-        let stale = match m.ai.home {
-            Some((h, r)) => {
-                (h[0] - here[0]).pow(2) + (h[1] - here[1]).pow(2) + (h[2] - here[2]).pow(2)
-                    >= (radius + 16).pow(2)
-                    || radius != r
-            }
-            None => true,
-        };
-        if stale {
-            m.ai.home = Some((here, radius));
-        }
-    }
+    check_restriction(m);
     // continuousHeal: a point every 30 seconds, every second in the clouds
     // (`isInClouds`) or in rain or snow (`Level.precipitationAt`).
     if m.alive() && m.death_time == 0 && m.health < m.attrs.max_health {
@@ -589,7 +642,7 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld) {
             || w.precipitation_at(x, y, z).is_some();
         let interval = if wet { 20 } else { 600 };
         if m.age.is_multiple_of(interval) {
-            m.heal(1.0);
+            m.heal(w.loop_context, 1.0);
         }
     }
     still_tick(m, w);
@@ -621,7 +674,7 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
     #[allow(clippy::approx_constant)]
     if p.has("goggles") {
         let g = p.get("goggles");
-        if m.rider.is_some() {
+        if super::equine::is_vehicle(m) {
             g[3] = 0.0;
             g[1] = 14.0;
         } else {
@@ -638,20 +691,72 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
     super::nether::ghast_anim(s, p);
 }
 /// Texture of the harness layer for the worn item.
-pub fn harness_texture(item: &str) -> Option<String> {
+pub fn harness_texture(item: &str) -> Option<std::borrow::Cow<'static, str>> {
     let name = item.strip_prefix("minecraft:")?;
-    name.ends_with("_harness")
-        .then(|| format!("entity/equipment/happy_ghast_body/{name}"))
+    if !name.ends_with("_harness") {
+        return None;
+    }
+    Some(match name {
+        "white_harness" => {
+            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/white_harness")
+        }
+        "orange_harness" => {
+            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/orange_harness")
+        }
+        "magenta_harness" => {
+            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/magenta_harness")
+        }
+        "light_blue_harness" => {
+            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/light_blue_harness")
+        }
+        "yellow_harness" => {
+            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/yellow_harness")
+        }
+        "lime_harness" => {
+            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/lime_harness")
+        }
+        "pink_harness" => {
+            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/pink_harness")
+        }
+        "gray_harness" => {
+            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/gray_harness")
+        }
+        "light_gray_harness" => {
+            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/light_gray_harness")
+        }
+        "cyan_harness" => {
+            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/cyan_harness")
+        }
+        "purple_harness" => {
+            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/purple_harness")
+        }
+        "blue_harness" => {
+            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/blue_harness")
+        }
+        "brown_harness" => {
+            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/brown_harness")
+        }
+        "green_harness" => {
+            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/green_harness")
+        }
+        "red_harness" => {
+            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/red_harness")
+        }
+        "black_harness" => {
+            std::borrow::Cow::Borrowed("entity/equipment/happy_ghast_body/black_harness")
+        }
+        other => std::borrow::Cow::Owned(format!("entity/equipment/happy_ghast_body/{other}")),
+    })
 }
-/// Events for the player getting on or off.
-pub fn goggles(down: bool, m: &Mob) -> MobEvent {
-    MobEvent::Sound(
+/// `HappyGhast.addPassenger` / `removePassenger`: `playSound(HARNESS_GOGGLES_DOWN/UP)`
+/// for the player getting on or off, nothing for a silent ghast.
+pub fn goggles(down: bool, m: &Mob) -> Option<MobEvent> {
+    m.play_sound(
         if down {
             "entity.happy_ghast.harness_goggles_down"
         } else {
             "entity.happy_ghast.harness_goggles_up"
         },
-        m.center(),
         1.0,
         1.0,
     )
@@ -659,6 +764,81 @@ pub fn goggles(down: bool, m: &Mob) -> MobEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ghast(position: Vec3) -> Mob {
+        let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
+        kind.species = crate::mobs::Species::HappyGhast;
+        Mob::new(1, std::sync::Arc::new(kind), position, 0.0)
+    }
+
+    /// `BlockPos.closerThan` squares doubles: a home stays below 80 blocks (64 + 16) and goes
+    /// from there on, however far the ghast was teleported.
+    #[test]
+    fn a_happy_ghast_moves_its_home_when_it_is_far_from_it() {
+        for (x, home) in [
+            (79, 0),
+            (80, 80),
+            // 50,000² is past `i32::MAX`, and 65,536² is 2³².
+            (50_000, 50_000),
+            (65_536, 65_536),
+            (-29_999_000, -29_999_000),
+        ] {
+            let mut m = ghast(Vec3::new(f64::from(x) + 0.5, 100.0, 0.5));
+            m.ai.home = Some(([0, 100, 0], 64));
+            check_restriction(&mut m);
+            assert_eq!(m.ai.home, Some(([home, 100, 0], 64)), "{x} blocks away");
+        }
+    }
+
+    /// `Entity.isVehicle` counts any passenger, a mob too.
+    #[test]
+    fn a_happy_ghast_carrying_a_mob_keeps_its_home() {
+        let mut m = ghast(Vec3::new(200.5, 100.0, 0.5));
+        m.ai.home = Some(([0, 100, 0], 64));
+        m.extra.rider = Some(7);
+        check_restriction(&mut m);
+        assert_eq!(m.ai.home, Some(([0, 100, 0], 64)));
+        m.extra.rider = None;
+        check_restriction(&mut m);
+        assert_eq!(m.ai.home, Some(([200, 100, 0], 64)));
+    }
+
+    /// `isRidden = entity.isVehicle()` in `HappyGhastRenderer` and `StriderRenderer`: a mob
+    /// aboard puts the goggles down and keeps the strider's body level.
+    #[test]
+    fn a_mob_passenger_poses_its_mount_as_ridden() {
+        let posed = |species, part: &str, rider| {
+            let model = crate::mobs::Part {
+                name: part.into(),
+                pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                polygons: Vec::new(),
+                children: Vec::new(),
+            };
+            let mut m = ghast(Vec3::new(0.5, 100.0, 0.5));
+            std::sync::Arc::make_mut(&mut m.kind).species = species;
+            m.extra.rider = rider;
+            m.head_pitch = 30.0;
+            let state = crate::mobs::anim::state(&m, 1.0);
+            let state = State {
+                x_rot: 30.0,
+                ..state
+            };
+            let mut p = Poses::new(&model);
+            if species == crate::mobs::Species::Strider {
+                crate::mobs::body_anim::anim(&m, &state, &mut p, &Default::default());
+            } else {
+                anim(&m, &state, &mut p);
+            }
+            let g = p.get(part);
+            (g[1], g[3])
+        };
+        let goggles = |rider| posed(crate::mobs::Species::HappyGhast, "goggles", rider);
+        assert_eq!(goggles(None).0, 9.0);
+        assert_eq!(goggles(Some(7)), (14.0, 0.0));
+        let body = |rider| posed(crate::mobs::Species::Strider, "body", rider).1;
+        assert_eq!(body(None), 30.0_f32.to_radians());
+        assert_eq!(body(Some(7)), 0.0);
+    }
 
     #[test]
     fn player_collision_matches_vanilla_top_and_still_timeout_rules() {
@@ -743,7 +923,7 @@ mod tests {
         assert_eq!(m.extra.scratch[0], 2, "an adult's setup at construction");
         assert!(m.ai.goals.has("HappyGhastFloatGoal"));
 
-        crate::mobs::finalize::set_age(&mut m, -24000);
+        crate::mobs::finalize::set_age(&mut m, -24000, None);
 
         assert!(m.is_baby());
         assert_eq!(m.extra.scratch[0], 1, "babyGhastSetup ran");
@@ -755,6 +935,23 @@ mod tests {
         );
         assert_eq!(m.ai.nav.kind, crate::mobs::nav::NavKind::Flying);
         assert!(m.ai.nav.can_float);
+        crate::mobs::animal_brain::init(&mut m, 0);
+        crate::mobs::mod_behaviors::set_walk_target(&mut m, [5, 65, 5], 1.0, 0);
+        assert!(
+            crate::mobs::animal_brain::mem_ref(&m)
+                .unwrap()
+                .walk_target
+                .present()
+        );
+        crate::mobs::ai::age_up(&mut m, 1200, true);
+        assert!(!m.is_baby());
+        assert!(
+            !crate::mobs::animal_brain::mem_ref(&m)
+                .unwrap()
+                .walk_target
+                .present(),
+            "adultGhastSetup must clear brain memories even on feeding"
+        );
     }
 }
 
@@ -767,6 +964,7 @@ mod still_float_tests {
     /// the still-timeout guard is re-checked on a running float goal too: a
     /// ghast a player stands on stops floating instead of hopping in water.
     #[test]
+    #[ignore = "daily"]
     fn a_happy_ghast_on_a_still_timeout_stops_floating() {
         let mut t = (*crate::mobs::sensor_scan_tests::kind()).clone();
         t.species = Species::HappyGhast;
@@ -779,11 +977,11 @@ mod still_float_tests {
         m.fluids.water = 1.0;
         let mut stopped = None;
         let ran = with_test_world(&[], |w, _| {
-            let mut lr = crate::mobs::world::level_random(0);
+            let mut fixture = crate::health::TestLevel::new(0);
             let mut events = Vec::new();
             let mut cx = Cx {
                 w,
-                lr: &mut lr,
+                level: &mut fixture.level(),
                 events: &mut events,
             };
             let mut goals = std::mem::take(&mut m.ai.goals);
@@ -843,6 +1041,7 @@ mod cloud_heal_tests {
     /// `Entity.isInClouds` is half of `isFastHealing`: a hurt ghast whose box
     /// reaches the cloud band heals on tick 20, one just below it on tick 600.
     #[test]
+    #[ignore = "daily"]
     fn a_happy_ghast_in_the_clouds_heals_every_second() {
         let dim = cloudy(0.8);
         let mut seen = None;
@@ -872,6 +1071,7 @@ mod cloud_heal_tests {
     /// the bottom is in (`getY() + getBbHeight() < cloudBottom` is false), and
     /// so are feet exactly at the top (`getY() <= cloudTop`), but not above it.
     #[test]
+    #[ignore = "daily"]
     fn the_cloud_band_is_the_four_blocks_over_its_bottom() {
         let dim = cloudy(0.8);
         let mut seen = None;
@@ -902,6 +1102,7 @@ mod cloud_heal_tests {
     /// A dimension whose `visual/cloud_color` is transparent has no clouds to
     /// stand in (the Nether and the End), so the slow interval stays.
     #[test]
+    #[ignore = "daily"]
     fn a_dimension_without_clouds_never_counts_as_in_them() {
         let dim = cloudy(0.0);
         let mut seen = None;
@@ -924,7 +1125,9 @@ mod cloud_heal_tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
             .join(horizon_core::VANILLA_VERSION);
-        let Ok(biomes) = crate::biome::Biomes::load(&root) else {
+        let Ok(biomes) = crate::biome::Biomes::load(
+            &horizon_assets::resource_source::ResourceRoot::directory(root),
+        ) else {
             return;
         };
         let plains = biomes.id("minecraft:plains");

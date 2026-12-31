@@ -149,9 +149,18 @@ impl StudioUi {
     pub fn read_metadata(path: &Path) -> Option<RecordingMetadata> {
         let file = File::open(path).ok()?;
         let mut archive = zip::ZipArchive::new(file).ok()?;
-        let mut meta_file = archive.by_name("metaData.json").ok()?;
+        let meta_file = archive.by_name("metaData.json").ok()?;
+        // A real metadata file is a few hundred bytes: read one byte past the cap and treat an
+        // entry over it as unreadable instead of loading it whole.
+        const MAX_METADATA_BYTES: u64 = 1024 * 1024;
         let mut meta_bytes = Vec::new();
-        meta_file.read_to_end(&mut meta_bytes).ok()?;
+        meta_file
+            .take(MAX_METADATA_BYTES + 1)
+            .read_to_end(&mut meta_bytes)
+            .ok()?;
+        if meta_bytes.len() as u64 > MAX_METADATA_BYTES {
+            return None;
+        }
         serde_json::from_slice(&meta_bytes).ok()
     }
 
@@ -227,22 +236,14 @@ impl StudioUi {
     }
 
     /// Draw the Studio Browser screen.
-    pub fn draw(
-        &mut self,
+    pub(crate) fn draw_background(
+        &self,
         batch: &mut HudBatch,
         atlas: &HudAtlas,
-        cursor: (f32, f32),
         in_world: bool,
-    ) {
+    ) -> [f32; 4] {
         let (w, h) = (batch.width, batch.height);
         ui::menu_background(batch, atlas, 0.0, 0.0, w, h, in_world);
-
-        // Header Title: centered at top
-        style::title(batch, atlas, &Text::tr("horizon.pages.studio", &[]));
-
-        // Subtitle strip: centered info text
-        let subtitle = Text::tr("horizon.studio.saved_recordings", &[]);
-        ui::centered_text(batch, atlas, &subtitle, 0.0, 26.0, w, style::GREY);
 
         // Main content area layout
         let panel_w = (w - 40.0).clamp(280.0, 440.0);
@@ -252,6 +253,22 @@ impl StudioUi {
 
         // Glass panel backdrop for recordings list
         style::panel(batch, atlas, [panel_x, panel_y, panel_w, panel_h]);
+        [panel_x, panel_y, panel_w, panel_h]
+    }
+    pub(crate) fn draw_contents(
+        &mut self,
+        batch: &mut HudBatch,
+        atlas: &HudAtlas,
+        cursor: (f32, f32),
+        [panel_x, panel_y, panel_w, panel_h]: [f32; 4],
+    ) {
+        let (w, h) = (batch.width, batch.height);
+        // Header Title: centered at top
+        style::title(batch, atlas, &Text::tr("horizon.pages.studio", &[]));
+
+        // Subtitle strip: centered info text
+        let subtitle = Text::tr("horizon.studio.saved_recordings", &[]);
+        ui::centered_text(batch, atlas, &subtitle, 0.0, 26.0, w, style::GREY);
 
         if self.recordings.is_empty() {
             // Empty state
@@ -375,14 +392,14 @@ impl StudioUi {
         let f_hover = ui::hovered(cursor, f_btn[0], f_btn[1], f_btn[2], f_btn[3]);
         let label = Text::tr("horizon.studio.open_folder", &[]);
         crate::widgets::record(&label.plain(), f_btn, true);
-        style::button(batch, atlas, f_btn, &label, (f_hover, true, false));
+        style::button(batch, atlas, f_btn, &label, (f_hover, true));
 
         // Button 2: Refresh (Center-Left)
         let r_btn = [panel_x + 136.0, btn_y, 65.0, btn_h];
         let r_hover = ui::hovered(cursor, r_btn[0], r_btn[1], r_btn[2], r_btn[3]);
         let label = Text::tr("horizon.studio.refresh", &[]);
         crate::widgets::record(&label.plain(), r_btn, true);
-        style::button(batch, atlas, r_btn, &label, (r_hover, true, false));
+        style::button(batch, atlas, r_btn, &label, (r_hover, true));
 
         // Button 3: Open the selected recording for playback.
         let e_btn = [panel_x + panel_w - 180.0, btn_y, 110.0, btn_h];
@@ -392,7 +409,7 @@ impl StudioUi {
             atlas,
             e_btn,
             &Text::tr("horizon.studio.open_replay", &[]),
-            (e_hover, true, false),
+            (e_hover, true),
         );
 
         // Button 3: Done / Back (Right)
@@ -400,7 +417,7 @@ impl StudioUi {
         let d_hover = ui::hovered(cursor, d_btn[0], d_btn[1], d_btn[2], d_btn[3]);
         let label = Text::tr("gui.done", &[]);
         crate::widgets::record(&label.plain(), d_btn, true);
-        style::button(batch, atlas, d_btn, &label, (d_hover, true, false));
+        style::button(batch, atlas, d_btn, &label, (d_hover, true));
         crate::widgets::declare_action(crate::widgets::Action::Done, d_btn, true);
     }
 

@@ -1,7 +1,7 @@
 //! Biome weather queries for a live level: `ServerLevel.tickPrecipitation`'s
 //! inputs (`Biome.shouldFreeze`, `shouldSnow`, `getPrecipitationAt`) and
 //! `Level.isRainingAt`, from the biome temperatures of the worldgen bundle.
-use super::{Behaviours, LevelAccess, Precipitation, PrecipitationKind, vanilla_sea_level};
+use super::{Behaviours, LevelAccess, Precipitation, PrecipitationKind};
 use crate::{
     fluid::FluidKind,
     worldgen::biome_temperature::{BiomeTemperatureSettings, Precipitation as BiomePrecipitation},
@@ -9,7 +9,7 @@ use crate::{
 use horizon_core::{geometry::Direction, position::BlockPos};
 
 fn sea_level<L: LevelAccess + ?Sized>(level: &L) -> i32 {
-    vanilla_sea_level(level.level_key())
+    level.sea_level()
 }
 
 impl Behaviours {
@@ -28,21 +28,19 @@ impl Behaviours {
         pos: BlockPos,
         sea: i32,
     ) -> BiomePrecipitation {
-        if !settings.has_precipitation {
-            BiomePrecipitation::None
-        } else if settings.height_adjusted(pos, sea) < 0.15 {
-            BiomePrecipitation::Snow
-        } else {
-            BiomePrecipitation::Rain
-        }
+        settings.precipitation_at(pos, sea)
     }
-    /// `getHeightmapPos(MOTION_BLOCKING, pos)`, scanning down from the
-    /// world surface (air neither blocks motion nor holds a fluid).
+    /// `getHeightmapPos(MOTION_BLOCKING, pos)`: the sea level + 1 outside
+    /// -30000000 <= x, z < 30000000 (`Level.getHeight`), else scanning down
+    /// from the world surface (air neither blocks motion nor holds a fluid).
     pub fn motion_blocking_top<L: LevelAccess + ?Sized>(
         &self,
         level: &L,
         pos: BlockPos,
     ) -> BlockPos {
+        if !(pos.x >= -30000000 && pos.z >= -30000000 && pos.x < 30000000 && pos.z < 30000000) {
+            return BlockPos::new(pos.x, sea_level(level).wrapping_add(1), pos.z);
+        }
         let blocks = self.tag("minecraft:blocks_motion_in_heightmap");
         let top = level.world_surface(pos.x, pos.z).min(level.max_y());
         for y in (level.min_y()..top).rev() {

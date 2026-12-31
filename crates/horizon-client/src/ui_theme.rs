@@ -1,6 +1,7 @@
-//! The design system's widgets drawn in the game: palette, type scale, radii,
-//! control sizes and fonts from `menu_style`, given at startup (in the official
-//! game `crates/horizon-theme`, `docs/design-system.md`). Every menu is vanilla's (`ui`); what is left
+//! The overlays' widgets drawn in the game: palette, type scale, radii, control
+//! sizes and fonts from `menu_style` (in the official game its `NEUTRAL`:
+//! vanilla's greys, the resource pack's font, and the bundled faces only where no
+//! pack has a font yet). Every menu is vanilla's (`ui`); what is left
 //! here draws Horizon's own overlays that vanilla has no screen for: the
 //! on-screen keyboard a controller types with (`osk`), plus the
 //! `horizon.txt` preferences.
@@ -133,10 +134,15 @@ struct Fonts {
     faces: [FontRef<'static>; 4],
 }
 impl Fonts {
-    /// The faces given in `menu_style`; none given, none (unit tests take the design system's).
-    fn load() -> Option<Self> {
-        let given = horizon_client_render::menu_style::get()
+    /// The faces given in `menu_style`. With none, the pack's font draws; where `atlas` has no
+    /// pack font (the boot screen, the missing-resources window), the bundled faces. Unit tests
+    /// take the design system's.
+    fn load(atlas: &HudAtlas) -> Option<Self> {
+        use horizon_client_render::menu_style;
+        let no_pack_font = || !atlas.font.has_default();
+        let given = menu_style::get()
             .fonts
+            .or_else(|| menu_style::bundled_fonts().filter(|_| no_pack_font()))
             .or(TEST_FONTS)?;
         let f = |b: &'static [u8]| FontRef::try_from_slice(b).expect("given font");
         Some(Self {
@@ -188,7 +194,7 @@ struct Cached {
 }
 /// Glyphs and corner masks rasterized into the atlas region `horizon/ui-text`.
 struct Cache {
-    /// None: no fonts were given, and text draws nothing.
+    /// None: no fonts were given, and text comes from the pack's font (`pack_layout`).
     fonts: Option<Fonts>,
     entries: HashMap<Key, Cached>,
     shelf: (u32, u32, u32),
@@ -208,7 +214,7 @@ fn with_cache<R>(atlas: &HudAtlas, f: impl FnOnce(&mut Cache) -> R) -> R {
         let mut c = c.borrow_mut();
         let id = atlas as *const HudAtlas as usize;
         let cache = c.get_or_insert_with(|| Cache {
-            fonts: Fonts::load(),
+            fonts: Fonts::load(atlas),
             entries: HashMap::new(),
             shelf: (0, 0, 0),
             pending: Vec::new(),
@@ -216,6 +222,7 @@ fn with_cache<R>(atlas: &HudAtlas, f: impl FnOnce(&mut Cache) -> R) -> R {
         });
         if cache.atlas != id {
             cache.atlas = id;
+            cache.fonts = Fonts::load(atlas);
             cache.entries.clear();
             cache.shelf = (0, 0, 0);
             cache.pending.clear();
@@ -372,6 +379,51 @@ pub struct Ui<'a> {
     pub density: f32,
     scale: f32,
 }
+/// Vanilla's line: the baseline sits this many font pixels below its top, and the line is
+/// [`PACK_LINE`] tall.
+const PACK_ASCENT: f32 = 7.0;
+const PACK_LINE: f32 = 9.0;
+/// A design-system size `px` sets a line about this much taller than itself.
+const PACK_LINE_PER_PX: f32 = 1.2;
+/// How many quarter pixels [`Ui::fit`] steps a proportional shrink down at most, for a size
+/// that rounded up.
+const FIT_STEPS: usize = 8;
+/// The whole-pixel scale the pack's font is drawn at for text of `px` physical pixels: the
+/// nearest to the line it would have in the design system's fonts.
+fn pack_scale(px: f32) -> f32 {
+    (px * PACK_LINE_PER_PX / PACK_LINE).round().max(1.0)
+}
+/// `text` laid out in the resource pack's own font, `px` physical pixels in size: what the
+/// overlays draw when `menu_style` gives them no fonts (vanilla's look), so the on-screen
+/// keyboard's keys keep their labels. Returns the advance and emits the glyph quads, as
+/// `Ui::layout`.
+fn pack_layout(
+    atlas: &HudAtlas,
+    density: f32,
+    line: Option<f32>,
+    px: f32,
+    text: &str,
+    mut emit: impl FnMut(f32, f32, f32, f32, Rect),
+) -> f32 {
+    let gui = pack_scale(px);
+    let ascent = PACK_ASCENT * gui;
+    let baseline = line.map(|l| ((l * density - PACK_LINE * gui) / 2.0 + ascent).round());
+    let mut pen = 0.0;
+    for ch in unformatted(text) {
+        let g = atlas.font.glyph(ch);
+        if let (Some(base), Some(rect)) = (baseline, g.rect) {
+            emit(
+                (pen + g.left * gui).round(),
+                base + ((g.top - PACK_ASCENT) * gui).round(),
+                (g.right - g.left) * gui,
+                (g.bottom - g.top) * gui,
+                rect,
+            );
+        }
+        pen += g.advance * gui;
+    }
+    pen
+}
 impl<'a> Ui<'a> {
     /// `cursor` is in GUI pixels, like every screen's input.
     pub fn new(atlas: &'a HudAtlas, batch: &'a mut HudBatch, cursor: (f32, f32)) -> Self {
@@ -519,7 +571,7 @@ impl<'a> Ui<'a> {
         with_cache(atlas, |c| {
             let (ascent, descent, scale, all_pack) = {
                 let Some(fonts) = &c.fonts else {
-                    return 0.0;
+                    return pack_layout(atlas, density, line, px, text, &mut emit);
                 };
                 let scale = fonts.scale(face, px);
                 let f = fonts.face(face).as_scaled(scale);
@@ -594,6 +646,33 @@ impl<'a> Ui<'a> {
             }
             pen
         })
+    }
+    /// The largest size, up to `size`, at which `text` fits `room` dp: what a label wider than
+    /// its box is drawn at. The design system's fonts shrink in proportion, measured again
+    /// since a size is drawn at quarter pixels. The pack's font (no fonts given) draws at whole
+    /// scales only, so a proportional shrink can round back to the same width: it takes the
+    /// largest whole scale that fits, and never goes below the font's own pixels (text wider
+    /// than `room` even then keeps that size).
+    pub(crate) fn fit(&self, face: Face, size: f32, text: &str, room: f32) -> f32 {
+        let wide = self.measure(face, size, text);
+        if wide <= room || wide <= 0.0 {
+            return size;
+        }
+        if with_cache(self.atlas, |c| c.fonts.is_none()) {
+            let px = (size * self.density * 4.0).round() / 4.0;
+            let scale = pack_scale(px);
+            let fits = (room / (wide / scale)).floor().clamp(1.0, scale);
+            return fits * PACK_LINE / PACK_LINE_PER_PX / self.density;
+        }
+        let quarter = 0.25 / self.density;
+        let mut fit = size * room / wide;
+        for _ in 0..FIT_STEPS {
+            if self.measure(face, fit, text) <= room || fit <= quarter {
+                break;
+            }
+            fit -= quarter;
+        }
+        fit
     }
     /// The advance of `text` in dp.
     pub(crate) fn measure(&self, face: Face, size: f32, text: &str) -> f32 {
@@ -671,15 +750,40 @@ impl<'a> Ui<'a> {
 
 // ---- the boot screen ----
 
-/// The boot screen's palette on the pure black: a white wordmark and dimmed
-/// console lines (the theme's ink is for light pages).
-const BOOT_TEXT: u32 = color::hex(0xFFFFFF, 255);
-const BOOT_LOG: u32 = color::hex(0x9BA1A6, 255);
+/// The ice blue the boot wordmark's letters glow in while they decode, before
+/// they cool to white over a grey tagline (`0x9BA1A6`).
+const BOOT_GLOW: u32 = 0x5AB4FF;
 
-/// The boot screen while the menu is not ready yet: the wordmark centred on
-/// pure black and the console's last lines at the bottom right, as the
-/// terminal prints them.
-pub fn draw_boot(atlas: &HudAtlas, batch: &mut HudBatch, logs: &[String]) {
+/// When the first boot frame was drawn: the animation's clock.
+static BOOT_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// The boot screen while the menu is not ready yet: on pure black, the
+/// wordmark decodes from glowing blocks into its letters, left to right, then
+/// cools to white with its tagline (about two seconds, then it holds).
+/// Its sound, the player's own Minecraft beacon activation from the prepared resources at
+/// `root`, starts with the first frame at `volume` (the master volume, 0..1) on the output
+/// named `device` (the player's pick; empty for the system default).
+pub fn draw_boot(atlas: &HudAtlas, batch: &mut HudBatch, volume: f32, root: &Path, device: &str) {
+    let t = BOOT_START
+        .get_or_init(|| {
+            if volume > 0.0 {
+                crate::audio::play_once(
+                    root.to_owned(),
+                    BOOT_SOUND,
+                    volume,
+                    3.0,
+                    device.to_owned(),
+                );
+            }
+            std::time::Instant::now()
+        })
+        .elapsed()
+        .as_secs_f32();
+    draw_boot_at(atlas, batch, t);
+}
+
+/// The boot screen `t` seconds into its animation.
+fn draw_boot_at(atlas: &HudAtlas, batch: &mut HudBatch, t: f32) {
     // Pure black under everything: the frame's panorama (the title artwork
     // once the bundle is in) must not leak through.
     batch.fill(
@@ -690,92 +794,131 @@ pub fn draw_boot(atlas: &HudAtlas, batch: &mut HudBatch, logs: &[String]) {
         batch.height,
         color::hex(0x000000, 255),
     );
-    wordmark(atlas, batch);
-    draw_boot_log(atlas, batch, logs);
-}
-
-/// The wordmark with its tagline, centred.
-fn wordmark(atlas: &HudAtlas, batch: &mut HudBatch) {
     let mut ui = Ui::new(atlas, batch, (0.0, 0.0));
     let size = (ui.w / 16.0).clamp(display(), 96.0);
     let small = (size * 0.25).clamp(micro(), 18.0);
     let block = size * 1.45 + small * 0.6 + small * 1.5;
     let top = (ui.h - block) / 2.0;
-    ui.text_centered(Face::SemiBold, size, ui.w / 2.0, top, BOOT_TEXT, "Horizon");
-    ui.text_centered(
-        Face::Mono,
-        small,
-        ui.w / 2.0,
-        top + size * 1.45 + small * 0.6,
-        BOOT_LOG,
-        "Rust based minecraft client",
-    );
+    let word = "Horizon";
+    let left = (ui.w - ui.measure(Face::SemiBold, size, word)) / 2.0;
+    let d = ui.density;
+    let fill = |ui: &mut Ui, x: f32, y: f32, w: f32, h: f32, c: u32| {
+        ui.raw_fill(x * d, y * d, (x + w) * d, (y + h) * d, c)
+    };
+    // Sparks drifting up around the wordmark while it decodes.
+    let sparks = 1.0 - smooth(1.2, 2.0, t);
+    if sparks > 0.0 {
+        for k in 0..18u32 {
+            let x = ui.w / 2.0 + (noise(k, 1) - 0.5) * size * 5.0;
+            let y = top + size * 0.7 + (noise(k, 2) - 0.5) * size * 1.6 - t * size * 0.25;
+            let twinkle = 0.5 + 0.5 * (t * 9.0 + noise(k, 3) * 6.3).sin();
+            let a = sparks * smooth(0.1, 0.4, t) * twinkle;
+            let s = size * 0.035 * (1.0 + noise(k, 4));
+            fill(&mut ui, x, y, s, s, alpha(BOOT_GLOW, a * 0.9));
+        }
+    }
+    for (i, ch) in word.char_indices() {
+        let x = left + ui.measure(Face::SemiBold, size, &word[..i]);
+        let w = ui.measure(Face::SemiBold, size, &word[i..i + ch.len_utf8()]);
+        let n = i as u32;
+        let shows = 0.08 * n as f32;
+        let locks = 0.55 + 0.11 * n as f32;
+        if t < shows {
+            continue;
+        }
+        if t < locks {
+            // Scrambling: a few glowing blocks inside the letter's cell,
+            // reshuffled every 70 ms.
+            let step = (t / 0.07) as u32;
+            let (cy, ch_h) = (top + size * 0.38, size * 0.74);
+            for b in 0..3u32 {
+                let seed = n * 97 + step * 13 + b;
+                let bw = w * (0.3 + 0.5 * noise(seed, 5));
+                let bh = ch_h * (0.25 + 0.45 * noise(seed, 6));
+                let bx = x + (w - bw) * noise(seed, 7);
+                let by = cy + (ch_h - bh) * noise(seed, 8);
+                fill(
+                    &mut ui,
+                    bx - 1.5,
+                    by - 1.5,
+                    bw + 3.0,
+                    bh + 3.0,
+                    alpha(BOOT_GLOW, 0.25),
+                );
+                fill(
+                    &mut ui,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    alpha(mix(BOOT_GLOW, 0xFFFFFF, 0.3), 0.95),
+                );
+            }
+            continue;
+        }
+        // Locked: the letter glows blue, then cools to white.
+        let cool = smooth(locks, locks + 0.7, t);
+        let glow = 1.0 - cool;
+        if glow > 0.0 {
+            for (dx, dy) in [(-2.0, 0.0), (2.0, 0.0), (0.0, -2.0), (0.0, 2.0)] {
+                let c = alpha(BOOT_GLOW, 0.35 * glow);
+                ui.text(
+                    Face::SemiBold,
+                    size,
+                    x + dx,
+                    top + dy,
+                    c,
+                    &word[i..i + ch.len_utf8()],
+                );
+            }
+        }
+        let c = color::hex(mix(BOOT_GLOW, 0xFFFFFF, 0.35 + 0.65 * cool), 255);
+        ui.text(Face::SemiBold, size, x, top, c, &word[i..i + ch.len_utf8()]);
+    }
+    let tag = smooth(1.3, 1.9, t);
+    if tag > 0.0 {
+        ui.text_centered(
+            Face::Mono,
+            small,
+            ui.w / 2.0,
+            top + size * 1.45 + small * 0.6,
+            alpha(mix(BOOT_GLOW, 0x9BA1A6, tag), tag),
+            "Rust based minecraft client",
+        );
+    }
     ui.finish();
 }
 
-/// The console's last lines at the bottom left, over any loading screen: long
-/// lines wrap word-wise, the block grows upwards.
-pub fn draw_boot_log(atlas: &HudAtlas, batch: &mut HudBatch, logs: &[String]) {
-    if logs.is_empty() {
-        return;
-    }
-    let mut ui = Ui::new(atlas, batch, (0.0, 0.0));
-    let (size, line, pad) = (micro(), micro() * 1.5, 16.0);
-    let max_w = ui.w / 2.0;
-    let max_rows = (((ui.h - pad) / line) as usize).clamp(1, 24);
-    let mut y = ui.h - pad - line;
-    let mut drawn = 0;
-    'lines: for text in logs.iter().rev() {
-        let chunks = wrapping_lines(&ui, Face::Mono, size, text, max_w);
-        for chunk in chunks.iter().rev() {
-            if drawn == max_rows {
-                break 'lines;
-            }
-            ui.text(Face::Mono, size, pad, y, BOOT_LOG, chunk);
-            y -= line;
-            drawn += 1;
-        }
-    }
-    ui.finish();
+/// The vanilla sound under the boot animation: the beacon powering up.
+const BOOT_SOUND: &str = "assets/minecraft/sounds/block/beacon/activate.ogg";
+
+/// 0 before `a`, 1 after `b`, eased in between.
+fn smooth(a: f32, b: f32, t: f32) -> f32 {
+    let x = ((t - a) / (b - a)).clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
 }
 
-/// The lines `text` wraps into at `max_w`, word-wise; a word wider than
-/// `max_w` on its own breaks at the edge.
-fn wrapping_lines(ui: &Ui, face: Face, size: f32, text: &str, max_w: f32) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    for word in text.split(' ') {
-        let mut word = word;
-        loop {
-            let candidate = if line.is_empty() {
-                word.to_owned()
-            } else {
-                format!("{line} {word}")
-            };
-            if ui.measure(face, size, &candidate) <= max_w {
-                line = candidate;
-                break;
-            }
-            if line.is_empty() {
-                // The word alone does not fit: hard-break it at the edge.
-                let mut end = 0;
-                for (i, ch) in word.char_indices() {
-                    if i > 0 && ui.measure(face, size, &word[..i]) > max_w {
-                        break;
-                    }
-                    end = i + ch.len_utf8();
-                }
-                lines.push(word[..end].to_owned());
-                word = &word[end..];
-            } else {
-                lines.push(std::mem::take(&mut line));
-            }
-        }
-    }
-    if !line.is_empty() {
-        lines.push(line);
-    }
-    lines
+/// A repeatable pseudo-random value in `0..1` for `seed` and `salt`.
+fn noise(seed: u32, salt: u32) -> f32 {
+    let mut h = seed.wrapping_mul(0x9E37_79B9) ^ salt.wrapping_mul(0x85EB_CA6B);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    (h & 0xFF_FFFF) as f32 / 16_777_216.0
+}
+
+/// `a` blended toward `b` by `k` (RGB).
+fn mix(a: u32, b: u32, k: f32) -> u32 {
+    let ch = |s: u32| {
+        let (x, y) = (((a >> s) & 0xFF) as f32, ((b >> s) & 0xFF) as f32);
+        ((x + (y - x) * k).round() as u32) << s
+    };
+    ch(16) | ch(8) | ch(0)
+}
+
+/// `rgb` at opacity `a` (0..1).
+fn alpha(rgb: u32, a: f32) -> u32 {
+    color::hex(rgb & 0xFF_FFFF, (a.clamp(0.0, 1.0) * 255.0) as u8)
 }
 
 #[cfg(test)]
@@ -784,7 +927,10 @@ mod tests {
 
     #[test]
     fn atlas_reload_regenerates_text_and_corners_at_the_same_address() {
-        let atlas = HudAtlas::build(Path::new("/nonexistent/horizon-test-assets")).unwrap();
+        let atlas = HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
+            (Path::new("/nonexistent/horizon-test-assets")).to_owned(),
+        ))
+        .unwrap();
         reset_atlas();
         let draw = |cache: &mut Cache| {
             let glyph = cache
@@ -830,83 +976,54 @@ mod tests {
     }
 
     #[test]
-    fn the_boot_screen_centres_the_wordmark_and_left_aligns_the_console() {
+    fn the_boot_wordmark_decodes_in_blue_then_settles_white_and_centred() {
         reset_atlas();
         let atlas = HudAtlas::boot();
-        let mut batch = HudBatch::new([1280, 720]);
-        draw_boot(&atlas, &mut batch, &[]);
+        let blue = |batch: &HudBatch| {
+            batch
+                .vertices
+                .iter()
+                .any(|v| v.color >> 24 != 0 && (v.color >> 16) & 0xFF > (v.color & 0xFF) + 0x20)
+        };
+
+        let mut batch = HudBatch::scratch([1280, 720]);
+        draw_boot_at(&atlas, &mut batch, 0.4);
         // The first quad is the pure black backdrop over the frame's panorama.
         let (w, h) = (batch.width, batch.height);
         let bg = &batch.vertices[..6];
         assert!(bg.iter().all(|v| v.color == 0xFF00_0000));
         assert!(bg.iter().all(|v| v.pos[0] == 0.0 || v.pos[0] == w));
         assert!(bg.iter().all(|v| v.pos[1] == 0.0 || v.pos[1] == h));
+        assert!(blue(&batch), "mid-decode, the letters glow blue");
+
+        let mut batch = HudBatch::scratch([1280, 720]);
+        // Every letter, the glow and the tagline have settled by 2.2 s.
+        draw_boot_at(&atlas, &mut batch, 2.7);
+        assert!(!blue(&batch), "once settled, only white and grey are left");
         assert!(
             !batch.patches.is_empty(),
             "the glyphs are queued for the atlas"
         );
-
-        let mut batch = HudBatch::new([1280, 720]);
-        wordmark(&atlas, &mut batch);
-        let (min, max) = batch
-            .vertices
+        let (min, max) = batch.vertices[6..]
             .iter()
             .map(|v| v.pos[0])
             .fold((f32::MAX, f32::MIN), |(a, b), x| (a.min(x), b.max(x)));
         assert!(
-            min < batch.width / 2.0 && max > batch.width / 2.0,
-            "the wordmark straddles the centre"
+            ((min + max) / 2.0 - w / 2.0).abs() < 1.0,
+            "the wordmark is centred"
         );
-        assert!(((min + max) / 2.0 - batch.width / 2.0).abs() < 1.0);
-
-        let long = "[12:34:56] [Render thread/INFO]: Horizon: resources loaded in 1.0s; 1240 block states, 1500 items, 62 biomes; 8 worker threads".to_owned();
-        let mut batch = HudBatch::new([1280, 720]);
-        draw_boot_log(&atlas, &mut batch, &[long]);
-        let (min, max) = batch
-            .vertices
-            .iter()
-            .map(|v| v.pos[0])
-            .fold((f32::MAX, f32::MIN), |(a, b), x| (a.min(x), b.max(x)));
-        assert!(min >= 4.0, "the line stays inside the left inset");
-        assert!(
-            max - min <= batch.width / 2.0 + 1.0,
-            "a too wide line is cut to half the screen"
-        );
-
-        let mut batch = HudBatch::new([1280, 720]);
-        let ui = Ui::new(&atlas, &mut batch, (0.0, 0.0));
-        let lines = wrapping_lines(
-            &ui,
-            Face::Mono,
-            micro(),
-            "the quick brown fox jumps over the lazy dog",
-            90.0,
-        );
-        assert!(lines.len() > 1, "a long line wraps");
-        assert!(
-            lines
-                .iter()
-                .all(|l| ui.measure(Face::Mono, micro(), l) <= 90.0),
-            "every wrapped line fits"
-        );
-        assert_eq!(
-            lines
-                .iter()
-                .map(|l| l.split_whitespace().count())
-                .sum::<usize>(),
-            9,
-            "the wrap keeps every word"
-        );
-
-        let mut batch = HudBatch::new([1280, 720]);
-        draw_boot_log(&atlas, &mut batch, &[]);
-        assert!(batch.vertices.is_empty() && batch.patches.is_empty());
         reset_atlas();
     }
 
     /// The quads' top-left corners and UVs `text_line` draws for `text`.
     fn drawn(atlas: &HudAtlas, text: &str) -> (f32, Vec<([f32; 2], [f32; 2])>) {
-        let mut batch = HudBatch::new([1280, 720]);
+        let mut batch = HudBatch::new(
+            [1280, 720],
+            crate::hud::GuiScale {
+                requested: 0,
+                unicode: false,
+            },
+        );
         let mut ui = Ui::new(atlas, &mut batch, (0.0, 0.0));
         let w = ui.text_line(Face::Medium, body(), 20.0, 10.0, 10.0, color::text(), text);
         let quads = batch
@@ -925,6 +1042,187 @@ mod tests {
         // A pack's lang gives `menu.options` as "§6Options..." (vanilla draws it gold).
         assert_eq!(drawn(&atlas, "§6Options..."), drawn(&atlas, "Options..."));
         assert_eq!(drawn(&atlas, "§lA§r§"), drawn(&atlas, "A"));
+        reset_atlas();
+    }
+
+    #[test]
+    fn with_no_fonts_given_text_is_the_packs_font_at_the_asked_size() {
+        let root = std::env::temp_dir().join(format!("hz-ui-nofonts-{}", std::process::id()));
+        let font = root.join("assets/minecraft/font");
+        let tex = root.join("assets/minecraft/textures/font");
+        std::fs::create_dir_all(&font).unwrap();
+        std::fs::create_dir_all(&tex).unwrap();
+        std::fs::write(
+            font.join("default.json"),
+            r#"{"providers":[{"type":"bitmap","file":"minecraft:font/a.png","ascent":7,"chars":["a"]}]}"#,
+        )
+        .unwrap();
+        let mut png = Vec::new();
+        let mut enc = png::Encoder::new(&mut png, 8, 8);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header()
+            .unwrap()
+            .write_image_data(&[255; 256])
+            .unwrap();
+        std::fs::write(tex.join("a.png"), png).unwrap();
+        reset_atlas();
+        let atlas = HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
+            root.clone(),
+        ))
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let a = atlas.font.glyph('a');
+        let uv = a.rect.map(|r| [r.u0, r.v0]).expect("the pack draws a");
+        // A key's label: every letter is drawn, the pack's bitmap, as wide as the pack says, at
+        // the whole-pixel scale nearest the asked size (23 px: a 27.6 px line, 3 font pixels).
+        assert_eq!(pack_scale(23.0), 3.0);
+        assert_eq!(
+            pack_scale(19.0),
+            3.0,
+            "a 22.8 px line is nearer three than two"
+        );
+        assert_eq!(pack_scale(2.0), 1.0, "never below the font's own pixels");
+        // A 27 px line holds the pack's 9-pixel line at scale 3 exactly: the baseline, 7 down,
+        // is 21 px, so a glyph whose top is the font's ascent starts at the line's top.
+        let mut quads = Vec::new();
+        let w = pack_layout(&atlas, 1.0, Some(27.0), 23.0, "aa", |x, y, w, h, r| {
+            quads.push((x, y, w, h, r))
+        });
+        assert_eq!(quads.len(), 2);
+        assert!(quads.iter().all(|q| [q.4.u0, q.4.v0] == uv));
+        assert!(
+            quads
+                .iter()
+                .all(|q| q.1 == 21.0 + ((a.top - 7.0) * 3.0).round()),
+            "{quads:?}"
+        );
+        assert!((w - 2.0 * a.advance * 3.0).abs() < 0.01, "{w}");
+        // Measuring draws nothing but keeps the width.
+        let mut drawn = 0;
+        let mw = pack_layout(&atlas, 1.0, None, 23.0, "aa", |_, _, _, _, _| drawn += 1);
+        assert!(drawn == 0 && mw == w);
+        reset_atlas();
+    }
+
+    /// A pack font of one 8x8 glyph, `a`, in a scratch folder named after `tag`.
+    fn one_glyph_pack(tag: &str) -> HudAtlas {
+        let root = std::env::temp_dir().join(format!("hz-ui-{tag}-{}", std::process::id()));
+        let font = root.join("assets/minecraft/font");
+        let tex = root.join("assets/minecraft/textures/font");
+        std::fs::create_dir_all(&font).unwrap();
+        std::fs::create_dir_all(&tex).unwrap();
+        std::fs::write(
+            font.join("default.json"),
+            r#"{"providers":[{"type":"bitmap","file":"minecraft:font/a.png","ascent":7,"chars":["a"]}]}"#,
+        )
+        .unwrap();
+        let mut png = Vec::new();
+        let mut enc = png::Encoder::new(&mut png, 8, 8);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header()
+            .unwrap()
+            .write_image_data(&[255; 256])
+            .unwrap();
+        std::fs::write(tex.join("a.png"), png).unwrap();
+        reset_atlas();
+        let atlas = HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
+            root.clone(),
+        ))
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        atlas
+    }
+
+    /// The bundled faces stand in only where no pack has a font: a pack font covering one
+    /// character still counts as the pack's, and missing resources have none.
+    #[test]
+    fn a_pack_font_counts_whatever_it_covers() {
+        let pack = one_glyph_pack("has-default");
+        assert!(pack.font.glyph('A').rect.is_none(), "the pack has no A");
+        assert!(pack.font.has_default());
+        let missing = HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
+            Path::new("/nonexistent/horizon-test-assets").to_owned(),
+        ))
+        .unwrap();
+        assert!(!missing.font.has_default());
+        reset_atlas();
+    }
+
+    /// Start this thread's text cache for `atlas` with no fonts given, as vanilla's look runs
+    /// (unit tests otherwise take the design system's).
+    fn without_fonts(atlas: &HudAtlas) {
+        CACHE.with(|c| {
+            *c.borrow_mut() = Some(Cache {
+                fonts: None,
+                entries: HashMap::new(),
+                shelf: (0, 0, 0),
+                pending: Vec::new(),
+                atlas: atlas as *const HudAtlas as usize,
+            })
+        });
+    }
+
+    /// With the pack's font, a label wider than its key is drawn at the largest whole scale that
+    /// fits, and its glyphs stay inside the room: a proportional shrink alone rounds back to the
+    /// same scale (13 dp at scale 2, asked 70/80 of it: 11.375 dp, still scale 2).
+    #[test]
+    fn text_fitted_in_the_packs_font_stays_inside_its_room() {
+        let atlas = one_glyph_pack("fit");
+        without_fonts(&atlas);
+        let mut batch = HudBatch::new(
+            [1040, 700],
+            crate::hud::GuiScale {
+                requested: 1,
+                unicode: false,
+            },
+        );
+        let ui = Ui::new(&atlas, &mut batch, (0.0, 0.0));
+        assert_eq!(ui.density, 1.0);
+        let (face, size, label) = (Face::Medium, 13.0, "aaaa");
+        let wide = ui.measure(face, size, label);
+        let room = wide * 70.0 / 80.0;
+        let once = size * room / wide;
+        assert_eq!(
+            ui.measure(face, once, label),
+            wide,
+            "one proportional shrink keeps scale 2"
+        );
+        let fit = ui.fit(face, size, label, room);
+        assert!(ui.measure(face, fit, label) <= room);
+        assert_eq!(
+            ui.measure(face, fit, label),
+            wide / 2.0,
+            "the next whole scale down: 1"
+        );
+        // Drawn there, every glyph lies between the room's edges.
+        let mut batch = HudBatch::new(
+            [1040, 700],
+            crate::hud::GuiScale {
+                requested: 1,
+                unicode: false,
+            },
+        );
+        let mut ui = Ui::new(&atlas, &mut batch, (0.0, 0.0));
+        let (x, density) = (10.0, ui.density);
+        ui.text_line(face, fit, 20.0, x, 10.0, u32::MAX, label);
+        assert!(!batch.vertices.is_empty());
+        // The batch is in GUI pixels: physical pixels over its scale.
+        for v in &batch.vertices {
+            let dp = v.pos[0] * batch.scale / density;
+            assert!(
+                (x..=x + room).contains(&dp),
+                "{dp} dp outside {x}..{}",
+                x + room
+            );
+        }
+        // Text that fits keeps its size; a word too wide even at the font's own pixels (a hint
+        // wider than its panel) stays at scale 1 rather than vanishing.
+        let ui = Ui::new(&atlas, &mut batch, (0.0, 0.0));
+        assert_eq!(ui.fit(face, size, label, wide), size);
+        let one = ui.measure(face, ui.fit(face, size, label, 1.0), label);
+        assert_eq!(one, wide / 2.0);
         reset_atlas();
     }
 
@@ -950,7 +1248,10 @@ mod tests {
             .unwrap();
         std::fs::write(tex.join("icon.png"), png).unwrap();
         reset_atlas();
-        let atlas = HudAtlas::build(&root).unwrap();
+        let atlas = HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
+            root.clone(),
+        ))
+        .unwrap();
         let _ = std::fs::remove_dir_all(&root);
         let icon = atlas.font.glyph('\u{e238}');
         let uv = icon
@@ -966,7 +1267,13 @@ mod tests {
         // Alone it is drawn as the pack draws it: 8 GUI pixels wide, advance 9.
         let (w, quads) = drawn(&atlas, "\u{e238}");
         assert_eq!(quads.len(), 1);
-        let mut batch = HudBatch::new([1280, 720]);
+        let mut batch = HudBatch::new(
+            [1280, 720],
+            crate::hud::GuiScale {
+                requested: 0,
+                unicode: false,
+            },
+        );
         let ui = Ui::new(&atlas, &mut batch, (0.0, 0.0));
         assert!(
             (w * ui.density / ui.scale - icon.advance).abs() < 0.01,

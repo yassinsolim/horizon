@@ -70,6 +70,18 @@ fn pack_with(keys: &str, replaced: Option<(&str, &str)>) -> Pack {
     Pack::from_files(files).unwrap()
 }
 
+/// `pack` with keys inserted into the `[material]` table.
+fn pack_with_material_keys(keys: &str, replaced: Option<(&str, &str)>) -> Pack {
+    let mut files = pack_with("", replaced).files;
+    let manifest = files.get_mut(MANIFEST).unwrap();
+    let at = String::from_utf8_lossy(manifest)
+        .find("[material]\n")
+        .map(|i| i + "[material]\n".len())
+        .unwrap();
+    manifest.splice(at..at, keys.bytes());
+    Pack::from_files(files).unwrap()
+}
+
 /// Every name `wgsl` declares at its top level, read from the text so that nothing a parser
 /// folds away (an alias) is missed: the identifier after `fn`, `struct`, `alias`, `const`,
 /// `override` or `var`, wherever the lines break.
@@ -267,6 +279,114 @@ fn ray_tracing_brings_its_names_to_the_stages_of_the_pack_that_trace() {
     }
 }
 
+/// `[ray_tracing]` brings a compute or `[[before_world]]` pass the names of
+/// `post_ray_tracing.txt` and `block_pbr_maps` where its file calls a trace function, and
+/// nothing where it calls none, with the scene or without it.
+#[test]
+fn ray_tracing_brings_its_names_to_the_compute_passes_that_trace() {
+    let traces = "fn compute(input: ComputeInput) {
+                      _ = trace_any(vec3<f32>(0.0), frame.sun_direction, 8.0);
+}
+";
+    let plain = "fn compute(input: ComputeInput) {}
+";
+    let manifest = |rays: &str| {
+        format!(
+            "schema = 1
+id = \"p\"
+name = \"P\"
+version = \"1\"
+api = \"0.2\"
+{rays}             [[resource]]
+name = \"r\"
+buffer = 16
+element = \"u32\"
+keep = \"view\"
+             [[before_world]]
+file = \"before_world.wgsl\"
+dispatch = [64, 1, 1]
+             workgroup = [64, 1, 1]
+writes = [\"r\"]
+[[post]]
+file = \"compute.wgsl\"
+             compute = true
+dispatch = \"pixels\"
+workgroup = [8, 8, 1]
+writes = [\"r\"]
+             [[post]]
+file = \"post.wgsl\"
+reads = [\"r\"]
+"
+        )
+    };
+    let pack = |rays: &str, file: &str| {
+        let files = [
+            (MANIFEST, manifest(rays)),
+            ("before_world.wgsl", file.to_owned()),
+            ("compute.wgsl", file.to_owned()),
+            ("post.wgsl", FILES[4].1.to_owned()),
+        ];
+        let pack = Pack::from_files(
+            (files.iter())
+                .map(|(n, t)| ((*n).to_owned(), t.as_bytes().to_vec()))
+                .collect(),
+        )
+        .unwrap();
+        check(&pack).unwrap();
+        pack
+    };
+    for (file, traced) in [(traces, true), (plain, false)] {
+        let mut want = BTreeSet::new();
+        if traced {
+            want.extend(listed("post_ray_tracing"));
+            want.insert("block_pbr_maps".to_owned());
+        }
+        let (with, without) = (
+            pack(
+                "[ray_tracing]
+",
+                file,
+            ),
+            pack("", plain),
+        );
+        for kind in [StageKind::Compute, StageKind::BeforeWorld] {
+            let name = format!("{}.wgsl", kind.name());
+            let before = prelude_names(&compose(&without, kind, &name), kind);
+            for composed in [
+                compose(&with, kind, &name),
+                compose_scene(&with, kind, &name),
+            ] {
+                let have = prelude_names(&composed, kind);
+                let added: BTreeSet<String> = have.difference(&before).cloned().collect();
+                assert_eq!(added, want, "{kind:?}");
+                assert!(before.is_subset(&have), "{kind:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn opaque_post_inputs_require_the_manifest_opt_in() {
+    let shader = "fn post(input: PostInput) -> vec4<f32> {
+        let texel = vec2<i32>(input.uv * vec2<f32>(textureDimensions(opaque_color)));
+        return vec4<f32>(textureLoad(opaque_color, texel, 0).rgb, textureLoad(opaque_depth, texel, 0));
+    }";
+    let ordinary = pack(Some(("post.wgsl", shader)));
+    assert!(check(&ordinary).is_err());
+
+    let mut files = ordinary.files;
+    files
+        .get_mut(MANIFEST)
+        .unwrap()
+        .splice(..0, *b"post_opaque = true\n");
+    assert!(check(&Pack::from_files(files).unwrap()).is_ok());
+
+    // The old name remains available to a pack that didn't declare the opt-in.
+    let own = "const opaque_color = vec4<f32>(0.5);
+        fn post(input: PostInput) -> vec4<f32> { return input.color * opaque_color; }";
+    assert!(check(&pack(Some(("post.wgsl", own)))).is_ok());
+}
+
 /// `[motion]` brings the post stage the motion guide's names, `post_motion.txt`, and no others.
 #[test]
 fn motion_brings_the_post_stage_only_the_motion_names() {
@@ -289,11 +409,262 @@ fn motion_brings_the_post_stage_only_the_motion_names() {
     check(&pack).unwrap();
 }
 
+/// `[entity] surface = true` brings the entity stage `set_surface`, `entity_surface.txt`, and no
+/// other stage anything; without the key an entity stage that calls it doesn't compile.
+#[test]
+fn entity_surface_brings_the_entity_stage_only_set_surface() {
+    let surfaced = pack_with("surface = true\n", None);
+    for kind in StageKind::ALL {
+        let composed = compose(&surfaced, kind, &format!("{}.wgsl", kind.name()));
+        let have: BTreeSet<String> = declared(&composed.text[composed.parts[0].1.clone()])
+            .into_iter()
+            .filter(|n| !n.starts_with("horizon_"))
+            .collect();
+        let mut expected = listed(kind.name());
+        if kind == StageKind::Entity {
+            expected.extend(listed("entity_surface"));
+        }
+        assert_eq!(have, expected, "{kind:?}");
+    }
+    check(&surfaced).unwrap();
+    let calls = (
+        "entity.wgsl",
+        "fn entity(input: EntityInput) -> Surface {\n    \
+         set_surface(input.normal, 0.5, 1.0);\n    return Surface(input.albedo);\n}\n",
+    );
+    check(&pack_with("surface = true\n", Some(calls))).unwrap();
+    let problems = check(&pack(Some(calls))).unwrap_err();
+    assert!(
+        problems.iter().any(|p| p.message.contains("set_surface")),
+        "{problems:?}"
+    );
+}
+
+/// `[entity] entity_maps = true` brings the entity stage `entity_normal_map` and
+/// `entity_specular_map`, `entity_maps.txt`, and no other stage anything; without the key an
+/// entity stage that calls one doesn't compile, and a pack's own definition of the name stands.
+#[test]
+fn entity_maps_brings_the_entity_stage_only_the_atlas_maps() {
+    let mapped = pack_with("entity_maps = true\n", None);
+    for kind in StageKind::ALL {
+        let composed = compose(&mapped, kind, &format!("{}.wgsl", kind.name()));
+        let have: BTreeSet<String> = declared(&composed.text[composed.parts[0].1.clone()])
+            .into_iter()
+            .filter(|n| !n.starts_with("horizon_"))
+            .collect();
+        let mut expected = listed(kind.name());
+        if kind == StageKind::Entity {
+            expected.extend(listed("entity_maps"));
+        }
+        assert_eq!(have, expected, "{kind:?}");
+    }
+    check(&mapped).unwrap();
+    let calls = (
+        "entity.wgsl",
+        "fn entity(input: EntityInput) -> Surface {\n    \
+         let n = entity_normal_map(input.uv);\n    \
+         return Surface(input.albedo * entity_specular_map(input.uv).r * n.b);\n}\n",
+    );
+    check(&pack_with("entity_maps = true\n", Some(calls))).unwrap();
+    let problems = check(&pack(Some(calls))).unwrap_err();
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.message.contains("entity_normal_map")),
+        "{problems:?}"
+    );
+    let own = (
+        "entity.wgsl",
+        "fn entity_normal_map(uv: vec2<f32>) -> vec4<f32> {\n    \
+         return vec4<f32>(0.5, 0.5, 1.0, 1.0); }\n\
+         fn entity(input: EntityInput) -> Surface {\n    \
+         return Surface(entity_normal_map(input.uv));\n}\n",
+    );
+    check(&pack(Some(own))).unwrap();
+}
+
+/// `[material] surface_material = true` brings the material stage `set_surface_material`,
+/// `material_surface.txt`, and no other stage anything; without the key a material stage that
+/// calls it doesn't compile.
+#[test]
+fn surface_material_brings_the_material_stage_only_set_surface_material() {
+    let packed = pack_with_material_keys("surface_material = true\n", None);
+    for kind in StageKind::ALL {
+        let composed = compose(&packed, kind, &format!("{}.wgsl", kind.name()));
+        let mut want = listed_names(kind).0;
+        if kind == StageKind::Material {
+            want.extend(listed("material_surface"));
+        }
+        assert_eq!(prelude_names(&composed, kind), want, "{kind:?}");
+    }
+    check(&packed).unwrap();
+    let calls = (
+        "material.wgsl",
+        r#"fn material(input: MaterialInput) -> Surface {
+    set_surface(input.normal, 0.5, 1.0);
+    set_surface_material(0.5, 0.0, 1.0, 7u);
+    return Surface(input.albedo);
+}
+"#,
+    );
+    check(&pack_with_material_keys(
+        "surface_material = true\n",
+        Some(calls),
+    ))
+    .unwrap();
+    let problems = messages(check(&pack(Some(calls))));
+    assert!(
+        problems.iter().any(|p| p.contains("set_surface_material")),
+        "{problems:#?}"
+    );
+}
+
+/// `[material] surface_albedo = true` brings the material stage `set_surface_albedo` and the
+/// post stage `albedo_at`, `AlbedoData` and `scene_albedo` (`material_albedo.txt`,
+/// `post_albedo.txt`), and no other stage anything; without the key they don't compile.
+#[test]
+fn surface_albedo_brings_the_material_its_setter_and_post_its_reader() {
+    let packed = pack_with_material_keys("surface_albedo = true\n", None);
+    for kind in StageKind::ALL {
+        let composed = compose(&packed, kind, &format!("{}.wgsl", kind.name()));
+        let mut want = listed_names(kind).0;
+        if kind == StageKind::Material {
+            want.extend(listed("material_albedo"));
+        }
+        if kind == StageKind::Post {
+            want.extend(listed("post_albedo"));
+        }
+        assert_eq!(prelude_names(&composed, kind), want, "{kind:?}");
+    }
+    let kind = StageKind::Compute;
+    let composed = compose(&packed, kind, &format!("{}.wgsl", kind.name()));
+    let mut want = listed_names(kind).0;
+    want.extend(listed("post_albedo"));
+    assert_eq!(prelude_names(&composed, kind), want, "{kind:?}");
+    check(&packed).unwrap();
+    let material = r#"fn material(input: MaterialInput) -> Surface {
+    set_surface_albedo(input.albedo.rgb, input.light, input.ao);
+    return Surface(input.albedo);
+}
+"#;
+    let post = r#"fn post(input: PostInput) -> vec4<f32> {
+    let a = albedo_at(vec2<i32>(input.pixel));
+    return select(input.color, vec4<f32>(a.albedo, 1.0), a.present);
+}
+"#;
+    for (file, text) in [("material.wgsl", material), ("post.wgsl", post)] {
+        check(&pack_with_material_keys(
+            "surface_albedo = true\n",
+            Some((file, text)),
+        ))
+        .unwrap();
+        let problems = messages(check(&pack(Some((file, text)))));
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("set_surface_albedo") || p.contains("albedo_at")),
+            "{problems:#?}"
+        );
+    }
+}
+
+/// `[material] translucent_surface = true` brings the post and compute stages
+/// `translucent_surface_at` and `scene_translucent_surface` (`post_translucent_surface.txt`), in
+/// either layout of the surface, and no other stage anything; without the key they don't compile.
+#[test]
+fn translucent_surface_brings_post_its_reader_only() {
+    for keys in [
+        "translucent_surface = true\n",
+        "translucent_surface = true\nsurface_material = true\n",
+    ] {
+        let packed = pack_with_material_keys(keys, None);
+        for kind in StageKind::ALL {
+            let composed = compose(&packed, kind, &format!("{}.wgsl", kind.name()));
+            let mut want = listed_names(kind).0;
+            if kind == StageKind::Material && keys.contains("surface_material") {
+                want.extend(listed("material_surface"));
+            }
+            if kind == StageKind::Post {
+                want.extend(listed("post_translucent_surface"));
+            }
+            assert_eq!(prelude_names(&composed, kind), want, "{kind:?} {keys}");
+        }
+        let kind = StageKind::Compute;
+        let composed = compose(&packed, kind, &format!("{}.wgsl", kind.name()));
+        let mut want = listed_names(kind).0;
+        want.extend(listed("post_translucent_surface"));
+        assert_eq!(prelude_names(&composed, kind), want, "{kind:?} {keys}");
+        check(&packed).unwrap();
+    }
+    let post = r#"fn post(input: PostInput) -> vec4<f32> {
+    let s = translucent_surface_at(vec2<i32>(input.pixel));
+    return select(input.color, vec4<f32>(s.normal * 0.5 + 0.5, 1.0), s.present);
+}
+"#;
+    check(&pack_with_material_keys(
+        "translucent_surface = true\n",
+        Some(("post.wgsl", post)),
+    ))
+    .unwrap();
+    let problems = messages(check(&pack(Some(("post.wgsl", post)))));
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("translucent_surface_at")),
+        "{problems:#?}"
+    );
+}
+
+/// `[entity] hand = "scene"` brings `hand_mask` to post and compute stages only
+/// (`post_hand_mask.txt`); without the key `hand_mask` stays free for packs.
+#[test]
+fn entity_hand_scene_brings_hand_mask_to_post_and_compute_only() {
+    let with_hand = |replaced: Option<(&str, &str)>| {
+        let mut files = pack_with("", replaced).files;
+        let manifest = files.get_mut(MANIFEST).unwrap();
+        let at = String::from_utf8_lossy(manifest)
+            .find("[entity]\n")
+            .map(|i| i + "[entity]\n".len())
+            .unwrap();
+        manifest.splice(at..at, "hand = \"scene\"\n".bytes());
+        Pack::from_files(files).unwrap()
+    };
+    let scene = with_hand(None);
+    for kind in StageKind::ALL {
+        let composed = compose(&scene, kind, &format!("{}.wgsl", kind.name()));
+        let mut want = listed_names(kind).0;
+        if kind == StageKind::Post {
+            want.extend(listed("post_hand_mask"));
+        }
+        assert_eq!(prelude_names(&composed, kind), want, "{kind:?}");
+    }
+    let kind = StageKind::Compute;
+    let composed = compose(&scene, kind, &format!("{}.wgsl", kind.name()));
+    let mut want = listed_names(kind).0;
+    want.extend(listed("post_hand_mask"));
+    assert_eq!(prelude_names(&composed, kind), want, "{kind:?}");
+    check(&scene).unwrap();
+    let post = (
+        "post.wgsl",
+        r#"fn post(input: PostInput) -> vec4<f32> {
+    let m = textureLoad(hand_mask, vec2<i32>(input.pixel), 0).r;
+    return select(input.color, vec4<f32>(1.0), m > 0.5);
+}
+"#,
+    );
+    check(&with_hand(Some(post))).unwrap();
+    let problems = messages(check(&pack(Some(post))));
+    assert!(
+        problems.iter().any(|p| p.contains("hand_mask")),
+        "{problems:#?}"
+    );
+}
+
 /// `[[resource]]` brings the frame's epochs and the reasons' constants to every stage of the pack
 /// that keeps resources, and to no other pack.
 #[test]
 fn kept_resources_bring_the_frame_s_epochs_to_their_pack_only() {
-    let epochs = "    view_epoch: u32,\n    world_epoch: u32,\n    reset_reasons: u32,\n}";
+    let epochs = "    view_epoch: u32,\n    world_epoch: u32,\n    reset_reasons: u32,\n";
     let resource =
         "[[resource]]\nname = \"cells\"\nbuffer = 64\nelement = \"u32\"\nkeep = \"view\"\n";
     let reasons = [
@@ -323,6 +694,84 @@ fn kept_resources_bring_the_frame_s_epochs_to_their_pack_only() {
     let post = "fn post(input: PostInput) -> vec4<f32> {\n    \
                 return input.color * f32((frame.reset_reasons & REASON_TELEPORT) == 0u);\n}\n";
     check(&pack_with(resource, Some(("post.wgsl", post)))).unwrap();
+}
+
+/// The rule for the entity layer: a pack brings `RAY_ENTITY` by naming it, and it comes to the
+/// stages that trace (here the post stage alone) and to no other, with the scene or without it.
+#[test]
+fn ray_entity_comes_to_the_traced_stages_of_the_pack_that_names_it() {
+    let post = "fn post(input: PostInput) -> vec4<f32> {\n    \
+                let mob = trace_any_layers(vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), 8.0, RAY_ENTITY);\n    \
+                return input.color * f32(mob);\n}\n";
+    let pack = pack_with("[ray_tracing]\n", Some(("post.wgsl", post)));
+    check(&pack).unwrap();
+    for kind in StageKind::ALL {
+        let file = format!("{}.wgsl", kind.name());
+        let (mut want, _) = listed_names(kind);
+        if kind == StageKind::Post {
+            let rays = [
+                "RayHit",
+                "trace",
+                "trace_any",
+                "trace_layers",
+                "trace_any_layers",
+                "RAY_SOLID",
+                "RAY_TRANSLUCENT",
+                "RAY_ENTITY",
+                "hit_normal_map",
+                "hit_specular_map",
+                "block_pbr_maps",
+            ];
+            want.extend(rays.map(str::to_owned));
+        }
+        for composed in [
+            compose(&pack, kind, &file),
+            compose_scene(&pack, kind, &file),
+        ] {
+            assert_eq!(prelude_names(&composed, kind), want, "{kind:?}");
+        }
+    }
+}
+
+/// The frame's fog distances are every pack's, last; `[frame] fog = "pack"` brings
+/// `vanilla_fog` to every stage of its pack, with `[[resource]]` or without.
+#[test]
+fn pack_fog_brings_vanilla_fog_to_every_stage_of_its_pack_only() {
+    let key = "[frame]\nfog = \"pack\"\n";
+    let fields = "    fog_environment: vec2<f32>,\n    fog_render: vec2<f32>,\n}";
+    let resource =
+        "[[resource]]\nname = \"cells\"\nbuffer = 64\nelement = \"u32\"\nkeep = \"view\"\n";
+    for kept in ["", resource] {
+        let fogged = pack_with(&format!("{kept}{key}"), None);
+        for kind in StageKind::ALL {
+            let file = format!("{}.wgsl", kind.name());
+            let composed = compose(&fogged, kind, &file);
+            assert!(composed.text.contains(fields), "{kind:?}");
+            let plain = compose(&pack_with(kept, None), kind, &file);
+            assert!(plain.text.contains(fields), "{kind:?}");
+            let without = prelude_names(&plain, kind);
+            let mut want = without;
+            want.insert("vanilla_fog".to_owned());
+            assert_eq!(prelude_names(&composed, kind), want, "{kind:?}");
+        }
+    }
+    // The names read in each stage, so the check translates them for every backend.
+    let material = "fn material(input: MaterialInput) -> Surface {\n    \
+                    let f = vanilla_fog(input.position) + frame.fog_render.x;\n    \
+                    return Surface(vec4<f32>(mix(input.albedo.rgb, frame.fog_color, f), input.albedo.a));\n}\n";
+    let post = "fn post(input: PostInput) -> vec4<f32> {\n    \
+                let p = view_position(input.uv, input.depth);\n    \
+                return vec4<f32>(input.color.rgb * (1.0 - vanilla_fog(p)) + frame.fog_environment.y, 1.0);\n}\n";
+    for (file, text) in [("material.wgsl", material), ("post.wgsl", post)] {
+        check(&pack_with(key, Some((file, text)))).unwrap();
+        check(&pack_with(&format!("{resource}{key}"), Some((file, text)))).unwrap();
+        // A pack without the key hasn't `vanilla_fog`.
+        let problems = messages(check(&pack(Some((file, text)))));
+        assert!(
+            problems.iter().any(|p| p.contains("vanilla_fog")),
+            "{problems:#?}"
+        );
+    }
 }
 
 fn messages(result: Result<horizon_shader_api::Report, Vec<Problem>>) -> Vec<String> {
@@ -359,4 +808,82 @@ fn a_pack_s_own_name_collides_only_with_its_own_stage_s_prelude() {
     let post = "struct EntityInput { color: vec4<f32> }\n\
                 fn post(input: PostInput) -> vec4<f32> { return EntityInput(input.color).color; }\n";
     check(&pack(Some(("post.wgsl", post)))).unwrap();
+}
+
+/// `blocks = true` brings `blocks.txt` to the post, compute and `[[before_world]]` stages whose
+/// files name one of them, and nothing to the others; those stages read the grid
+/// (`reads_blocks`). Without the key a file that calls `block_at` doesn't compile, and a pack's
+/// own `block_at` stands.
+#[test]
+fn blocks_bring_their_names_to_the_stages_that_name_them() {
+    let manifest = |key: &str| {
+        format!(
+            "schema = 1\nid = \"p\"\nname = \"P\"\nversion = \"1\"\napi = \"0.2\"\n{key}\
+             [[resource]]\nname = \"r\"\nbuffer = 16\nelement = \"u32\"\nkeep = \"view\"\n\
+             [[before_world]]\nfile = \"before_world.wgsl\"\ndispatch = [1, 1, 1]\n\
+             workgroup = [1, 1, 1]\nwrites = [\"r\"]\n[[post]]\nfile = \"compute.wgsl\"\n\
+             compute = true\ndispatch = [1, 1, 1]\nworkgroup = [1, 1, 1]\nwrites = [\"r\"]\n\
+             [[post]]\nfile = \"post.wgsl\"\n"
+        )
+    };
+    let reads = "fn compute(input: ComputeInput) {\n    \
+                 let b: GridBlock = block_at(block_cell(vec3<f32>(0.0, -1.0, 0.0)));\n    \
+                 r[0] = b.material + u32(b.fluid == BLOCK_FLUID_WATER) * b.fluid_level + u32(b.filled);\n}\n";
+    let plain = "fn compute(input: ComputeInput) {}\n";
+    let post = "fn post(input: PostInput) -> vec4<f32> {\n    \
+                return input.color * f32(block_at(vec3<i32>(0)).material);\n}\n";
+    let pack = |key: &str, compute: &str, post: &str| {
+        let files = [
+            (MANIFEST, manifest(key)),
+            ("before_world.wgsl", reads.to_owned()),
+            ("compute.wgsl", compute.to_owned()),
+            ("post.wgsl", post.to_owned()),
+        ];
+        Pack::from_files(
+            (files.iter())
+                .map(|(n, t)| ((*n).to_owned(), t.as_bytes().to_vec()))
+                .collect(),
+        )
+        .unwrap()
+    };
+    let with = pack("blocks = true\n", plain, post);
+    let base = pack("", plain, post);
+    let report = check(&with).unwrap();
+    for (kind, named) in [
+        (StageKind::BeforeWorld, true),
+        (StageKind::Compute, false),
+        (StageKind::Post, true),
+    ] {
+        let file = format!("{}.wgsl", kind.name());
+        let mut want = prelude_names(&compose(&base, kind, &file), kind);
+        if named {
+            want.extend(listed("blocks"));
+        }
+        assert_eq!(
+            prelude_names(&compose(&with, kind, &file), kind),
+            want,
+            "{kind:?}"
+        );
+        let stage = report.stages.iter().find(|s| s.kind == kind).unwrap();
+        assert_eq!(stage.reads_blocks(), named, "{kind:?}");
+    }
+    let problems = messages(check(&pack("", plain, post)));
+    assert!(
+        problems.iter().any(|p| p.contains("block_at")),
+        "{problems:#?}"
+    );
+    let own = "fn block_at(c: vec3<i32>) -> f32 { return f32(c.x); }\n\
+               fn post(input: PostInput) -> vec4<f32> { return input.color * block_at(vec3<i32>(1)); }\n";
+    let mut files = pack("", plain, own).files;
+    files.insert("before_world.wgsl".into(), plain.as_bytes().to_vec());
+    check(&Pack::from_files(files).unwrap()).unwrap();
+}
+
+/// `blocks = true` needs a pass to read them.
+#[test]
+fn blocks_need_a_post_or_before_world_pass() {
+    let text = "schema = 1\nid = \"p\"\nname = \"P\"\nversion = \"1\"\napi = \"0.2\"\nblocks = true\n\
+                [sky]\nfile = \"sky.wgsl\"\n";
+    let why = horizon_shader_api::Manifest::parse(text).unwrap_err();
+    assert!(why.contains("blocks needs"), "{why}");
 }

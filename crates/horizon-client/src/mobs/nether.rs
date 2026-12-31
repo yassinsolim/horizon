@@ -8,6 +8,7 @@ use super::{
         Cx, Goal, HurtByTarget, LOOK, LookAtPlayer, MOVE, NearestTarget, RandomLookAround, Stroll,
         goal_clone,
     },
+    trader::MoveTowardsRestriction,
 };
 use crate::projectiles::{Projectile, ProjectileKind};
 use horizon_core::geometry::trig::Mth;
@@ -22,10 +23,15 @@ fn triangle(m: &mut Mob, mode: f64, deviation: f64) -> f64 {
     mode + deviation * (m.random.next_double() - m.random.next_double())
 }
 
+/// `Blaze.registerGoals`.
 pub fn register_blaze(m: &mut Mob) {
     let g = &mut m.ai.goals;
     g.add(4, BlazeAttack::default());
-    g.add(7, Stroll::avoiding_water(1.0));
+    g.add(5, MoveTowardsRestriction::new(1.0));
+    // `new WaterAvoidingRandomStrollGoal(this, 1.0, 0.0F)`: always a spot on land.
+    let mut stroll = Stroll::avoiding_water(1.0);
+    stroll.water_avoiding = Some(0.0);
+    g.add(7, stroll);
     g.add(8, LookAtPlayer::new(8.0));
     g.add(8, RandomLookAround::default());
     m.ai.targets.add(1, HurtByTarget::new().alert());
@@ -47,7 +53,7 @@ impl Goal for BlazeAttack {
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         m.ai.target
             .and_then(|t| cx.w.target_info(t))
-            .is_some_and(|t| t.alive && !(t.is_player && t.creative))
+            .is_some_and(|t| t.alive && !(t.is_player && (t.creative || !t.can_be_seen_as_enemy)))
     }
     fn start(&mut self, _: &mut Mob, _: &mut Cx) {
         self.step = 0;
@@ -122,12 +128,15 @@ impl Goal for BlazeAttack {
                         triangle(m, zd, 2.297 * sqd),
                     ];
                     let start = Vec3::new(m.position.x, m.position.y + half + 0.5, m.position.z);
-                    cx.events.push(MobEvent::Projectile(Projectile::fireball(
-                        ProjectileKind::SmallFireball,
-                        start,
-                        Some(Who::Mob(m.id)),
-                        dir,
-                    )));
+                    cx.events.push(MobEvent::Projectile(
+                        Projectile::fireball(
+                            ProjectileKind::SmallFireball,
+                            start,
+                            Some(Who::Mob(m.id)),
+                            dir,
+                        )
+                        .shot_by(m.yaw, m.head_pitch),
+                    ));
                 }
             }
             m.look_at_speed([t.position.x, t.eye_y, t.position.z], 10.0, 10.0);
@@ -153,7 +162,7 @@ pub fn blaze_server_ai_step(m: &mut Mob, cx: &mut Cx) {
     }
     if let Some(t) = m.ai.target.and_then(|t| cx.w.target_info(t))
         && t.alive
-        && !(t.is_player && t.creative)
+        && !(t.is_player && (t.creative || !t.can_be_seen_as_enemy))
         && t.eye_y > m.eye_y() + m.extra.vector[0]
     {
         // (0.3F - y) * 0.3F: the floats widened.
@@ -163,10 +172,14 @@ pub fn blaze_server_ai_step(m: &mut Mob, cx: &mut Cx) {
 }
 /// `BlazeModel.setupAnim`: three rings of rods circling and bobbing.
 pub fn blaze_anim(s: &State, p: &mut Poses) {
+    const PARTS: [&str; 12] = [
+        "part0", "part1", "part2", "part3", "part4", "part5", "part6", "part7", "part8", "part9",
+        "part10", "part11",
+    ];
     let age = s.age;
     let mut angle = age * PI * -0.1;
     for i in 0..4 {
-        let part = p.get(&format!("part{i}"));
+        let part = p.get(PARTS[i]);
         part[1] = -2.0 + ((i * 2) as f32 + age).mul_add(0.25, 0.0).mcos();
         part[0] = angle.mcos() * 9.0;
         part[2] = angle.msin() * 9.0;
@@ -174,7 +187,7 @@ pub fn blaze_anim(s: &State, p: &mut Poses) {
     }
     angle = PI / 4.0 + age * PI * 0.03;
     for i in 4..8 {
-        let part = p.get(&format!("part{i}"));
+        let part = p.get(PARTS[i]);
         part[1] = 2.0 + (((i * 2) as f32 + age) * 0.25).mcos();
         part[0] = angle.mcos() * 7.0;
         part[2] = angle.msin() * 7.0;
@@ -182,7 +195,7 @@ pub fn blaze_anim(s: &State, p: &mut Poses) {
     }
     angle = 0.471_238_94 + age * PI * -0.05;
     for i in 8..12 {
-        let part = p.get(&format!("part{i}"));
+        let part = p.get(PARTS[i]);
         part[1] = 11.0 + ((i as f32 * 1.5 + age) * 0.5).mcos();
         part[0] = angle.mcos() * 5.0;
         part[2] = angle.msin() * 5.0;
@@ -192,8 +205,7 @@ pub fn blaze_anim(s: &State, p: &mut Poses) {
     p.xrot("head", s.x_rot.to_radians());
 }
 
-/// `Ghast.explosionPower`'s `Extra::ints` slot (a named field would grow
-/// `mobs.rs`, which is over the file-size limit).
+/// `Ghast.explosionPower`'s `Extra::ints` slot.
 const EXPLOSION_POWER: usize = 0;
 
 pub fn register_ghast(m: &mut Mob) {
@@ -207,23 +219,22 @@ pub fn register_ghast(m: &mut Mob) {
     m.ai.targets.add(
         1,
         NearestTarget::player(true).when(|m, w| {
-            w.player
-                .as_ref()
+            w.selected_player()
                 .is_some_and(|p| (p.position.y - m.position.y).abs() <= 4.0)
         }),
     );
 }
 /// `Ghast.addAdditionalSaveData`: `putByte("ExplosionPower", (byte)explosionPower)`,
 /// the power the blast of the fireball it shoots uses (`LargeFireball.onHit`).
-pub fn to_nbt(m: &Mob, map: &mut horizon_world::nbt::Compound) {
+pub fn to_nbt(m: &Mob, map: &mut horizon_core::nbt::Compound) {
     map.insert(
         "ExplosionPower".into(),
-        horizon_world::nbt::Tag::Byte(m.extra.ints[EXPLOSION_POWER] as i8),
+        horizon_core::nbt::Tag::Byte(m.extra.ints[EXPLOSION_POWER] as i8),
     );
 }
 /// `Ghast.readAdditionalSaveData`: `getByteOr("ExplosionPower", (byte)1)`, any
 /// numeric tag narrowed to a byte.
-pub fn from_nbt(m: &mut Mob, tag: &horizon_world::nbt::Tag) {
+pub fn from_nbt(m: &mut Mob, tag: &horizon_core::nbt::Tag) {
     m.extra.ints[EXPLOSION_POWER] =
         i32::from(crate::save::number(tag.get("ExplosionPower")).unwrap_or(1) as i8);
 }
@@ -399,14 +410,17 @@ impl Goal for GhastShoot {
                     m.position.y + half + 0.5,
                     m.position.z + view[1] * 4.0,
                 );
-                cx.events.push(MobEvent::Projectile(Projectile::fireball(
-                    ProjectileKind::LargeFireball {
-                        power: m.extra.ints[EXPLOSION_POWER],
-                    },
-                    start,
-                    Some(Who::Mob(m.id)),
-                    dir,
-                )));
+                cx.events.push(MobEvent::Projectile(
+                    Projectile::fireball(
+                        ProjectileKind::LargeFireball {
+                            power: m.extra.ints[EXPLOSION_POWER],
+                        },
+                        start,
+                        Some(Who::Mob(m.id)),
+                        dir,
+                    )
+                    .shot_by(m.yaw, m.head_pitch),
+                ));
                 self.charge = -40;
             }
         } else if self.charge > 0 {
@@ -417,13 +431,76 @@ impl Goal for GhastShoot {
 }
 /// `GhastModel.animateTentacles`.
 pub fn ghast_anim(s: &State, p: &mut Poses) {
-    for i in 0..9 {
-        let name = format!("tentacle{i}");
-        if p.has(&name) {
-            p.xrot(&name, 0.2 * (s.age * 0.3 + i as f32).msin() + 0.4);
+    const TENTACLES: [&str; 9] = [
+        "tentacle0",
+        "tentacle1",
+        "tentacle2",
+        "tentacle3",
+        "tentacle4",
+        "tentacle5",
+        "tentacle6",
+        "tentacle7",
+        "tentacle8",
+    ];
+    for (i, name) in TENTACLES.into_iter().enumerate() {
+        if p.has(name) {
+            p.xrot(name, 0.2 * (s.age * 0.3 + i as f32).msin() + 0.4);
         }
     }
 }
 #[cfg(test)]
 #[path = "nether_ghast_power_tests.rs"]
 mod nether_ghast_power_tests;
+#[cfg(test)]
+mod blaze_goal_tests {
+    use super::super::world::with_built_test_world;
+    use super::*;
+    use std::sync::Arc;
+
+    /// `Blaze.registerGoals`' `addGoal(5, new MoveTowardsRestrictionGoal(this, 1.0))`: a blaze
+    /// outside the home its save gives it (`home_pos`, `home_radius`) heads back; inside it does
+    /// not.
+    #[test]
+    #[ignore = "daily"]
+    fn a_blaze_outside_its_home_heads_back_to_it() {
+        let mut out = Vec::new();
+        let ran = with_built_test_world(
+            &[],
+            |world, registry| {
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                for cx in -1..=4 {
+                    for cz in -1..=0 {
+                        world
+                            .chunks
+                            .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+                    }
+                }
+                for x in -8..=70 {
+                    for z in -8..=8 {
+                        world.set(x, 63, z, stone).unwrap();
+                    }
+                }
+            },
+            |w, types| {
+                let kind = Arc::new(types.types["minecraft:blaze"].clone());
+                for x in [50.5, 5.5] {
+                    let mut m = Mob::new(1, kind.clone(), Vec3::new(x, 64.0, 0.5), 0.0);
+                    register_blaze(&mut m);
+                    m.on_ground = true;
+                    m.ai.home = Some(([0, 64, 0], 16));
+                    let mut test_level = crate::health::TestLevel::new(0);
+                    let mut events = Vec::new();
+                    let level = &mut test_level.level();
+                    crate::mobs::ai::tick(&mut m, w, level, &mut events);
+                    out.push(m.ai.nav.target_pos);
+                }
+            },
+        );
+        if !ran {
+            return;
+        }
+        let target = out[0].expect("a path home");
+        assert!((0..50).contains(&target[0]), "{target:?} leads home");
+        assert_eq!(out[1], None, "it is home already");
+    }
+}

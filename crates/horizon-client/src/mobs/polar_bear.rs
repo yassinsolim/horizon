@@ -3,10 +3,10 @@
 //! hurts it and calls the adults.
 //!
 //! `extra.flag` is `DATA_STANDING_ID`, `extra.counter` the warning sound's
-//! delay, `extra.anger` the `NeutralMob` anger left and `extra.flag2` whether
-//! the player is who it is angry at. `anim.v[STAND]` is
+//! delay, `extra.anger` the `NeutralMob` anger left, `extra.angry_at` who it is
+//! angry at and `extra.flag2` whether that is the player. `anim.v[STAND]` is
 //! `clientSideStandAnimation`.
-use horizon_core::{geometry::Vec3, random::RandomSource};
+use horizon_core::geometry::Vec3;
 
 use super::{
     Mob, MobWorld, Species, Who,
@@ -47,7 +47,7 @@ pub fn register(m: &mut Mob) {
     );
     t.add(
         3,
-        NearestTarget::player(true).when(|m, _| m.extra.anger > 0 && m.extra.flag2),
+        NearestTarget::player(true).when(super::tame::angry_at_player),
     );
     t.add(
         4,
@@ -56,6 +56,7 @@ pub fn register(m: &mut Mob) {
             .reach()
             .when(|m, _| !m.is_baby()),
     );
+    t.add(5, super::golem::ResetUniversalAnger::default());
 }
 
 /// `PolarBearAttackPlayersGoal.canUse`: a polar bear cub within 8 blocks
@@ -88,13 +89,11 @@ impl Goal for PolarBearPanic {
         self.0.stop(m, cx)
     }
 }
-/// `DamageTypeTags.PANIC_ENVIRONMENTAL_CAUSES` (`armadillo::environmental`), or
-/// burning.
+/// `DamageTypeTags.PANIC_ENVIRONMENTAL_CAUSES` (`armadillo::environmental`):
+/// burning picks the water, it does not start the panic.
 fn environmental_panic(m: &Mob) -> bool {
-    m.fire_ticks > 0 && !m.kind.flags.fire_immune
-        || m.last_damage.is_some_and(|(d, t)| {
-            super::armadillo::environmental(d.kind) && i64::from(m.age) - t <= 40
-        })
+    m.last_damage
+        .is_some_and(|(d, t)| super::armadillo::environmental(d.kind) && i64::from(m.age) - t <= 40)
 }
 
 /// `PolarBear.setStanding`.
@@ -167,42 +166,20 @@ pub fn stand_box_scale(m: &Mob) -> f32 {
     }
 }
 
-/// `PolarBear.tick`: the stand animation, the warning sound's delay and
-/// `NeutralMob.updatePersistentAnger`.
+/// `PolarBear.tick`'s server half: the warning sound's delay and
+/// `NeutralMob.updatePersistentAnger`. The stand animation (`client_tick`)
+/// runs only where `level().isClientSide()`: a server's bear keeps its resting
+/// box and eye height while it rears up, so it looks at its target from there.
 pub fn ai_step(m: &mut Mob, w: &MobWorld) {
-    client_tick(m);
     if m.extra.counter > 0 {
         m.extra.counter -= 1;
     }
-    if m.ai.target.is_some() {
-        // Anger follows the target and starts over every tick it is held:
-        // 20 to 39 seconds (`PERSISTENT_ANGER_TIME`).
-        m.extra.flag2 = m.ai.target == Some(Who::Player);
-        m.extra.anger = 400 + m.random.next_int_bound(381).unwrap_or(0);
-    } else if m.extra.anger > 0 {
-        m.extra.anger -= 1;
-        if m.extra.anger == 0 {
-            stop_being_angry(m);
-        }
-    }
-    // A player in creative or spectator mode is forgiven at once.
-    if m.extra.flag2 && w.player.as_ref().is_some_and(|p| p.creative || p.spectator) {
-        stop_being_angry(m);
-    }
+    super::tame::update_persistent_anger(m, w);
+    m.extra.flag2 = m.extra.angry_at == Some(Who::Player);
 }
-/// `NeutralMob.playerDied`: a bear angry at the player (its target, kept in
-/// `flag2` until the anger ends) stops.
+/// `NeutralMob.playerDied`: a bear angry at the player stops.
 pub fn forgive_dead_player(m: &mut Mob) {
-    if m.extra.flag2 {
-        stop_being_angry(m);
-    }
-}
-/// `NeutralMob.stopBeingAngry`.
-fn stop_being_angry(m: &mut Mob) {
-    m.ai.last_hurt_by = None;
-    m.ai.last_hurt_by_ref = None;
-    m.ai.target = None;
-    super::neutral_anger::stop(m);
+    super::tame::forgive_dead_player(m);
     m.extra.flag2 = false;
 }
 

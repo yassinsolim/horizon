@@ -9,10 +9,12 @@ pub(super) fn reading() -> bool {
 pub(super) fn writing() -> bool {
     matches!(ids::active(),Some((ids,ids::Way::Down)) if ids.quirks.components_before_1_21_5)
 }
-pub(super) const TOOLTIP_FLAGS: &[i32] = &[4, 13, 14, 15, 16, 45, 47, 58, 64];
+// The components whose codec ends in a `show_in_tooltip` boolean until 1.21.4 (pinned 26.4 ids; the last is
+// jukebox_playable, whose flag 1.21.5 dropped like the others).
+pub(super) const TOOLTIP_FLAGS: &[i32] = &[4, 13, 14, 15, 16, 46, 48, 59, 65, 67];
 // The old hide_additional_tooltip hid item-specific tooltip providers.
 pub(super) const ADDITIONAL: &[i32] = &[
-    74, 79, 62, 78, 52, 51, 77, 82, 70, 71, 63, 48, 109, 76, 53, 95, 57,
+    75, 80, 63, 79, 53, 52, 78, 83, 71, 72, 64, 49, 110, 77, 54, 96, 58,
 ];
 
 pub(super) fn tooltip_ids() -> (i32, i32) {
@@ -68,7 +70,11 @@ pub(super) fn read_stack(r: &mut Reader) -> Result<Option<Stack>> {
         hidden.dedup();
         stack.added.push((
             component::TOOLTIP_DISPLAY,
-            Component::TooltipDisplay { hide, hidden },
+            Component::TooltipDisplay {
+                split: true,
+                hide,
+                hidden,
+            },
         ));
     }
     for _ in 0..negative {
@@ -102,7 +108,13 @@ pub(super) fn read_added_legacy(raw: i32, r: &mut Reader) -> Result<Option<(i32,
         older_layout(kind, r)?
     };
     let component = match layout {
-        Older::Dropped => return Ok(None),
+        Older::Dropped => {
+            // The component goes, its trailing flag is still on the wire.
+            if TOOLTIP_FLAGS.contains(&kind) {
+                r.bool()?;
+            }
+            return Ok(None);
+        }
         Older::Rewritten(bytes) => {
             let _pinned = ids::pinned();
             Component::read(kind, &mut Reader::new(&bytes))?
@@ -124,8 +136,8 @@ pub(super) fn read_component(kind: i32, r: &mut Reader) -> Result<Component> {
                 ));
             }
             Ok(Component::Trim {
-                material: material - 1,
-                pattern: pattern - 1,
+                material: ids::synced_up("minecraft:trim_material", material - 1),
+                pattern: ids::synced_up("minecraft:trim_pattern", pattern - 1),
             })
         }
         _ => Component::read(kind, r),
@@ -144,13 +156,13 @@ pub(super) fn write_stack(stack: Option<&Stack>, w: &mut Writer) {
     }
     let tooltip = stack.component(component::TOOLTIP_DISPLAY);
     let (hide, hidden) = match tooltip {
-        Some(Component::TooltipDisplay { hide, hidden }) => (*hide, hidden.as_slice()),
+        Some(Component::TooltipDisplay { hide, hidden, .. }) => (*hide, hidden.as_slice()),
         _ => (false, &[][..]),
     };
     let added: Vec<_> = stack
         .added
         .iter()
-        .filter(|(kind, _)| ids::component(*kind) >= 0)
+        .filter(|(kind, value)| sendable_added(*kind, value))
         .collect();
     let additional = hidden.iter().any(|kind| ADDITIONAL.contains(kind));
     let (additional_id, hide_id) = tooltip_ids();
@@ -202,7 +214,8 @@ fn block_set(r: &mut Reader, w: &mut Writer) -> Result<()> {
     if n == 0 {
         w.string(&r.string(32767)?);
     } else {
-        let n = usize::try_from(n - 1).map_err(|_| Error::new("negative holder set"))?;
+        let n =
+            usize::try_from(n.wrapping_sub(1)).map_err(|_| Error::new("negative holder set"))?;
         if n > r.remaining() {
             return Err(Error::new("holder set past the end"));
         }
@@ -248,6 +261,10 @@ pub(super) fn rewrite(kind: i32, r: &mut Reader, up: bool) -> Result<Vec<u8>> {
                 w.varint(0);
                 w.varint(0);
             } else {
+                // The bytes are pinned ones being rewritten down: their matcher
+                // kinds are pinned ids, spent here (the matchers are dropped), so
+                // they are read as pinned, not down-mapped first.
+                let _pinned = ids::unrenumbered();
                 skip::component_matchers(r)?;
             }
         }
@@ -296,6 +313,42 @@ mod tests {
         }
     }
 
+    /// 1.21.4's JukeboxPlayable.STREAM_CODEC (EitherHolder, then `showInTooltip`; read off the 1.21.4 client jar)
+    /// is the pinned holder with the flag after it, which the pinned patch keeps in tooltip_display.
+    #[test]
+    fn a_jukebox_playable_ends_in_its_tooltip_flag_until_1_21_4() {
+        // Item 879, one component (jukebox_playable, 52 in 1.21.4): holder flag 1, entry 1, then shown or hidden.
+        for (old, hidden) in [
+            ([1, 0xef, 6, 1, 0, 52, 1, 2, 1], Vec::new()),
+            (
+                [1, 0xef, 6, 1, 0, 52, 1, 2, 0],
+                vec![component::JUKEBOX_PLAYABLE],
+            ),
+        ] {
+            let mut r = Reader::new(&old);
+            let stack = {
+                let _up = ids::renumbering(ServerVersion::V1_21_4.ids().unwrap(), Way::Up);
+                Slot::read(&mut r).unwrap().unwrap()
+            };
+            assert_eq!(r.remaining(), 0, "{hidden:?}");
+            assert!(stack.component(component::JUKEBOX_PLAYABLE).is_some());
+            assert_eq!(
+                stack.component(component::TOOLTIP_DISPLAY),
+                (!hidden.is_empty()).then_some(&Component::TooltipDisplay {
+                    split: true,
+                    hide: false,
+                    hidden: hidden.clone()
+                }),
+            );
+            let mut w = Writer::new();
+            {
+                let _down = ids::renumbering(ServerVersion::V1_21_4.ids().unwrap(), Way::Down);
+                Slot::write(&Some(stack), &mut w);
+            }
+            assert_eq!(w.data, old, "{hidden:?}");
+        }
+    }
+
     #[test]
     fn legacy_pots_and_removed_map_colors_keep_the_following_component_aligned() {
         // Raw ids from each official registry report. PotDecorations writes four item ids;
@@ -328,9 +381,21 @@ mod tests {
             };
             assert_eq!(r.remaining(), 0, "{version:?}");
             let mut expected = Writer::new();
-            expected.bytes(&[1, 1, 2, 0, 76, 1]);
-            expected.varint(1598); // Pinned angler_pottery_sherd.
-            expected.bytes(&[1, 0, 0, 0, 0, 0, 3, 17]);
+            expected.varint(1);
+            expected.varint(1);
+            expected.varint(2);
+            expected.varint(0);
+            expected.varint(component::POT_DECORATIONS);
+            expected.bool(true);
+            expected.varint(1626); // Pinned angler_pottery_sherd.
+            expected.varint(1);
+            expected.varint(0);
+            expected.varint(0);
+            for _ in 0..3 {
+                expected.bool(false);
+            }
+            expected.varint(component::DAMAGE);
+            expected.varint(17);
             let expected = Slot::read(&mut Reader::new(&expected.data)).unwrap();
             assert_eq!(stack, expected, "{version:?}");
 
@@ -359,6 +424,39 @@ mod tests {
             expected_old.bytes(&[3, 17]);
             assert_eq!(down.data, expected_old.data, "{version:?}");
         }
+    }
+
+    /// A pinned can-break whose exact matcher names a component the down
+    /// mapping would renumber to a different pinned kind (dyed_color 47 ->
+    /// 1.21.4's 34, pinned glider): the matcher is spent with the pinned
+    /// codec and dropped, and the block set is renumbered — not the pinned
+    /// bytes verbatim.
+    #[test]
+    fn a_pinned_can_break_matcher_is_spent_as_pinned_when_written_down() {
+        let mut raw = Writer::new();
+        raw.varint(1); // one predicate
+        raw.bool(true); // a block set follows
+        raw.varint(2); // one block, pinned id 24
+        raw.varint(24);
+        raw.bool(false); // no block-state properties
+        raw.bool(false); // no NBT predicate
+        raw.varint(1); // one exact matcher
+        raw.varint(component::DYED_COLOR);
+        raw.i32(0x0102_0304);
+        raw.varint(0); // no component predicates
+        let mut expected = Writer::new();
+        expected.varint(1);
+        expected.bool(true);
+        expected.varint(2);
+        expected.varint(23); // block 24 in 1.21.4's numbering
+        expected.bool(false);
+        expected.bool(false);
+        let mut w = Writer::new();
+        {
+            let _down = ids::renumbering(ServerVersion::V1_21_4.ids().unwrap(), Way::Down);
+            write_component(component::CAN_BREAK, &Component::Raw(raw.data), &mut w);
+        }
+        assert_eq!(w.data, expected.data);
     }
 
     #[test]
@@ -403,8 +501,9 @@ mod tests {
                 .unwrap()
                 .component(component::TOOLTIP_DISPLAY),
             Some(&Component::TooltipDisplay {
+                split: true,
                 hide: true,
-                hidden: vec![4, 13, 47]
+                hidden: vec![4, 13, 48]
             })
         );
         let mut w = Writer::new();
@@ -431,10 +530,10 @@ mod tests {
                 let _up = ids::renumbering(version.ids().unwrap(), Way::Up);
                 Template::read(&mut Reader::new(&old.data)).unwrap()
             };
-            assert_eq!((stack.item, stack.count), (473, 3));
+            assert_eq!((stack.item, stack.count), (489, 3));
             let mut pinned = Writer::new();
             Template::write(&stack, &mut pinned);
-            assert_eq!(pinned.data, [0xd9, 3, 3, 0, 0]);
+            assert_eq!(pinned.data, [0xe9, 3, 3, 0, 0]);
             let mut down = Writer::new();
             {
                 let _down = ids::renumbering(version.ids().unwrap(), Way::Down);
@@ -513,7 +612,10 @@ mod tests {
                 Slot::read(&mut r).unwrap()
             };
             assert_eq!(r.remaining(), 0, "{label}");
-            let mut expected = Slot::read(&mut Reader::new(&pinned)).unwrap();
+            let mut expected = {
+                let _up = ids::renumbering(ServerVersion::V26_3.ids().unwrap(), Way::Up);
+                Slot::read(&mut Reader::new(&pinned)).unwrap()
+            };
             let mut actual = stack.clone();
             actual
                 .as_mut()
@@ -622,7 +724,10 @@ mod tests {
                 Slot::read(&mut r).unwrap()
             };
             assert_eq!(r.remaining(), 0, "{label}");
-            let mut expected = Slot::read(&mut Reader::new(&pinned)).unwrap();
+            let mut expected = {
+                let _up = ids::renumbering(ServerVersion::V26_3.ids().unwrap(), Way::Up);
+                Slot::read(&mut Reader::new(&pinned)).unwrap()
+            };
             let mut actual = stack.clone();
             actual
                 .as_mut()

@@ -8,12 +8,12 @@
 use std::path::{Path, PathBuf};
 
 /// `Limits::downlevel_defaults().max_inter_stage_shader_variables`, the least a GPU offers.
-const LIMIT: u32 = 15;
+pub(in crate::gfx) const LIMIT: u32 = 15;
 
 /// One entry point's variables: the user-defined `@location`s and the built-ins wgpu counts.
 #[derive(Debug, PartialEq, Eq)]
-struct Interface {
-    entry: String,
+pub(in crate::gfx) struct Interface {
+    pub(in crate::gfx) entry: String,
     /// Vertex outputs or fragment inputs, user-defined.
     user: u32,
     /// The fragment stage's `front_facing`, `sample_index`, `sample_mask` and `primitive_index`
@@ -22,7 +22,7 @@ struct Interface {
 }
 
 impl Interface {
-    fn total(&self) -> u32 {
+    pub(in crate::gfx) fn total(&self) -> u32 {
         self.user + self.built_ins
     }
 }
@@ -49,7 +49,7 @@ fn is_location(binding: &naga::Binding) -> bool {
 }
 
 /// The stage interface of every vertex and fragment entry point of `source`.
-fn interfaces(source: &str) -> Vec<Interface> {
+pub(in crate::gfx) fn interfaces(source: &str) -> Vec<Interface> {
     let module = naga::front::wgsl::parse_str(source).unwrap();
     let mut out = Vec::new();
     for entry in &module.entry_points {
@@ -61,6 +61,14 @@ fn interfaces(source: &str) -> Vec<Interface> {
                     .iter()
                     .flat_map(|r| bindings(&module, &r.binding, r.ty))
                     .collect();
+                (outputs.iter().filter(|b| is_location(b)).count(), 0)
+            }
+            naga::ShaderStage::Mesh => {
+                let outputs = entry
+                    .mesh_info
+                    .as_ref()
+                    .map(|info| bindings(&module, &None, info.vertex_output_type))
+                    .unwrap_or_default();
                 (outputs.iter().filter(|b| is_location(b)).count(), 0)
             }
             naga::ShaderStage::Fragment => {
@@ -105,16 +113,26 @@ fn composed() -> Vec<(&'static str, Vec<&'static str>, String)> {
             vec!["hdr.wgsl", "hdr_light.wgsl"],
             super::hdr::shader(),
         ),
+        (
+            "HDR emission thresholds",
+            vec!["hdr_stats.wgsl"],
+            super::hdr_stats::shader(),
+        ),
         ("terrain", vec!["terrain.wgsl"], super::terrain_shader()),
         (
             "stars",
             vec!["stars.wgsl"],
-            include_str!("../hdr_light.wgsl").to_owned() + include_str!("stars.wgsl"),
+            super::wgsl_prefix::HDR_LIGHT.to_owned() + include_str!("stars.wgsl"),
         ),
         (
             "custom sky",
             vec!["custom_sky.wgsl"],
-            include_str!("../hdr_light.wgsl").to_owned() + include_str!("custom_sky.wgsl"),
+            super::wgsl_prefix::HDR_LIGHT.to_owned() + include_str!("custom_sky.wgsl"),
+        ),
+        (
+            "mod celestial",
+            vec!["mod_celestial.wgsl"],
+            super::wgsl_prefix::HDR_LIGHT.to_owned() + include_str!("mod_celestial.wgsl"),
         ),
         ("entity", vec!["entity.wgsl"], entity.clone()),
         (
@@ -126,6 +144,11 @@ fn composed() -> Vec<(&'static str, Vec<&'static str>, String)> {
             "static entity",
             vec!["entity.wgsl", "static_entity.wgsl"],
             entity.clone() + include_str!("../static_entity.wgsl"),
+        ),
+        (
+            "prepared model",
+            vec!["entity.wgsl", "prepared_model.wgsl"],
+            entity.clone() + include_str!("../prepared_model.wgsl"),
         ),
         (
             "improved transparency clouds",
@@ -149,31 +172,52 @@ fn composed() -> Vec<(&'static str, Vec<&'static str>, String)> {
             vec!["terrain.wgsl", "visbuffer.wgsl"],
             super::terrain_shader() + include_str!("../visbuffer.wgsl"),
         ),
-        // Ray tracing's unpacking of sections into its store (gfx/ray_scene.rs's `Unpacker`).
+        // Ray tracing's unpacking of sections into its store (gfx/rt/scene.rs's `Unpacker`).
         (
             "ray tracing unpack",
             vec!["terrain.wgsl", "rt_unpack.wgsl"],
-            super::surface_setup::ray_query::ray_scene::unpack_shader(),
-        ),
-        // A native mod's world warp (gfx/world_warp.rs): its copies with the plainest warp.
-        (
-            "world warp terrain",
-            vec![
-                "terrain.wgsl",
-                "world_warp.wgsl",
-                "world_warp_fragment.wgsl",
-            ],
-            super::world_warp::terrain_shader(super::world_warp::IDENTITY).unwrap(),
+            super::rt::scene::unpack_shader(),
         ),
         (
-            "world warp entities",
-            vec!["entity.wgsl", "static_entity.wgsl", "world_warp.wgsl"],
-            super::world_warp::entity_shader(super::world_warp::IDENTITY).unwrap(),
+            "terrain mesh shader",
+            vec!["terrain.wgsl", "terrain_mesh.wgsl"],
+            super::surface_setup::mesh_shader::shader(),
+        ),
+        (
+            "visibility buffer mesh shader",
+            vec!["terrain.wgsl", "terrain_mesh.wgsl", "terrain_vis_mesh.wgsl"],
+            super::surface_setup::mesh_shader::vis_shader(),
+        ),
+        (
+            "terrain mesh culling",
+            vec!["terrain_mesh_cull.wgsl"],
+            super::surface_setup::mesh_shader::cull_shader_with(Default::default()),
+        ),
+        (
+            "frame interpolation",
+            vec!["frame_gen/interpolation.wgsl"],
+            super::world_warp::with_warp(include_str!("frame_gen/interpolation.wgsl")),
+        ),
+        (
+            "motion vectors",
+            vec!["frame_gen/motion.wgsl"],
+            super::world_warp::with_warp(include_str!("frame_gen/motion.wgsl")),
+        ),
+        (
+            "world post-processing",
+            vec!["world_post.wgsl"],
+            super::world_warp::with_warp(include_str!("../world_post.wgsl")),
         ),
         (
             "world primitives",
             vec!["world_primitives.wgsl"],
             super::world_primitives::shader(),
+        ),
+        // A native pack's entity stage (gfx/native_entity.rs), around vanilla's own.
+        (
+            "native pack entities",
+            vec!["entity.wgsl", "static_entity.wgsl"],
+            super::native_entity::tests::shader(super::native_entity::tests::VANILLA),
         ),
         (
             "improved transparency world border",
@@ -215,7 +259,10 @@ fn audited() -> Vec<(String, Vec<Interface>)> {
         let name = file.file_name().unwrap().to_string_lossy().into_owned();
         let source = std::fs::read_to_string(&file).unwrap();
         let alone = naga::front::wgsl::parse_str(&source).is_ok();
-        let part = composed.iter().any(|(_, parts, _)| parts.contains(&&*name));
+        // frame_gen/motion.wgsl and tfr/motion.wgsl are different shaders.
+        let part = composed
+            .iter()
+            .any(|(_, parts, _)| parts.iter().any(|part| file.ends_with(part)));
         assert!(
             alone || part,
             "{name} needs other files' declarations: add its assembly to `composed`"
@@ -228,6 +275,7 @@ fn audited() -> Vec<(String, Vec<Interface>)> {
 }
 
 #[test]
+#[ignore = "daily"]
 fn no_pipeline_exceeds_the_weakest_gpus_inter_stage_limit() {
     let mut over = Vec::new();
     for (shader, entries) in audited() {
@@ -244,6 +292,30 @@ fn no_pipeline_exceeds_the_weakest_gpus_inter_stage_limit() {
         }
     }
     assert!(over.is_empty(), "over the limit:\n{}", over.join("\n"));
+}
+
+// Check these assemblies without a full daily scan. The compute-only passes have
+// no inter-stage variables, so check their parsed entry points too.
+#[test]
+fn the_audit_parses_the_assembled_passes() {
+    let shaders = composed();
+    for (file, entry) in [
+        ("mod_celestial.wgsl", "fs_celestial_layer"),
+        ("terrain_mesh_cull.wgsl", "cs_cull_meshlets_phase1"),
+        ("frame_gen/interpolation.wgsl", "interpolate_pass"),
+        ("frame_gen/motion.wgsl", "fs_motion"),
+        ("world_post.wgsl", "fs_taa"),
+    ] {
+        let (_, _, source) = shaders
+            .iter()
+            .find(|(_, parts, _)| parts.contains(&file))
+            .unwrap_or_else(|| panic!("missing assembly for {file}"));
+        let module = naga::front::wgsl::parse_str(source).unwrap();
+        assert!(
+            module.entry_points.iter().any(|ep| ep.name == entry),
+            "{entry}"
+        );
+    }
 }
 
 /// The audit counts what wgpu counts (the failure of #8195: 15 user-defined + `FrontFacing`).

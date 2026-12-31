@@ -1,4 +1,4 @@
-// Appended to terrain.wgsl (gfx/ray_scene.rs's `Unpacker`): the solid quads of sections
+// Appended to terrain.wgsl (gfx/rt/scene.rs's `Unpacker`): the solid quads of sections
 // about to get a BLAS, written into their slots of the ray tracing scene's store as plain
 // vertices (`TerrainVertex`, six words each), so ray tracing keeps the section arena in its
 // compact layout. `section_corner` reads a corner exactly as the solid draws do, from a record
@@ -22,11 +22,12 @@ struct RtJob {
         return;
     }
     let c = section_corner(job.base + id.x).c;
+    let inputs = corner_inputs(c);
     let o = (job.out + id.x) * 6u;
     rt_out[o] = c.p.x;
     rt_out[o + 1u] = c.p.y;
     rt_out[o + 2u] = c.p.z;
-    rt_out[o + 3u] = c.r.x;
+    rt_out[o + 3u] = inputs.uv.x | (inputs.uv.y << 16u);
     rt_out[o + 4u] = c.r.y;
     rt_out[o + 5u] = c.r.z;
 }

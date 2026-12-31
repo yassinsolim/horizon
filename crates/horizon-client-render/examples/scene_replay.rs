@@ -20,7 +20,7 @@ use horizon_client_render::{
     assets::{Assets, RenderAssets},
     biome::Biomes,
     blocks::BlockFacts,
-    chunk::{BIOME_STRATEGY, Chunk, ColumnLayout, Light, block_strategy},
+    chunk::{BIOME_STRATEGY, BLOCK_BIOME_STRATEGY, Chunk, ColumnLayout, Light, block_strategy},
     fast_hash::{FxHashMap, FxHashSet},
     gfx::{
         PreparedTextures, Renderer, ScreenshotRequest,
@@ -38,12 +38,6 @@ use horizon_core::{
     biome::{BiomeZoom, obfuscate_seed},
     paletted::PalettedContainer,
 };
-use horizon_world::{
-    chunk::BlockState,
-    nbt::{Limits, NamedTag, Tag},
-    region::RegionFile,
-    registry::BlockRegistry,
-};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -58,6 +52,10 @@ use winit::{
     event::WindowEvent,
     event_loop::{ActiveEventLoop, EventLoop},
     window::{Window, WindowId},
+};
+use {
+    horizon_core::nbt::{Limits, NamedTag, Tag},
+    horizon_world::{chunk::BlockState, region::RegionFile, registry::BlockRegistry},
 };
 
 // The game's allocator, so that `--memory`'s footprint is the game's: the system heap kept
@@ -186,7 +184,9 @@ fn replay(window: Arc<Window>) -> Result<(), Box<dyn std::error::Error>> {
     let root = o.root.clone().unwrap_or_else(|| settings.resources.clone());
     let loading = Instant::now();
     let assets = Assets::load(&root)?;
-    let render = assets.reload(&root)?;
+    let render = assets.reload(&horizon_assets::resource_source::ResourceRoot::directory(
+        root.to_path_buf(),
+    ))?;
     if AtlasCheck::of(&render) != settings.atlas {
         return Err(format!(
             "the block sprites at {} are not the ones the capture was made with (resource packs \
@@ -350,7 +350,7 @@ fn replay(window: Arc<Window>) -> Result<(), Box<dyn std::error::Error>> {
     }
     let loaded_ms = ms(loading.elapsed());
 
-    let hud = HudBatch::new([width, height]);
+    let hud = HudBatch::scratch([width, height]);
     let mut views = Vec::new();
     for &offset in &o.yaw_offsets {
         let mut frame = scene.frame(&hud);
@@ -401,7 +401,11 @@ fn replay(window: Arc<Window>) -> Result<(), Box<dyn std::error::Error>> {
                     break;
                 }
             }
-            match renderer.screenshot_result.take() {
+            let result = renderer
+                .screenshot_result
+                .take()
+                .map(|result| result.and_then(|pending| pending.save().map_err(|e| e.to_string())));
+            match result {
                 Some(Ok(_)) => {}
                 Some(Err(e)) => notes.push(format!("screenshot: {e}")),
                 None => notes.push("screenshot: not saved".into()),
@@ -595,8 +599,10 @@ fn remesh(
 ) -> Result<FxHashMap<[i32; 3], SectionMesh>, Box<dyn std::error::Error>> {
     let facts = BlockFacts::load(root, assets.registry)?;
     let visibility = models::load_visibility(root, assets.registry)?;
-    let tables = MeshTables::new(assets, render, &facts, visibility)?;
-    let biomes = Biomes::load(root)?;
+    let tables = MeshTables::new(assets, render, &facts, visibility, None)?;
+    let biomes = Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
+        root.to_path_buf(),
+    ))?;
     let seed = world_seed(save).unwrap_or_else(|| {
         eprintln!(
             "scene_replay: no seed in {}, biome blending uses 0",
@@ -687,6 +693,7 @@ fn remesh(
                         shader_pack_lighting: false,
                         separate_ao: false,
                         shader_pack: false,
+                        looks: false,
                         assets,
                         render,
                         tables: &tables,
@@ -699,6 +706,9 @@ fn remesh(
                         opaque_ice: false,
                         translucent_layers: &[],
                         leaf_culling,
+                        hidden_states: &[],
+                        part_tables: Default::default(),
+                        model_data: &[],
                     };
                     let mut scratch = MeshScratch::default();
                     let mut out = Vec::new();
@@ -763,7 +773,9 @@ fn decode(root: &NamedTag, registry: &BlockRegistry, biomes: &Biomes) -> Option<
         Some(Tag::String(s)) => Some(s.to_string_lossy().to_string()),
         _ => None,
     };
-    if text(tag.get("Status")).is_some_and(|s| s != "minecraft:full" && s != "full") {
+    if text(tag.get("status").or_else(|| tag.get("Status")))
+        .is_some_and(|s| s != "minecraft:full" && s != "full")
+    {
         return None;
     }
     if tag.get("isLightOn") != Some(&Tag::Byte(1)) {
@@ -831,8 +843,13 @@ fn decode(root: &NamedTag, registry: &BlockRegistry, biomes: &Biomes) -> Option<
                 })
                 .collect();
             let data = longs(b.get("data"));
+            let strategy = if matches!(tag.get("DataVersion"), Some(Tag::Int(5116..))) {
+                BLOCK_BIOME_STRATEGY
+            } else {
+                BIOME_STRATEGY
+            };
             if let Ok(container) =
-                PalettedContainer::from_packed(BIOME_STRATEGY, palette, data.as_deref())
+                PalettedContainer::from_packed(strategy, palette, data.as_deref())
             {
                 target.biomes = container;
             }
@@ -861,7 +878,7 @@ fn decode(root: &NamedTag, registry: &BlockRegistry, biomes: &Biomes) -> Option<
             }
         }
         let section = Arc::make_mut(&mut chunk.sections[si]);
-        section.light = Light::Full(data);
+        section.light = Light::from_slice(&data);
         section.compact();
     }
     chunk.lit = true;

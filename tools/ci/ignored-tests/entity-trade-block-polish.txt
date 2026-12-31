@@ -1,0 +1,13 @@
+# Conversions, tridents, shields, guest trades and block items that need prepared resources.
+horizon-client game::block_items::item_block_state_tests::an_unknown_block_state_value_leaves_the_others_applied lib daily resources
+horizon-client game::brush::tests::a_new_block_in_a_half_brushed_ones_place_starts_unbrushed lib daily resources
+horizon-client game::creatures::conversion_identity::tests::a_converted_mob_keeps_its_custom_data lib daily resources
+horizon-client game::creatures::conversion_identity::tests::a_converted_mob_keeps_its_portal_cooldown lib daily resources
+horizon-client game::lan_trading::tests::a_spectators_or_a_dead_players_click_does_not_trade lib daily resources
+horizon-client game::shield::durability_tests::a_stunned_ravager_and_its_blocker_are_pushed_apart lib daily resources
+horizon-client game::spill::tests::a_broken_playlist_jukebox_drops_its_record_above_the_container lib daily resources
+horizon-client game::trident::tests::a_trident_does_not_bounce_off_an_enderman lib daily resources
+horizon-client game::trident::tests::a_trident_is_picked_up_from_the_players_pickup_area lib daily resources
+horizon-client game::trident::tests::a_trident_passes_a_player_its_owner_may_not_harm lib daily resources
+horizon-client game::trident::tests::a_trident_passes_the_mount_of_an_owner_it_has_not_left lib daily resources
+horizon-client-lib mobs::cube::golem_touch_tests::halves_of_a_bucketed_sulfur_cube_keep_from_bucket lib daily resources

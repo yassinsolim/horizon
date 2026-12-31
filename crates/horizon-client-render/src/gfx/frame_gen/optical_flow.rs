@@ -120,6 +120,7 @@ fn texture(
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
         .create_view(&Default::default())
 }
@@ -486,12 +487,31 @@ pub(super) mod tests {
         .unwrap();
     }
 
-    /// A device with WebGPU's default limits (what every GPU wgpu runs on has), or `None`
-    /// without a GPU.
+    /// A default-limits device that can write the optical-flow storage format,
+    /// or `None` with an observable reason when no suitable adapter is available.
     pub fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = crate::gfx::test_gpu::instance();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        pollster::block_on(adapter.request_device(&Default::default())).ok()
+        let adapter = crate::gfx::test_gpu::adapter()?;
+        if !crate::gfx::test_gpu::supports_texture_usage(
+            &adapter,
+            wgpu::TextureFormat::Rg32Sint,
+            wgpu::TextureUsages::STORAGE_BINDING,
+        ) {
+            crate::gfx::test_gpu::skip_or_fail("adapter lacks Rg32Sint STORAGE_BINDING");
+            return None;
+        }
+        if !adapter
+            .get_texture_format_features(wgpu::TextureFormat::Rg32Sint)
+            .flags
+            .contains(wgpu::TextureFormatFeatureFlags::STORAGE_WRITE_ONLY)
+        {
+            let info = adapter.get_info();
+            crate::gfx::test_gpu::skip_or_fail(format_args!(
+                "{} / {:?} lacks Rg32Sint storage write access",
+                info.name, info.backend
+            ));
+            return None;
+        }
+        crate::gfx::test_gpu::request_device(&adapter, &Default::default())
     }
 
     /// Noise in 4x4 pixel cells, moved by `shift` pixels: what was at `p` is at `p + shift`.
@@ -540,6 +560,7 @@ pub(super) mod tests {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         queue.write_texture(
             texture.as_image_copy(),
@@ -636,6 +657,7 @@ pub(super) mod tests {
     /// (-16, -8), and nothing reads as a scene change. A much darker frame then does.
     #[test]
     fn finds_a_shift_and_a_scene_change() {
+        let _gpu = crate::gfx::test_gpu::lock();
         let Some((device, queue)) = device() else {
             return;
         };
@@ -673,6 +695,7 @@ pub(super) mod tests {
 
     #[test]
     fn repeated_cuts_and_stable_frames_update_the_history() {
+        let _gpu = crate::gfx::test_gpu::lock();
         let Some((device, queue)) = device() else {
             return;
         };

@@ -1,13 +1,16 @@
 //! `neighborChanged`, `onPlace`, `affectNeighborsAfterRemoval` and
 //! `updateIndirectNeighbourShapes` for the overriding vanilla classes.
-use super::{
-    LevelAccess, LevelEvent, Sim,
-    classes::Class,
-    states::BlockId,
-    update::{below, rel},
-};
 use crate::registry::BlockStateId;
 use horizon_core::{geometry::Direction, position::BlockPos, random::RandomSource};
+use {
+    super::{
+        LevelAccess, LevelEvent, Sim,
+        classes::Class,
+        states::BlockId,
+        update::{below, rel},
+    },
+    horizon_core::neighbour_update::NeighbourUpdate,
+};
 
 impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     /// `BlockState.handleNeighborChanged`.
@@ -28,8 +31,17 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         orientation: Option<super::orientation::Orientation>,
         moved: bool,
     ) {
-        self.level
-            .observe_neighbor_changed(pos, state, changed, moved);
+        if self
+            .level
+            .observe_neighbor_changed(self.ticks, pos, state, changed, moved)
+            && self.state(pos) != state
+        {
+            return;
+        }
+        if self.level.template_suppressed(state) {
+            self.level.send_block_updated(pos);
+            return;
+        }
         let b = self.b;
         let block = b.block(state);
         let chain = &b.data(state).chain;
@@ -82,6 +94,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     }
                 }
                 Class::Hopper => self.hopper_check_powered(pos, state),
+                Class::Jukebox => self.jukebox_neighbor_changed(pos, state),
                 Class::Liquid => self.liquid_block_changed(pos, state),
                 Class::Note => self.note_neighbor_changed(pos, state),
                 Class::PistonBase => self.piston_check_if_extend(pos, state),
@@ -98,7 +111,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 Class::RedstoneLamp => self.lamp_neighbor_changed(pos, state),
                 Class::RedstoneTorch => self.torch_neighbor_changed(pos, state),
                 Class::RedstoneWire => {
-                    if self.level.redstone_experiments() && changed == b.named.redstone_wire {
+                    // RedStoneWireBlock.neighborChanged: a client's wire keeps the power the
+                    // server sent (#16864).
+                    if self.level.is_client_side()
+                        || self.level.redstone_experiments() && changed == b.named.redstone_wire
+                    {
                         return;
                     }
                     if self.can_survive(state, pos) {
@@ -121,9 +138,35 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
 
     /// `BlockState.onPlace`.
     pub fn on_place(&mut self, state: BlockStateId, pos: BlockPos, old: BlockStateId, moved: bool) {
+        // A TNT template would prime where a piston lands it, a rail's would reshape.
+        if self.level.template_suppressed(state) {
+            return;
+        }
         let b = self.b;
+        // A mod block's part runs first, as a Java `onPlace` override does before or instead of
+        // its `super` call.
+        let placed = b.block(state);
+        let (mut state, mut handled) = (state, false);
+        self.level
+            .before_on_place(self.ticks, pos, &mut state, old, moved, &mut handled);
+        if handled || b.block(state) != placed {
+            return;
+        }
         let block = b.block(state);
         let same = b.block(old) == block;
+        if !same
+            && !b.data(state).is(Class::CarvedPumpkin)
+            && self
+                .level
+                .golem_heads()
+                .is_some_and(|heads| b.in_set(state, heads))
+        {
+            self.emit(LevelEvent::BlockEvent {
+                pos,
+                state,
+                kind: "golem",
+            });
+        }
         let chain = &b.data(state).chain;
         for &class in chain.iter() {
             match class {
@@ -209,7 +252,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 }
                 Class::RedstoneTorch => self.torch_notify_neighbors(pos, state),
                 Class::RedstoneWire => {
-                    if !same {
+                    if !same && !self.level.is_client_side() {
                         self.wire_update_power(pos, state, None, true);
                         for direction in [Direction::Up, Direction::Down] {
                             self.update_neighbors_at(rel(pos, direction), block);
@@ -228,8 +271,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     state,
                     kind: "golem",
                 }),
+                // SnifferEggBlock.onPlace; `hatchBoost` tests the block below
+                // against `#sniffer_egg_hatch_boost`, which data packs may change.
                 Class::SnifferEgg => {
-                    let boosted = b.is_block(self.below_state(pos), b.named.moss_block);
+                    let boosted =
+                        b.in_world_tag(self.below_state(pos), "minecraft:sniffer_egg_hatch_boost");
                     if boosted {
                         self.level_event(3009, pos, 0);
                     }
@@ -293,8 +339,41 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         }
     }
 
-    /// `BlockState.affectNeighborsAfterRemoval`.
+    /// `BlockState.affectNeighborsAfterRemoval`: the block's own class first, as an override's
+    /// `super` call, then the updates a mod's part asked for, in the order it asked.
+    /// Vanilla takes a `ServerLevel`, so client-side levels skip it.
     pub fn affect_neighbors_after_removal(
+        &mut self,
+        state: BlockStateId,
+        pos: BlockPos,
+        moved: bool,
+    ) {
+        if self.level.is_client_side() {
+            return;
+        }
+        self.class_affect_neighbors_after_removal(state, pos, moved);
+        let mut updates = Vec::new();
+        self.level
+            .affect_neighbors_after_removal(pos, state, moved, &mut updates);
+        let block = self.b.block(state);
+        for update in updates {
+            self.neighbour_update(pos, block, update);
+        }
+    }
+
+    /// One `NeighbourUpdate` from `pos`, `block` being the block vanilla passes as the one that
+    /// changed there.
+    pub fn neighbour_update(&mut self, pos: BlockPos, block: BlockId, update: NeighbourUpdate) {
+        match update {
+            NeighbourUpdate::OutputSignal => self.update_neighbour_for_output_signal(pos, block),
+            NeighbourUpdate::Neighbours => self.update_neighbors_at(pos, block),
+            NeighbourUpdate::NeighboursExcept(skip) => {
+                self.update_neighbors_at_except(pos, block, skip)
+            }
+        }
+    }
+
+    fn class_affect_neighbors_after_removal(
         &mut self,
         state: BlockStateId,
         pos: BlockPos,
@@ -423,19 +502,24 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     }
 
     /// `ServerPlayerGameMode.destroyBlock`: `playerWillDestroy` then
-    /// `removeBlock`. Drops are the caller's (tool-dependent loot).
+    /// `removeBlock`. Drops are the caller's (tool-dependent loot). `will_destroy`
+    /// is the state a block's own `playerWillDestroy` handed on, when the caller
+    /// ran it; the block in the world otherwise.
     pub(crate) fn player_destroy(
         &mut self,
         pos: BlockPos,
+        will_destroy: Option<BlockStateId>,
         creative: bool,
         correct_tool: bool,
+        source: Option<super::LevelEventPlayer>,
     ) -> bool {
         let b = self.b;
         let p = b.props;
-        let state = self.state(pos);
-        if b.is_air(state) {
+        let current = self.state(pos);
+        if b.is_air(current) {
             return false;
         }
+        let state = will_destroy.unwrap_or(current);
         let data = b.data(state);
         // DoorBlock also clears the bottom half when the tool would not drop it.
         if ((creative && data.is(Class::DoublePlant))
@@ -453,7 +537,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     b.air()
                 };
                 self.set_block(bottom, replacement, 35);
-                self.level_event(2001, bottom, bottom_state.0 as i32);
+                self.level_event_from(source, 2001, bottom, bottom_state.0 as i32);
             }
         }
         if creative && data.is(Class::AbstractBed) && b.table.text(state, p.part) == "foot" {
@@ -461,7 +545,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             let head = self.state(head_pos);
             if b.is_block(head, b.block(state)) && b.table.text(head, p.part) == "head" {
                 self.set_block(head_pos, b.air(), 35);
-                self.level_event(2001, head_pos, head.0 as i32);
+                self.level_event_from(source, 2001, head_pos, head.0 as i32);
             }
         }
         // PistonHeadBlock.playerWillDestroy: in creative, destroy the base piston
@@ -474,16 +558,18 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             }
         }
         // TntBlock.playerWillDestroy: unstable TNT primes unless instabuild.
+        // The block goes below whether or not the prime lit a fuse.
         if !creative && data.is(Class::Tnt) && b.table.bool(state, p.unstable) {
             self.prime_tnt(pos);
         }
-        // BaseFireBlock emits extinguish and suppresses generic destroy particles/sound.
-        if data.is(Class::BaseFire) {
-            self.level_event(1009, pos, 0);
-        } else {
-            self.level_event(2001, pos, state.0 as i32);
-        }
-        self.game_event(pos, "minecraft:block_destroy");
+        // `Block.playerWillDestroy` spawns the generic destroy particles.
+        // 26.4 dropped `BaseFireBlock`'s extinguish override, so fire breaks
+        // like any other block here.
+        self.level_event_from(source, 2001, pos, state.0 as i32);
+        // `Block.playerWillDestroy`: `Context.of(player, state)`, so a sculk sensor
+        // ignores a broken block in `dampens_vibrations` (wool). The state is the one
+        // handed on: a tripwire cut with shears posts the armed string vanilla had.
+        self.game_event_state(pos, "minecraft:block_destroy", state);
         let removed = self.remove_block(pos, false);
         // MovingPistonBlock.destroy: a moving piston the player broke takes
         // the extended base behind it with it. setBlock callers keep it.
@@ -521,7 +607,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     /// `IceBlock.playerDestroy` (after the drops): mined ice turns into water
     /// when it sits over a solid block or a liquid, unless the tool prevents
     /// ice melting (silk touch). In the nether, where water evaporates, the
-    /// block stays air.
+    /// block stays air, as brittle ice always does (`meltsInto` is air).
     pub(crate) fn ice_destroyed_by_player(
         &mut self,
         pos: BlockPos,
@@ -530,6 +616,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     ) {
         let b = self.b;
         if !b.data(destroyed).is(Class::Ice)
+            || b.is_block(destroyed, b.named.brittle_ice)
             || prevents_melting
             || self.level.dimension_type().water_evaporates
         {
@@ -543,8 +630,14 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     }
     /// `entityInside` for entity-sensing blocks.
     pub(crate) fn entity_inside(&mut self, pos: BlockPos) {
+        if self.level.is_client_side() {
+            return;
+        }
         let b = self.b;
         let state = self.state(pos);
+        if self.level.template_suppressed(state) {
+            return;
+        }
         let data = b.data(state);
         if data.is(Class::BasePressurePlate) {
             let signal = self.plate_signal_for_state(state);
@@ -575,7 +668,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     pub(crate) fn boat_inside(&mut self, pos: BlockPos) {
         let b = self.b;
         let state = self.state(pos);
-        if b.data(state).is(Class::LilyPad) {
+        if b.data(state).is(Class::LilyPad) && !self.level.template_suppressed(state) {
             self.destroy_block(pos, true, super::flags::UPDATE_LIMIT);
         }
     }
@@ -593,6 +686,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             self.level.level_key(),
             super::LevelKey::OVERWORLD | super::LevelKey::NETHER
         ) && let Some(shape) = self.find_empty_portal_shape(pos, true)
+            && self.level.allow_portal_spawn(pos, state, &shape)
         {
             self.create_portal_blocks(&shape);
             return;
@@ -690,7 +784,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     /// `IceBlock.melt`.
     pub(crate) fn ice_melt(&mut self, pos: BlockPos, state: BlockStateId) {
         let b = self.b;
-        let target = if self.level.dimension_type().water_evaporates {
+        let evaporates = self.level.dimension_type().water_evaporates;
+        let target = if evaporates {
             b.air()
         } else {
             b.default_of(b.named.water)
@@ -698,12 +793,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         if !self.level.allow_block_fade(pos, state, target) {
             return;
         }
-        if self.level.dimension_type().water_evaporates {
+        self.game_event_state(pos, "minecraft:block_destroy", state);
+        if evaporates {
             self.remove_block(pos, false);
         } else {
             self.set_block_and_update(pos, target);
             self.neighbor_changed_at(pos, b.named.water);
-            self.game_event_state(pos, "minecraft:block_destroy", state);
         }
     }
     /// `BigDripleafBlock.entityInside` on a server level: an entity standing on
@@ -716,13 +811,18 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         pos: BlockPos,
         on_ground: bool,
         feet_y: f64,
+        entity: u32,
     ) {
         let b = self.b;
         let state = self.state(pos);
         if !b.data(state).is(Class::BigDripleaf)
+            || self.level.template_suppressed(state)
             || b.table.text(state, b.props.tilt) != "none"
             || !(on_ground && feet_y > f64::from(pos.y) + f64::from(0.6875_f32))
             || self.has_neighbor_signal(pos)
+            || !self
+                .level
+                .allow_big_dripleaf_tilt(pos, state, "unstable", entity)
         {
             return;
         }
@@ -731,11 +831,17 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     }
     /// `BigDripleafBlock.onProjectileHit`: FULL immediately, even while
     /// powered; setTiltAndScheduleTick plays the down sound and resets in 100.
-    pub(crate) fn big_dripleaf_projectile_hit(&mut self, pos: BlockPos) -> bool {
+    pub(crate) fn big_dripleaf_projectile_hit(&mut self, pos: BlockPos, projectile: u32) -> bool {
         let b = self.b;
         let state = self.state(pos);
         if !b.data(state).is(Class::BigDripleaf) {
             return false;
+        }
+        if !self
+            .level
+            .allow_big_dripleaf_tilt(pos, state, "full", projectile)
+        {
+            return true;
         }
         let next = b.table.set_text(state, b.props.tilt, "full");
         self.set_block(pos, next, 2);
@@ -751,6 +857,19 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         });
         self.schedule_tick(pos, b.block(state), 100);
         true
+    }
+    /// `JukeboxBlock.neighborChanged`: `withUpdatedPlaylistMode`, written
+    /// back with flag 2 only when the mode actually changed.
+    pub(crate) fn jukebox_neighbor_changed(&mut self, pos: BlockPos, state: BlockStateId) {
+        let b = self.b;
+        let next = b.table.set_bool(
+            state,
+            b.props.playlist_mode,
+            self.jukebox_is_in_playlist_mode(pos),
+        );
+        if next != state {
+            self.set_block(pos, next, 2);
+        }
     }
     /// `BigDripleafBlock.resetTilt`.
     pub(crate) fn big_dripleaf_reset_tilt(&mut self, pos: BlockPos, state: BlockStateId) {

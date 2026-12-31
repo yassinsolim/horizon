@@ -12,6 +12,26 @@ pub const MAX_FRAME: usize = (1 << 21) - 1;
 /// CompressionDecoder.MAXIMUM_UNCOMPRESSED_LENGTH.
 pub const MAX_UNCOMPRESSED: usize = 8_388_608;
 
+/// Which whole-packet boundary refused an outgoing packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameSize {
+    /// Packet contents after the compression header and optional compression.
+    Encoded,
+    /// Packet bytes before compression, including the packet id.
+    Uncompressed,
+}
+
+/// A named pre-write refusal, not a registered-payload body limit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameTooLarge {
+    /// Which stage's bound was exceeded.
+    pub stage: FrameSize,
+    /// Actual whole-packet byte count at that stage.
+    pub size: usize,
+    /// Inclusive maximum at that stage.
+    pub limit: usize,
+}
+
 /// Build the frame for one packet body (`id` + payload already concatenated):
 /// length prefix, and with compression enabled the uncompressed-length
 /// field (0 when below the threshold).
@@ -19,33 +39,79 @@ pub fn encode(body: &[u8], threshold: Option<usize>) -> Result<Vec<u8>> {
     Ok(prefixed(&contents(body, threshold)?))
 }
 
+/// Consume an uncompressed body without copying it; compressed framing uses [`contents`].
+pub fn contents_owned(body: Vec<u8>, threshold: Option<usize>) -> Result<Vec<u8>> {
+    if threshold.is_none() {
+        check_body_size(&body, threshold)?;
+        Ok(body)
+    } else {
+        contents(&body, threshold)
+    }
+}
+
+pub fn check_body_size(body: &[u8], threshold: Option<usize>) -> Result<()> {
+    let (stage, limit) = if threshold.is_some() {
+        (FrameSize::Uncompressed, MAX_UNCOMPRESSED)
+    } else {
+        (FrameSize::Encoded, MAX_FRAME)
+    };
+    if body.len() > limit {
+        return Err(Error::frame_too_large(FrameTooLarge {
+            stage,
+            size: body.len(),
+            limit,
+        }));
+    }
+    Ok(())
+}
+
 /// What [`encode`] puts after the length prefix: the same for every
 /// connection with the same threshold.
 pub fn contents(body: &[u8], threshold: Option<usize>) -> Result<Vec<u8>> {
-    let inner = match threshold {
-        None => body.to_vec(),
+    let mut inner = Vec::new();
+    contents_into(body, threshold, &mut inner)?;
+    Ok(inner)
+}
+
+/// Like [`contents`], but clears and writes into `out` so callers can reuse
+/// the allocation across packets.
+pub fn contents_into(body: &[u8], threshold: Option<usize>, out: &mut Vec<u8>) -> Result<()> {
+    check_body_size(body, threshold)?;
+    out.clear();
+    match threshold {
+        None => {
+            out.reserve(body.len());
+            out.extend_from_slice(body);
+        }
+        // CompressionEncoder: a body over the other side's CompressionDecoder maximum is not sent,
+        // however small it deflates.
+        Some(_) if body.len() > MAX_UNCOMPRESSED => {
+            return Err(Error::new(format!(
+                "Packet too big (is {}, should be less than {MAX_UNCOMPRESSED})",
+                body.len()
+            )));
+        }
         Some(t) if body.len() < t => {
-            let mut v = Vec::with_capacity(body.len() + 1);
-            v.push(0);
-            v.extend_from_slice(body);
-            v
+            out.reserve(body.len() + 1);
+            out.push(0);
+            out.extend_from_slice(body);
         }
         Some(_) => {
             // The data length, then the stream: zlib's bound for it is a
             // little over the body's length.
-            let mut v = Vec::with_capacity(body.len() + (body.len() >> 10) + 72);
-            write_varint(&mut v, body.len() as i32);
-            deflate_into(body, &mut v)?;
-            v
+            out.reserve(body.len() + (body.len() >> 10) + 72);
+            write_varint(out, body.len() as i32);
+            deflate_into(body, out)?;
         }
-    };
-    if inner.len() > MAX_FRAME {
-        return Err(Error::new(format!(
-            "packet too large: {} bytes",
-            inner.len()
-        )));
     }
-    Ok(inner)
+    if out.len() > MAX_FRAME {
+        return Err(Error::frame_too_large(FrameTooLarge {
+            stage: FrameSize::Encoded,
+            size: out.len(),
+            limit: MAX_FRAME,
+        }));
+    }
+    Ok(())
 }
 
 thread_local! {
@@ -165,7 +231,8 @@ pub enum Body {
     Inflated(Vec<u8>),
 }
 
-/// `CompressionDecoder`: the body of a frame, inflated when its data length says so.
+/// `CompressionDecoder`: the body of a frame, inflated when its data length says so. A compressed
+/// body declared shorter than `threshold` is refused, so 0 takes any (`validateDecompressed` off).
 pub fn body(frame: &[u8], threshold: Option<usize>, inflater: &mut Inflater) -> Result<Body> {
     let Some(threshold) = threshold else {
         return Ok(Body::Plain(0));
@@ -190,6 +257,10 @@ pub fn body(frame: &[u8], threshold: Option<usize>, inflater: &mut Inflater) -> 
         .inflate(&frame[r.position()..], size)
         .map(Body::Inflated)
 }
+
+#[cfg(test)]
+#[path = "frame/limits_tests.rs"]
+mod limits_tests;
 
 #[cfg(test)]
 mod tests {
@@ -268,6 +339,25 @@ mod tests {
             super::body(&frame, Some(256), &mut inflater).unwrap(),
             Body::Inflated(_)
         ));
+    }
+
+    /// CompressionEncoder refuses a body over CompressionDecoder's MAXIMUM_UNCOMPRESSED_LENGTH (8 MiB),
+    /// which the other side would refuse: 8 MiB of zeros deflate to a few KiB, well inside a frame,
+    /// and are read back whole; one byte more is not sent.
+    #[test]
+    fn a_body_over_the_uncompressed_maximum_is_not_sent() {
+        // CompressionDecoder.MAXIMUM_UNCOMPRESSED_LENGTH, written out so the constant is checked too.
+        let mut body = vec![0u8; 8_388_608];
+        let frame = contents(&body, Some(256)).unwrap();
+        let Body::Inflated(out) = super::body(&frame, Some(256), &mut Inflater::default()).unwrap()
+        else {
+            panic!("compressed");
+        };
+        assert_eq!(out.len(), 8_388_608);
+        body.push(0);
+        assert!(contents(&body, Some(256)).is_err());
+        // Without compression there is no CompressionEncoder: the frame's own limit applies.
+        assert!(contents(&body, None).is_err());
     }
 
     /// Split one complete frame off the front of `buffer`, if available.

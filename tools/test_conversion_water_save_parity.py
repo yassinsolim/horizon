@@ -14,10 +14,11 @@ import subprocess
 import time
 
 try:
-    from . import lab, test_rust_parity as base
+    from . import fast_bins, lab, test_rust_parity as base
     from .test_dedicated_server_parity import Server, free_port, game_time
     from .test_server_world_gen_parity import escape
 except ImportError:
+    import fast_bins
     import lab
     import test_rust_parity as base
     from test_dedicated_server_parity import Server, free_port, game_time
@@ -113,6 +114,7 @@ def run_side(command, out, label):
 def validate_reference(records):
     for row in records:
         field, tick, scene, lines = (row[k] for k in ('field', 'tick', 'scene', 'messages'))
+        kind = row.get('kind')
         if field == 'summon':
             valid = any('Summoned new' in line for line in lines)
         elif field == 'exists':
@@ -124,6 +126,11 @@ def validate_reference(records):
             positions = [list(map(lambda n: float(n.strip().rstrip('d')), m.group(1).split(',')))
                          for line in lines if (m := re.search(r'data: \[([^]]+)\]$', line))]
             valid = positions == [[10.5, 200.0, 10.5]]
+        elif field == 'InWaterTime' and kind in ('drowned', 'zombie_villager', 'zombified_piglin'):
+            # 26.4: Zombie.addAdditionalSaveData saves the drowning tracker
+            # only when the species converts in water; these do not, so the
+            # entity's saved tag has no InWaterTime to report.
+            valid = any('Found no elements matching InWaterTime' in line for line in lines)
         else:
             values = [int(m.group(1)) for line in lines if (m := re.search(r'data: (-?\d+)$', line))]
             expected = 12 if field == 'DrownedConversionTime' else (
@@ -141,8 +148,7 @@ def main():
     if args.binary:
         binary = args.binary.resolve(strict=True)
     else:
-        subprocess.run(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-client',
-                        '--bin', 'horizon-client'], cwd=lab.ROOT, check=True)
+        subprocess.run(fast_bins.command('horizon-client'), cwd=lab.ROOT, check=True)
         metadata = json.loads(subprocess.check_output(
             ['cargo', 'metadata', '--no-deps', '--format-version', '1'], cwd=lab.ROOT, text=True))
         binary = Path(metadata['target_directory']) / 'fast' / (

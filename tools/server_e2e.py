@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Horizon's client on a vanilla 26.3 dedicated server, end to end.
+"""Horizon's client on a vanilla 26.4 dedicated server, end to end.
 
 A vanilla server (the pinned server jar, offline mode, a flat world) and one Horizon game joined to it,
 driven by horizon-ctl. The server's console does what a server or its plugins do; the checks read what
@@ -42,6 +42,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fast_bins  # noqa: E402
 import lab  # noqa: E402
 import test_rust_parity as base  # noqa: E402
 from agent_control_e2e import Failed  # noqa: E402
@@ -144,12 +145,12 @@ class PacketProxy:
             pass
 
     def open_book(self, hand=0):
-        # ClientboundOpenBookPacket: protocol 777, play packet 0x3b.
-        self.send_packet(0x3b, lab.varint(hand))
+        # ClientboundOpenBookPacket: protocol 778, play packet 0x3c.
+        self.send_packet(0x3c, lab.varint(hand))
 
     def close_container(self, container=0):
-        # ClientboundContainerClosePacket: protocol 777, play packet 0x11 (Paper's closeInventory).
-        self.send_packet(0x11, lab.varint(container))
+        # ClientboundContainerClosePacket: protocol 778, play packet 0x12 (Paper's closeInventory).
+        self.send_packet(0x12, lab.varint(container))
 
     def send_packet(self, packet, data):
         assert self.ready.wait(10), 'client did not connect through the proxy'
@@ -471,7 +472,7 @@ def run(bins, out, checks):
     server = Server(['java', '-Xmx2g', f'-Dlog4j.configurationFile={work / "log4j2.xml"}', '-cp', classpath,
                      'net.minecraft.server.Main', 'nogui'], directory, 'vanilla')
     proxy = PacketProxy(port) if 'book_menu' in checks or 'dialog_close' in checks else None
-    game = Game('client', bins / 'horizon-ctl', lab.RESOURCES.resolve())
+    game = Game('client', lab.binary(bins, 'horizon-ctl'), lab.RESOURCES.resolve())
     for key in ('XDG_DATA_HOME', 'XDG_CONFIG_HOME', 'HORIZON_LAUNCHER_HOME'):
         game.d.env[key] = str(game.work / key.lower())
     game.d.env['HORIZON_LAUNCHER_NO_SELF_UPDATE'] = '1'
@@ -512,7 +513,7 @@ def main():
     if args.bin_dir:
         bins = Path(args.bin_dir).resolve()
     else:
-        subprocess.run(['cargo', 'build', '--locked', '--profile', 'fast', '-p', 'horizon-client', '-p', 'horizon-client-lib', '--bins'],
+        subprocess.run(fast_bins.command('horizon-client', 'horizon-ctl'),
                        cwd=ROOT, check=True)
         bins = ROOT / 'target/fast'
     out = Path(args.out)

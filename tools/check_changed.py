@@ -2,7 +2,8 @@
 """Check only what this branch changed: rustfmt, clippy and tests of the changed crates and their dependents.
 
 Compares the working tree (committed, uncommitted and untracked files) with the merge-base against the base branch and
-uses CI's crate selection (tools/ci/test_scope.py). A change outside every crate, such as Cargo.lock, .cargo/ or
+uses tools/ci/test_scope.py's crate selection (CI's verify tests the whole workspace instead: its build folder
+holds main's workspace build, which a `-p` selection would not reuse). A change outside every crate, such as Cargo.lock, .cargo/ or
 .github/, selects the whole workspace. The launcher is its own workspace: tools/pr_ready.py checks it.
 """
 
@@ -47,10 +48,13 @@ def plan(workspace, paths):
         why.append(f"depend on them: {', '.join(sorted(chosen - changed))}")
     packages = [part for name in sorted(chosen) for part in ("-p", name)]
     fmt = [part for name in sorted(changed & chosen) for part in ("-p", name)]
+    # --lib fails when no chosen package has a library target (horizon-ctl
+    # is binary-only); --bins and --tests still cover such a package.
+    targets = ["--lib", "--bins", "--tests"] if chosen & workspace.libs else ["--bins", "--tests"]
     return [
         ["cargo", "fmt", *fmt, "--", "--check"],
         ["cargo", "clippy", *packages, "--all-targets", "--locked", "--", "-D", "warnings"],
-        ["cargo", "test", "--locked", *packages, "--lib", "--bins", "--tests"],
+        ["cargo", "test", "--locked", *packages, *targets],
     ], why
 
 

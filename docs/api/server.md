@@ -69,21 +69,69 @@ curl -s -H "Authorization: Bearer $token" -X PATCH -d '{"changes": {"world.diffi
 curl -s -H "Authorization: Bearer $token" -o world.zip "http://$address/api/v1/backups/download?name=2026-10-31T12-00-00Z-manual.zip"
 ```
 
+With `[api] tls = true`, the listener speaks HTTPS only (plain HTTP gets no reply), so use `https://` and
+verify the certificate. `[api] bind` takes an IP address and a port, not a hostname. `.horizon/api.json`
+reports the bound address, so a wildcard bind such as `0.0.0.0:8131` or `[::]:8131` shows up there
+unchanged. The generated certificate names `localhost`, `127.0.0.1` and `::1`, plus the explicit IP in
+`[api] bind` (never the wildcards). For a local call on a wildcard bind, use `127.0.0.1` or `[::1]` with the
+same port; for a remote call, bind the reachable IP and dial that IP in the URL. The generated certificate is
+written on the first start only: changing `[api] bind` later keeps the existing certificate, so remove
+`.horizon/api-keystore.p12` and `.horizon/api-keystore-password` to regenerate it, or configure
+`api.tls_keystore`. A certificate signed by your own CA works with `--cacert ca.pem`;
+for the generated self-signed certificate, export it from `.horizon/api-keystore.p12` (alias `horizon`,
+password in `.horizon/api-keystore-password`), compare its SHA-256 fingerprint with `fingerprint` in
+`.horizon/api.json`, and pass the exported certificate to `--cacert`:
+
+```sh
+# Example: [api] bind = "0.0.0.0:8131", so api.json has "address": "0.0.0.0:8131".
+keytool -exportcert -rfc -alias horizon -storetype PKCS12 -keystore .horizon/api-keystore.p12 \
+  -storepass "$(cat .horizon/api-keystore-password)" > horizon.pem
+curl -s --cacert horizon.pem -H "Authorization: Bearer $token" "https://127.0.0.1:8131/api/v1/status"
+```
+
+`horizon-server` CLI commands use the address, `tls` flag and `fingerprint` from `.horizon/api.json` automatically,
+dialing loopback themselves when the address is a wildcard.
+
 ## Stability
 
 Stable ([stability.md](stability.md)): the commands, `server.toml`'s keys and `/api/v1`. A new key or endpoint is an
-addition; a change to one starts `/api/v2`, served beside `/api/v1`.
+addition; a change to one starts `/api/v2`, served beside `/api/v1`. The clean-break runtime mod
+inventory contract below is an explicit exception: the old build-only reply is replaced, not kept as a second path.
+
+## Runtime mod inventory
+
+`GET /api/v1/mods` asks the running engine over its authenticated control connection for its canonical
+`LoadedMods` package inventory. `mods` lists package ids and versions in inventory order, including
+native code, wasm code and content packages installed in that inventory. This is the startup inventory,
+not a new package rescan or a list inferred from resource namespaces.
+
+```json
+{
+  "mods": [{"id": "example", "version": "1.0"}],
+  "provenance": {
+    "engine": {"found": true, "target": "server", "base": "v1", "horizon": "abc", "hooks": 326},
+    "native": [{"id": "build_example", "version": "0.9", "sha256": "ff"}]
+  }
+}
+```
+
+`provenance` comes only from `native-mods.json` beside the **configured** game program; it does not
+claim which mods the running process loaded. A missing build record has `engine.found: false`, null
+build fields and an empty provenance `native` list. Build records never supply or replace `mods`.
+A successful query with no installed packages returns `mods: []`. A stopped, unreachable or incompatible
+engine (including one that cannot answer the inventory query) returns HTTP 409 with an `error`, not an
+empty successful inventory or a build-record fallback.
+
+Diverges from upstream: runtime inventory replaces the old top-level build-only `engine` and `native`
+answer; those fields now live only under `provenance`.
 
 ## Not there yet
 
 - **Mods on a dedicated server**: turn on and off, and their settings, once native mods can be built for the
-  server ([mods.md](../mods.md), [native-mods.md](../native-mods.md#multiplayer)). `GET /api/v1/mods` lists the native
-  mods the game program was built with.
-- **Vanilla's management protocol**: `serversettings/*` (the live settings not yet done) and the world
-  upgrade's notifications (the others are sent). The methods answer
-  an internal error saying so; a kick's translatable message is sent as its key.
+  server ([content mods](../modding/src/how-to/content-mods.md), [native mods](../modding/src/how-to/native-mods/11-multiplayer.md)).
 - **Compatibility tests**: golden replies for the remaining endpoint groups (the lifecycle replies are pinned),
   and a `server.toml` from each release line.
+- **Vanilla's management protocol**: a kick's translatable message is sent as its key.
 
 ## Changelog
 
@@ -101,6 +149,11 @@ addition; a change to one starts `/api/v2`, served beside `/api/v1`.
   supervisor.
 - Vanilla's management protocol (`management-server-*`): the WebSocket, its authentication, `rpc.discover`,
   `players`, `players/kick`, `server/{status,save,stop,system_message}`, and the four lists' getters.
+- Vanilla's management protocol's live settings (`serversettings/*`), including changes persisted to
+  `server.properties` where vanilla persists them.
+- Vanilla's management protocol's world-upgrade notifications, while a dedicated server upgrades an older world
+  as it opens it: `world/upgrade_started`, `world/upgrade_progress` (`progress` from 0 to 1, at most once a
+  second), `world/upgrade_finished` and `world/upgrade_failed` (a `reason` that names no server path).
 - The management protocol's TLS (on by default, as in vanilla): a PKCS12 keystore, or a self-signed one generated
   in `.horizon/` when none is set.
 - The management protocol's `allowlist/{add,remove,set,clear}` and `bans/{add,remove,set,clear}`.

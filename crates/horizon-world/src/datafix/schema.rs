@@ -5,8 +5,8 @@
 //! children before parents (DataFixerUpper rewrites recursive types bottom-up).
 //! Keys are `version * 10 + sub-version` as in `DataFixUtils.makeKey`, and a
 //! fix with key K reads its input with the schema just below K.
-use super::dynamic::{as_str, namespaced};
-use crate::nbt::Tag;
+use super::dynamic::{as_namespaced, as_str};
+use horizon_core::nbt::Tag;
 
 #[path = "schema_flat.rs"]
 pub(super) mod flat;
@@ -37,6 +37,7 @@ pub enum Ty {
     EntityName,
     Biome,
     Recipe,
+    Structure,
     StructureFeature,
     GameEventName,
     Advancements,
@@ -70,6 +71,133 @@ pub enum Ty {
     DebugProfile,
 }
 
+/// The types [`Walker::children`] descends into from a value of each type, over every
+/// schema (a type without typed children has no row).
+const CHILD_TYPES: &[(Ty, &[Ty])] = {
+    use Ty::*;
+    &[
+        (Level, &[TextComponent, LightweightLevel]),
+        (Player, &[ItemStack, EntityTree, Recipe]),
+        (
+            Chunk,
+            &[
+                EntityTree,
+                BlockEntity,
+                BlockName,
+                BlockState,
+                Biome,
+                StructureFeature,
+            ],
+        ),
+        (EntityChunk, &[EntityTree]),
+        (
+            BlockEntity,
+            &[
+                DataComponents,
+                ItemStack,
+                ItemName,
+                TextComponent,
+                Recipe,
+                UntaggedSpawner,
+                EntityTree,
+                BlockState,
+                FlatBlockState,
+                GameEventName,
+            ],
+        ),
+        (EntityTree, &[EntityTree, Entity]),
+        (
+            Entity,
+            &[
+                ItemStack,
+                TextComponent,
+                VillagerTrade,
+                UntaggedSpawner,
+                BlockEntity,
+                BlockState,
+                BlockName,
+                Particle,
+                GameEventName,
+            ],
+        ),
+        (
+            ItemStack,
+            &[
+                ItemStack,
+                ItemName,
+                BlockName,
+                DataComponents,
+                TextComponent,
+                EntityTree,
+                BlockEntity,
+            ],
+        ),
+        (
+            DataComponents,
+            &[
+                ItemStack,
+                ItemName,
+                BlockName,
+                EntityName,
+                TextComponent,
+                EntityTree,
+                BlockEntity,
+            ],
+        ),
+        (
+            TextComponent,
+            &[TextComponent, ItemStack, ItemName, EntityName],
+        ),
+        (VillagerTrade, &[ItemStack]),
+        (Hotbar, &[ItemStack]),
+        (UntaggedSpawner, &[EntityTree]),
+        (Particle, &[ItemStack, BlockState]),
+        (Structure, &[EntityTree, BlockEntity, BlockState]),
+        (Advancements, &[Biome, EntityName]),
+        (Stats, &[BlockName, ItemName, EntityName]),
+        (Objective, &[BlockName, ItemName, EntityName, TextComponent]),
+        (Team, &[TextComponent]),
+        (SavedCustomBossEvents, &[TextComponent]),
+        (SavedMapData, &[TextComponent]),
+        (SavedScoreboard, &[Objective, Team, TextComponent]),
+        (SavedWorldGenSettings, &[WorldGenSettings]),
+        (SavedStructureFeatureIndices, &[StructureFeature]),
+        (WorldGenSettings, &[Biome, BlockName]),
+    ]
+};
+
+const fn bit(ty: Ty) -> u64 {
+    1 << ty as u32
+}
+
+/// For each type, the types that can hold a value of it at any depth, itself included.
+static HOLDERS: [u64; Ty::DebugProfile as usize + 1] = {
+    let mut table = [0; Ty::DebugProfile as usize + 1];
+    let mut target = 0;
+    while target < table.len() {
+        let mut held = 1 << target;
+        let mut before = 0;
+        while held != before {
+            before = held;
+            let mut row = 0;
+            while row < CHILD_TYPES.len() {
+                let (parent, children) = CHILD_TYPES[row];
+                let mut child = 0;
+                while child < children.len() {
+                    if held & bit(children[child]) != 0 {
+                        held |= bit(parent);
+                    }
+                    child += 1;
+                }
+                row += 1;
+            }
+        }
+        table[target] = held;
+        target += 1;
+    }
+    table
+};
+
 /// A schema key: `version * 10 + sub`.
 pub type Key = u32;
 pub const fn key(version: u32, sub: u32) -> Key {
@@ -78,20 +206,74 @@ pub const fn key(version: u32, sub: u32) -> Key {
 
 pub struct Walker<'f> {
     /// The schema the data is read with.
-    pub k: Key,
-    pub target: Ty,
-    pub f: &'f mut dyn FnMut(&mut Tag),
+    k: Key,
+    target: Ty,
+    /// The types worth descending into: the others cannot hold a `target`.
+    holders: u64,
+    /// The type whose children are being walked (checked against [`CHILD_TYPES`]).
+    parent: Ty,
+    f: &'f mut dyn FnMut(&mut Tag),
+}
+
+/// Whether `units` is `key`'s UTF-16 (the same equality `Tag::get_mut` searches by).
+fn units_eq(units: &[u16], key: &str) -> bool {
+    if key.is_ascii() {
+        units.len() == key.len()
+            && units
+                .iter()
+                .zip(key.bytes())
+                .all(|(&unit, byte)| unit == u16::from(byte))
+    } else {
+        units.iter().copied().eq(key.encode_utf16())
+    }
+}
+
+/// `Tag::get_mut` for the small compounds the walker probes: most fields are
+/// looked up by every fix that walks the value, and `get_mut` rebuilds the
+/// UTF-16 key in a thread-local buffer and searches the BTreeMap for each
+/// probe. A linear scan of a small map compares key lengths first and builds
+/// nothing; large maps keep the `get_mut` search.
+fn child_mut<'a>(v: &'a mut Tag, name: &str) -> Option<&'a mut Tag> {
+    if matches!(v, Tag::Compound(map) if map.len() <= 24) {
+        let Tag::Compound(map) = v else {
+            unreachable!()
+        };
+        return map
+            .iter_mut()
+            .find(|(k, _)| units_eq(&k.0, name))
+            .map(|(_, t)| t);
+    }
+    v.get_mut(name)
 }
 
 impl Walker<'_> {
-    pub fn walk(&mut self, ty: Ty, v: &mut Tag) {
+    fn walk(&mut self, ty: Ty, v: &mut Tag) {
+        if !self.wants(ty) {
+            return;
+        }
+        let parent = std::mem::replace(&mut self.parent, ty);
         self.children(ty, v);
+        self.parent = parent;
         if ty == self.target {
             (self.f)(v);
         }
     }
+    /// Whether a `ty` child can hold a target; every walk of a child type asks first.
+    fn wants(&self, ty: Ty) -> bool {
+        debug_assert!(
+            ty == self.parent
+                || CHILD_TYPES
+                    .iter()
+                    .any(|(parent, children)| *parent == self.parent && children.contains(&ty)),
+            "{:?} -> {ty:?} is missing from CHILD_TYPES",
+            self.parent
+        );
+        self.holders & bit(ty) != 0
+    }
     fn field(&mut self, ty: Ty, v: &mut Tag, name: &str) {
-        if let Some(child) = v.get_mut(name) {
+        if self.wants(ty)
+            && let Some(child) = child_mut(v, name)
+        {
             self.walk(ty, child);
         }
     }
@@ -99,7 +281,7 @@ impl Walker<'_> {
         // A list of block names reads the numbers of an array tag and writes them as a list.
         if ty == Ty::BlockName
             && self.k < key(1451, 4)
-            && let Some(array) = v.get_mut(name)
+            && let Some(array) = child_mut(v, name)
         {
             let numbers: Option<Vec<Tag>> = match array {
                 Tag::IntArray(a) => Some(a.iter().map(|x| Tag::Int(*x)).collect()),
@@ -111,14 +293,18 @@ impl Walker<'_> {
                 *array = Tag::List(numbers);
             }
         }
-        if let Some(Tag::List(items)) = v.get_mut(name) {
+        if self.wants(ty)
+            && let Some(Tag::List(items)) = child_mut(v, name)
+        {
             for item in items {
                 self.walk(ty, item);
             }
         }
     }
     fn list_in(&mut self, ty: Ty, items: &mut Tag) {
-        if let Tag::List(items) = items {
+        if self.wants(ty)
+            && let Tag::List(items) = items
+        {
             for item in items {
                 self.walk(ty, item);
             }
@@ -126,7 +312,9 @@ impl Walker<'_> {
     }
     /// `DSL.compoundList(type)`: every value of a map.
     fn values(&mut self, ty: Ty, v: &mut Tag, name: &str) {
-        if let Some(Tag::Compound(c)) = v.get_mut(name) {
+        if self.wants(ty)
+            && let Some(Tag::Compound(c)) = child_mut(v, name)
+        {
             for value in c.values_mut() {
                 self.walk(ty, value);
             }
@@ -134,7 +322,9 @@ impl Walker<'_> {
     }
     /// A list of compounds, each with a typed field.
     fn list_of_field(&mut self, ty: Ty, v: &mut Tag, list: &str, field: &str) {
-        if let Some(Tag::List(items)) = v.get_mut(list) {
+        if self.wants(ty)
+            && let Some(Tag::List(items)) = child_mut(v, list)
+        {
             for item in items {
                 self.field(ty, item, field);
             }
@@ -143,10 +333,10 @@ impl Walker<'_> {
     /// `DSL.compoundList(keyType, valueType)` with typed string keys: keys are
     /// renamed in place by the callback (as a string tag).
     fn keys(&mut self, ty: Ty, v: &mut Tag, name: &str) {
-        if ty != self.target {
+        if !self.wants(ty) || ty != self.target {
             return;
         }
-        if let Some(Tag::Compound(c)) = v.get_mut(name) {
+        if let Some(Tag::Compound(c)) = child_mut(v, name) {
             let entries: Vec<_> = std::mem::take(c).into_iter().collect();
             for (k, value) in entries {
                 let mut key_tag = Tag::String(k.clone());
@@ -168,7 +358,7 @@ impl Walker<'_> {
         match ty {
             Ty::Level => {
                 if k < key(4771, 0)
-                    && let Some(Tag::Compound(c)) = v.get_mut("CustomBossEvents")
+                    && let Some(Tag::Compound(c)) = child_mut(v, "CustomBossEvents")
                 {
                     for e in c.values_mut() {
                         self.field(Ty::TextComponent, e, "Name");
@@ -180,7 +370,7 @@ impl Walker<'_> {
                 if k >= key(4312, 0) {
                     self.equipment(v);
                 }
-                if let Some(rv) = v.get_mut("RootVehicle") {
+                if let Some(rv) = child_mut(v, "RootVehicle") {
                     self.field(Ty::EntityTree, rv, "Entity");
                 }
                 self.list(Ty::EntityTree, v, "ender_pearls");
@@ -188,19 +378,21 @@ impl Walker<'_> {
                 self.list(Ty::ItemStack, v, "EnderItems");
                 self.field(Ty::EntityTree, v, "ShoulderEntityLeft");
                 self.field(Ty::EntityTree, v, "ShoulderEntityRight");
-                if let Some(book) = v.get_mut("recipeBook") {
+                if let Some(book) = child_mut(v, "recipeBook") {
                     self.list(Ty::Recipe, book, "recipes");
                     self.list(Ty::Recipe, book, "toBeDisplayed");
                 }
             }
             Ty::Chunk if k < key(2842, 0) => {
-                if let Some(level) = v.get_mut("Level") {
+                if let Some(level) = child_mut(v, "Level") {
                     self.level_chunk(level);
                 }
             }
             Ty::Chunk => {
                 self.list(Ty::EntityTree, v, "entities");
-                if let Some(Tag::List(items)) = v.get_mut("block_entities") {
+                if self.wants(Ty::BlockEntity)
+                    && let Some(Tag::List(items)) = child_mut(v, "block_entities")
+                {
                     for be in items {
                         // DSL.or(BLOCK_ENTITY, remainder): unknown ids stay as they are.
                         if block_entity_known(be, k) {
@@ -209,21 +401,43 @@ impl Walker<'_> {
                     }
                 }
                 self.list_of_field(Ty::BlockName, v, "block_ticks", "i");
-                if let Some(Tag::List(sections)) = v.get_mut("sections") {
+                if (self.wants(Ty::Biome) || self.wants(Ty::BlockState))
+                    && let Some(Tag::List(sections)) = child_mut(v, "sections")
+                {
                     for s in sections {
-                        if let Some(b) = s.get_mut("biomes") {
+                        if let Some(b) = child_mut(s, "biomes") {
                             self.list(Ty::Biome, b, "palette");
                         }
-                        if let Some(b) = s.get_mut("block_states") {
+                        if let Some(b) = child_mut(s, "block_states") {
                             self.list(Ty::BlockState, b, "palette");
                         }
                     }
                 }
-                if let Some(s) = v.get_mut("structures") {
+                if let Some(s) = child_mut(v, "structures") {
                     self.values(Ty::StructureFeature, s, "starts");
                 }
             }
             Ty::EntityChunk => self.list(Ty::EntityTree, v, "Entities"),
+            Ty::Structure => {
+                self.list_of_field(Ty::EntityTree, v, "entities", "nbt");
+                if self.wants(Ty::BlockEntity)
+                    && let Some(Tag::List(blocks)) = child_mut(v, "blocks")
+                {
+                    for block in blocks {
+                        if let Some(be) = child_mut(block, "nbt")
+                            && block_entity_known(be, k)
+                        {
+                            self.walk(Ty::BlockEntity, be);
+                        }
+                    }
+                }
+                self.list(Ty::BlockState, v, "palette");
+                if let Some(Tag::List(palettes)) = child_mut(v, "palettes") {
+                    for palette in palettes {
+                        self.list_in(Ty::BlockState, palette);
+                    }
+                }
+            }
             // What the schema it was read with did not know stays untyped (see `flat::UNTYPED`).
             Ty::EntityTree if v.get(flat::UNTYPED).is_some() => {}
             Ty::EntityTree => {
@@ -255,7 +469,7 @@ impl Walker<'_> {
                 }
             }
             Ty::Stats => {
-                if let Some(stats) = v.get_mut("stats") {
+                if let Some(stats) = child_mut(v, "stats") {
                     self.keys(Ty::BlockName, stats, "minecraft:mined");
                     for s in ["crafted", "used", "broken", "picked_up", "dropped"] {
                         self.keys(Ty::ItemName, stats, &format!("minecraft:{s}"));
@@ -271,14 +485,14 @@ impl Walker<'_> {
                     ("minecraft:adventure/kill_all_mobs", Ty::EntityName),
                     ("minecraft:husbandry/bred_all_animals", Ty::EntityName),
                 ] {
-                    if let Some(a) = v.get_mut(adv) {
+                    if let Some(a) = child_mut(v, adv) {
                         self.keys(kind, a, "criteria");
                     }
                 }
             }
             Ty::Objective => {
                 // The hook unpacked CriteriaName into CriteriaType {type, id}.
-                if let Some(ct) = v.get_mut("CriteriaType") {
+                if let Some(ct) = child_mut(v, "CriteriaType") {
                     let kind = match as_str(ct.get("type")).as_deref() {
                         Some("minecraft:mined") => Some(Ty::BlockName),
                         Some(
@@ -303,20 +517,20 @@ impl Walker<'_> {
                 }
             }
             Ty::SavedCustomBossEvents => {
-                if let Some(Tag::Compound(c)) = v.get_mut("data") {
+                if let Some(Tag::Compound(c)) = child_mut(v, "data") {
                     for e in c.values_mut() {
                         self.field(Ty::TextComponent, e, "Name");
                     }
                 }
             }
             Ty::SavedMapData => {
-                if let Some(d) = v.get_mut("data") {
+                if let Some(d) = child_mut(v, "data") {
                     let name = if k >= key(3813, 0) { "name" } else { "Name" };
                     self.list_of_field(Ty::TextComponent, d, "banners", name);
                 }
             }
             Ty::SavedScoreboard => {
-                if let Some(d) = v.get_mut("data") {
+                if let Some(d) = child_mut(v, "data") {
                     self.list(Ty::Objective, d, "Objectives");
                     self.list(Ty::Team, d, "Teams");
                     self.list_of_field(Ty::TextComponent, d, "PlayerScores", "display");
@@ -324,7 +538,7 @@ impl Walker<'_> {
             }
             Ty::SavedWorldGenSettings => self.field(Ty::WorldGenSettings, v, "data"),
             Ty::SavedStructureFeatureIndices => {
-                if let Some(d) = v.get_mut("data") {
+                if let Some(d) = child_mut(v, "data") {
                     self.values(Ty::StructureFeature, d, "Features");
                 }
             }
@@ -335,7 +549,7 @@ impl Walker<'_> {
 
     fn equipment(&mut self, v: &mut Tag) {
         if self.k >= key(4301, 0) {
-            if let Some(eq) = v.get_mut("equipment") {
+            if let Some(eq) = child_mut(v, "equipment") {
                 for slot in [
                     "mainhand", "offhand", "feet", "legs", "chest", "head", "body", "saddle",
                 ] {
@@ -354,11 +568,11 @@ impl Walker<'_> {
         let k = self.k;
         self.equipment(v);
         self.field(Ty::TextComponent, v, "CustomName");
-        let id = namespaced(&as_str(v.get("id")).unwrap_or_default());
+        let id = as_namespaced(v.get("id")).unwrap_or_default();
         let id = id.as_str();
         let listener = |w: &mut Self, v: &mut Tag| {
-            if let Some(l) = v.get_mut("listener")
-                && let Some(e) = l.get_mut("event")
+            if let Some(l) = child_mut(v, "listener")
+                && let Some(e) = child_mut(l, "event")
             {
                 w.field(Ty::GameEventName, e, "game_event");
             }
@@ -443,6 +657,7 @@ impl Walker<'_> {
             "minecraft:item" | "minecraft:item_frame" | "minecraft:glow_item_frame" => {
                 self.field(Ty::ItemStack, v, "Item");
             }
+            "minecraft:ice_ball" if k >= key(5121, 0) => self.field(Ty::ItemStack, v, "Item"),
             "minecraft:potion" if k < key(4306, 0) => {
                 // V2511_1 renamed the typed field.
                 let field = if k < key(2511, 1) { "Potion" } else { "Item" };
@@ -453,12 +668,12 @@ impl Walker<'_> {
             }
             "minecraft:villager" | "minecraft:wandering_trader" => {
                 self.list(Ty::ItemStack, v, "Inventory");
-                if let Some(o) = v.get_mut("Offers") {
+                if let Some(o) = child_mut(v, "Offers") {
                     self.list(Ty::VillagerTrade, o, "Recipes");
                 }
             }
             "minecraft:zombie_villager" => {
-                if let Some(o) = v.get_mut("Offers") {
+                if let Some(o) = child_mut(v, "Offers") {
                     self.list(Ty::VillagerTrade, o, "Recipes");
                 }
             }
@@ -489,7 +704,9 @@ impl Walker<'_> {
     fn level_chunk(&mut self, v: &mut Tag) {
         let k = self.k;
         self.list(Ty::EntityTree, v, "Entities");
-        if let Some(Tag::List(items)) = v.get_mut("TileEntities") {
+        if self.wants(Ty::BlockEntity)
+            && let Some(Tag::List(items)) = child_mut(v, "TileEntities")
+        {
             for be in items {
                 if block_entity_known(be, k) {
                     self.walk(Ty::BlockEntity, be);
@@ -497,13 +714,15 @@ impl Walker<'_> {
             }
         }
         self.list_of_field(Ty::BlockName, v, "TileTicks", "i");
-        if let Some(Tag::List(sections)) = v.get_mut("Sections") {
+        if (self.wants(Ty::Biome) || self.wants(Ty::BlockState))
+            && let Some(Tag::List(sections)) = child_mut(v, "Sections")
+        {
             for s in sections {
                 if k >= key(2832, 0) {
-                    if let Some(b) = s.get_mut("biomes") {
+                    if let Some(b) = child_mut(s, "biomes") {
                         self.list(Ty::Biome, b, "palette");
                     }
-                    if let Some(b) = s.get_mut("block_states") {
+                    if let Some(b) = child_mut(s, "block_states") {
                         self.list(Ty::BlockState, b, "palette");
                     }
                 } else if k >= key(1451, 1) {
@@ -512,7 +731,7 @@ impl Walker<'_> {
             }
         }
         if k >= key(1466, 0)
-            && let Some(s) = v.get_mut("Structures")
+            && let Some(s) = child_mut(v, "Structures")
         {
             self.values(Ty::StructureFeature, s, "Starts");
         }
@@ -532,14 +751,14 @@ impl Walker<'_> {
             self.field(Ty::EntityTree, v, "SpawnData");
             return;
         }
-        if let Some(Tag::List(items)) = v.get_mut("SpawnPotentials") {
+        if let Some(Tag::List(items)) = child_mut(v, "SpawnPotentials") {
             for p in items {
-                if let Some(d) = p.get_mut("data") {
+                if let Some(d) = child_mut(p, "data") {
                     self.field(Ty::EntityTree, d, "entity");
                 }
             }
         }
-        if let Some(d) = v.get_mut("SpawnData") {
+        if let Some(d) = child_mut(v, "SpawnData") {
             self.field(Ty::EntityTree, d, "entity");
         }
     }
@@ -547,7 +766,7 @@ impl Walker<'_> {
     fn block_entity(&mut self, v: &mut Tag) {
         let k = self.k;
         self.field(Ty::DataComponents, v, "components");
-        let id = namespaced(&as_str(v.get("id")).unwrap_or_default());
+        let id = as_namespaced(v.get("id")).unwrap_or_default();
         let named_inventory = |w: &mut Self, v: &mut Tag| {
             w.list(Ty::ItemStack, v, "Items");
             w.field(Ty::TextComponent, v, "CustomName");
@@ -572,7 +791,7 @@ impl Walker<'_> {
             "minecraft:flower_pot" if k < key(1451, 5) => self.field(Ty::ItemName, v, "Item"),
             "minecraft:sign" | "minecraft:hanging_sign" => {
                 for side in ["front_text", "back_text"] {
-                    if let Some(s) = v.get_mut(side) {
+                    if let Some(s) = child_mut(v, side) {
                         self.list(Ty::TextComponent, s, "messages");
                         self.list(Ty::TextComponent, s, "filtered_messages");
                     }
@@ -602,15 +821,15 @@ impl Walker<'_> {
                 }
             }
             "minecraft:sculk_sensor" | "minecraft:sculk_shrieker" => {
-                if let Some(l) = v.get_mut("listener")
-                    && let Some(e) = l.get_mut("event")
+                if let Some(l) = child_mut(v, "listener")
+                    && let Some(e) = child_mut(l, "event")
                 {
                     self.field(Ty::GameEventName, e, "game_event");
                 }
             }
             "minecraft:decorated_pot" => {
                 if k >= key(4996, 1) {
-                    if let Some(s) = v.get_mut("sherds") {
+                    if let Some(s) = child_mut(v, "sherds") {
                         for side in ["back", "left", "right", "front"] {
                             self.field(Ty::ItemStack, s, side);
                         }
@@ -626,30 +845,30 @@ impl Walker<'_> {
                 self.field(Ty::ItemStack, v, "item")
             }
             "minecraft:trial_spawner" if k >= key(3689, 0) => {
-                if let Some(Tag::List(items)) = v.get_mut("spawn_potentials") {
+                if let Some(Tag::List(items)) = child_mut(v, "spawn_potentials") {
                     for p in items {
-                        if let Some(d) = p.get_mut("data") {
+                        if let Some(d) = child_mut(p, "data") {
                             self.field(Ty::EntityTree, d, "entity");
                         }
                     }
                 }
-                if let Some(d) = v.get_mut("spawn_data") {
+                if let Some(d) = child_mut(v, "spawn_data") {
                     self.field(Ty::EntityTree, d, "entity");
                 }
             }
             "minecraft:vault" if k >= key(3807, 0) => {
-                if let Some(c) = v.get_mut("config") {
+                if let Some(c) = child_mut(v, "config") {
                     self.field(Ty::ItemStack, c, "key_item");
                 }
-                if let Some(c) = v.get_mut("server_data") {
+                if let Some(c) = child_mut(v, "server_data") {
                     self.list(Ty::ItemStack, c, "items_to_eject");
                 }
-                if let Some(c) = v.get_mut("shared_data") {
+                if let Some(c) = child_mut(v, "shared_data") {
                     self.field(Ty::ItemStack, c, "display_item");
                 }
             }
             "minecraft:test_instance_block" if k >= key(4302, 0) => {
-                if let Some(d) = v.get_mut("data") {
+                if let Some(d) = child_mut(v, "data") {
                     self.field(Ty::TextComponent, d, "error_message");
                 }
                 self.list_of_field(Ty::TextComponent, v, "errors", "text");
@@ -664,8 +883,9 @@ impl Walker<'_> {
             self.field(Ty::DataComponents, v, "components");
             return;
         }
+        flat::read_item_names(v, self.k);
         self.field(Ty::ItemName, v, "id");
-        let Some(tag) = v.get_mut("tag") else {
+        let Some(tag) = child_mut(v, "tag") else {
             return;
         };
         self.field(Ty::EntityTree, tag, "EntityTag");
@@ -676,7 +896,7 @@ impl Walker<'_> {
         self.list(Ty::ItemStack, tag, "ChargedProjectiles");
         self.list(Ty::TextComponent, tag, "pages");
         self.values(Ty::TextComponent, tag, "filtered_pages");
-        if let Some(d) = tag.get_mut("display") {
+        if let Some(d) = child_mut(tag, "display") {
             self.field(Ty::TextComponent, d, "Name");
             self.list(Ty::TextComponent, d, "Lore");
         }
@@ -694,7 +914,7 @@ impl Walker<'_> {
         self.field(Ty::BlockEntity, v, "minecraft:block_entity_data");
         self.list(Ty::ItemStack, v, "minecraft:bundle_contents");
         for c in ["minecraft:can_break", "minecraft:can_place_on"] {
-            let Some(p) = v.get_mut(c) else {
+            let Some(p) = child_mut(v, c) else {
                 continue;
             };
             if k >= key(4307, 0) {
@@ -706,7 +926,7 @@ impl Walker<'_> {
                 } else {
                     self.blocks_predicate(p);
                 }
-            } else if let Some(Tag::List(items)) = p.get_mut("predicates") {
+            } else if let Some(Tag::List(items)) = child_mut(p, "predicates") {
                 for item in items {
                     self.blocks_predicate(item);
                 }
@@ -716,7 +936,7 @@ impl Walker<'_> {
         self.list_of_field(Ty::ItemStack, v, "minecraft:container", "item");
         self.field(Ty::EntityTree, v, "minecraft:entity_data");
         if k >= key(4996, 0) {
-            if let Some(p) = v.get_mut("minecraft:pot_decorations") {
+            if let Some(p) = child_mut(v, "minecraft:pot_decorations") {
                 for side in ["back", "left", "right", "front"] {
                     self.field(Ty::ItemStack, p, side);
                 }
@@ -725,13 +945,13 @@ impl Walker<'_> {
             self.list(Ty::ItemName, v, "minecraft:pot_decorations");
         }
         if k < key(4059, 0) {
-            if let Some(f) = v.get_mut("minecraft:food") {
+            if let Some(f) = child_mut(v, "minecraft:food") {
                 self.field(Ty::ItemStack, f, "using_converts_to");
             }
         } else {
             self.field(Ty::ItemStack, v, "minecraft:use_remainder");
-            if let Some(e) = v.get_mut("minecraft:equippable")
-                && let Some(a) = e.get_mut("allowed_entities")
+            if let Some(e) = child_mut(v, "minecraft:equippable")
+                && let Some(a) = child_mut(e, "allowed_entities")
             {
                 if let Tag::List(_) = a {
                     self.list_in(Ty::EntityName, a);
@@ -744,8 +964,8 @@ impl Walker<'_> {
         self.field(Ty::TextComponent, v, "minecraft:custom_name");
         self.field(Ty::TextComponent, v, "minecraft:item_name");
         self.list(Ty::TextComponent, v, "minecraft:lore");
-        if let Some(b) = v.get_mut("minecraft:written_book_content")
-            && let Some(Tag::List(pages)) = b.get_mut("pages")
+        if let Some(b) = child_mut(v, "minecraft:written_book_content")
+            && let Some(Tag::List(pages)) = child_mut(b, "pages")
         {
             for page in pages {
                 // DSL.or({raw, filtered}, TEXT_COMPONENT): any compound is the filterable form.
@@ -760,7 +980,7 @@ impl Walker<'_> {
     }
 
     fn blocks_predicate(&mut self, p: &mut Tag) {
-        if let Some(b) = p.get_mut("blocks") {
+        if let Some(b) = child_mut(p, "blocks") {
             if let Tag::List(_) = b {
                 self.list_in(Ty::BlockName, b);
             } else {
@@ -780,7 +1000,7 @@ impl Walker<'_> {
                 self.list(Ty::TextComponent, v, "extra");
                 self.field(Ty::TextComponent, v, "separator");
                 if k >= key(4292, 0) {
-                    if let Some(h) = v.get_mut("hover_event") {
+                    if let Some(h) = child_mut(v, "hover_event") {
                         match as_str(h.get("action")).as_deref() {
                             Some("show_text") => self.field(Ty::TextComponent, h, "value"),
                             Some("show_item") => self.walk(Ty::ItemStack, h),
@@ -791,11 +1011,11 @@ impl Walker<'_> {
                             _ => {}
                         }
                     }
-                } else if let Some(h) = v.get_mut("hoverEvent") {
+                } else if let Some(h) = child_mut(v, "hoverEvent") {
                     match as_str(h.get("action")).as_deref() {
                         Some("show_text") => self.field(Ty::TextComponent, h, "contents"),
                         Some("show_item") => {
-                            if let Some(c) = h.get_mut("contents") {
+                            if let Some(c) = child_mut(h, "contents") {
                                 // DSL.or(ITEM_STACK, ITEM_NAME)
                                 if let Tag::Compound(_) = c {
                                     self.walk(Ty::ItemStack, c);
@@ -805,7 +1025,7 @@ impl Walker<'_> {
                             }
                         }
                         Some("show_entity") => {
-                            if let Some(c) = h.get_mut("contents") {
+                            if let Some(c) = child_mut(h, "contents") {
                                 self.field(Ty::EntityName, c, "type");
                                 self.field(Ty::TextComponent, c, "name");
                             }
@@ -823,29 +1043,29 @@ impl Walker<'_> {
         if self.k < key(2551, 0) {
             return;
         }
-        let Some(Tag::Compound(dims)) = v.get_mut("dimensions") else {
+        let Some(Tag::Compound(dims)) = child_mut(v, "dimensions") else {
             return;
         };
         for dim in dims.values_mut() {
-            let Some(g) = dim.get_mut("generator") else {
+            let Some(g) = child_mut(dim, "generator") else {
                 continue;
             };
             match as_str(g.get("type")).as_deref() {
                 Some("minecraft:flat") => {
-                    if let Some(s) = g.get_mut("settings") {
+                    if let Some(s) = child_mut(g, "settings") {
                         self.field(Ty::Biome, s, "biome");
                         self.list_of_field(Ty::BlockName, s, "layers", "block");
                     }
                 }
                 Some("minecraft:noise") => {
-                    if let Some(b) = g.get_mut("biome_source") {
+                    if let Some(b) = child_mut(g, "biome_source") {
                         match as_str(b.get("type")).as_deref() {
                             Some("minecraft:fixed") => self.field(Ty::Biome, b, "biome"),
                             Some("minecraft:checkerboard") => self.list(Ty::Biome, b, "biomes"),
                             _ => {}
                         }
                     }
-                    if let Some(s) = g.get_mut("settings")
+                    if let Some(s) = child_mut(g, "settings")
                         && let Tag::Compound(_) = s
                     {
                         self.field(Ty::BlockName, s, "default_block");
@@ -860,7 +1080,7 @@ impl Walker<'_> {
 
 /// Block entity ids the schema at `k` knows (others are read as remainder).
 pub fn block_entity_known(be: &Tag, k: Key) -> bool {
-    let id = namespaced(&as_str(be.get("id")).unwrap_or_default());
+    let id = as_namespaced(be.get("id")).unwrap_or_default();
     if k < flat::END {
         return flat::legacy_block_entity_known(&id, k);
     }
@@ -943,5 +1163,19 @@ const BLOCK_ENTITIES: &[&str] = &[
 
 /// Visit every value of `target` under a `root`-typed value read with schema `k`.
 pub fn walk(root: Ty, v: &mut Tag, k: Key, target: Ty, f: &mut dyn FnMut(&mut Tag)) {
-    Walker { k, target, f }.walk(root, v);
+    // Below `flat::END` reading a value also marks untyped trees and turns block name
+    // arrays into lists, whatever the target is, so those schemas walk everything.
+    let holders = if k < flat::END {
+        u64::MAX
+    } else {
+        HOLDERS[target as usize]
+    };
+    Walker {
+        k,
+        target,
+        holders,
+        parent: root,
+        f,
+    }
+    .walk(root, v);
 }

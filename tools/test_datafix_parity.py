@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """DataFixer differential test: worlds saved by older game versions, upgraded by
-vanilla 26.3 and by Horizon, must give the same data.
+the pinned vanilla version and by Horizon, must give the same data.
 
-For every sample world in datafix/worlds beside the shared vanilla data (made by
-tools/datafix_worlds.py with the official server jars of 1.18.2 to 26.2, and
-generated automatically when missing), two upgrades run on a copy:
+For every sample world in the private datafix/worlds directory (made by
+tools/datafix_worlds.py with the official server jars of 1.18.2 to 26.3, the last one being the
+DataVersion 5023 saves Horizon opened before 26.4, and generated automatically when missing), two upgrades run on a copy:
 
   vanilla  VanillaDataFixOracle: FileFixerUpper, then DataFixers on level.dat, every
            chunk, entity chunk and POI chunk, player, saved data, advancements and
-           statistics file, exactly as 26.3 does when it opens the world
+           statistics file, exactly as the pinned version does when it opens the world
   horizon  the `datafix_world` probe of horizon-world, which does the same with
            horizon_world::datafix
 
@@ -36,15 +36,17 @@ import anvil_dump  # noqa: E402
 import parity_shard  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
-LOCAL = ROOT / '.local' / 'datafix'
-WORLDS = (ROOT / '.local' / 'minecraft').resolve().parent / 'datafix' / 'worlds'
+from datafix_paths import writable_root
+
+LOCAL = writable_root()
+WORLDS = LOCAL / 'worlds'
 RUN = LOCAL / 'run'
 
 PARITY_SHARDS = 6
 # What the datafix_world probe can reach, checked by tools/parity.py: it reruns
 # this harness only when these sources (or the harness, oracle and data) change.
 PARITY_RUST_SCOPE = [
-    'crates/horizon-world/src/datafix/', 'crates/horizon-world/src/nbt.rs', 'crates/horizon-world/src/region.rs',
+    'crates/horizon-world/src/datafix/', 'crates/horizon-core/src/nbt.rs', 'crates/horizon-world/src/region.rs',
     'crates/horizon-world/src/compression.rs', 'crates/horizon-core/src/position.rs', 'crates/horizon-core/src/position/',
     'crates/horizon-core/src/geometry/', 'crates/horizon-core/src/version.rs',
 ]
@@ -72,11 +74,11 @@ def java_classpath():
 
 
 def build_rust():
-    subprocess.run(['cargo', 'build', '--locked', '--release', '-p', 'horizon-world', '--example', 'world_probe'],
+    subprocess.run(['cargo', 'build', '--locked', '--profile', 'fast', '-p', 'horizon-world', '--example', 'world_probe'],
                    cwd=ROOT, check=True)
     meta = json.loads(subprocess.check_output(['cargo', 'metadata', '--locked', '--no-deps', '--format-version', '1'],
                                               cwd=ROOT))
-    return Path(meta['target_directory']) / 'release' / 'examples' / 'world_probe'
+    return Path(meta['target_directory']) / 'fast' / 'examples' / 'world_probe'
 
 
 def run_vanilla(classpath, world, out, target=None):
@@ -215,7 +217,7 @@ def main():
     import file_lock
     WORLDS.parent.mkdir(parents=True, exist_ok=True)
     with open(WORLDS.parent / 'generate.lock', 'w') as handle:
-        file_lock.lock(handle)  # another worktree may be generating them
+        file_lock.lock(handle)  # another process may be generating them
         missing = [v for v in [*datafix_worlds.VERSIONS, *datafix_worlds.VARIANTS] if not (datafix_worlds.worlds_dir(v) / v / 'level.dat').exists()]
         if missing:
             print('generating sample worlds:', ' '.join(missing), flush=True)

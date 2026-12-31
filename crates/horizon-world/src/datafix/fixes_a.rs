@@ -1,12 +1,12 @@
 //! Fixes of 1.20.2 to 1.20.6 (keys 3564 to 3833).
 use super::dynamic::{
     as_double, as_float, as_int, as_number, as_str, as_string, empty_map, int_list, is_list,
-    namespaced, remove, rename, rename_and_fix, set, stream, string,
+    namespaced, namespaced_eq, remove, rename, rename_and_fix, set, stream, string,
 };
 use super::json;
 use super::schema::{Key, Ty, key};
 use super::{Cx, FixFn, id_is, items, renamer, reread};
-use crate::nbt::Tag;
+use horizon_core::nbt::Tag;
 
 pub(super) fn register(out: &mut Vec<(Key, FixFn)>) {
     out.push((key(3564, 0), |cx| {
@@ -112,7 +112,9 @@ fn fix_sign_text(t: &mut Tag) {
     }
     let filtered = stream(t.get("filtered_messages"));
     let lines = stream(t.get("messages"));
-    let empty = Tag::String(crate::nbt::JavaString(json::text_component_json(&[])));
+    let empty = Tag::String(horizon_core::nbt::JavaString(
+        json::text_component_json(&[]),
+    ));
     let new: Vec<Tag> = filtered
         .into_iter()
         .enumerate()
@@ -907,9 +909,42 @@ fn player_head_profile(cx: &mut Cx) {
     });
 }
 
+/// `ExtraDataFixUtils.fixComponentsIds`: `new_ids` take the place of `id` among the hidden
+/// components of the tooltip and the removed (`!id`) components.
+pub(super) fn fix_component_ids(c: &mut Tag, id: &str, new_ids: &[&str]) {
+    if let Some(Tag::List(hidden)) = c
+        .get_mut("minecraft:tooltip_display")
+        .and_then(|display| display.get_mut("hidden_components"))
+        && hidden.iter().any(|h| id_eq(h, id))
+    {
+        *hidden = std::mem::take(hidden)
+            .into_iter()
+            .flat_map(|h| {
+                if id_eq(&h, id) {
+                    new_ids.iter().map(|new| string(new)).collect()
+                } else {
+                    vec![h]
+                }
+            })
+            .collect();
+    }
+    if let Some(removed) = remove(c, &format!("!{id}")) {
+        for new in new_ids {
+            set(c, &format!("!{new}"), removed.clone());
+        }
+    }
+}
+
+fn id_eq(tag: &Tag, id: &str) -> bool {
+    as_str(Some(tag)).is_some_and(|s| namespaced_eq(&s, id))
+}
+
 /// `DataComponentRemainderFix`: one component of every component map.
 pub(super) fn component_fix(cx: &mut Cx, id: &str, new_id: &str, f: impl Fn(Tag) -> Option<Tag>) {
     cx.each(Ty::DataComponents, |c| {
+        if id != new_id {
+            fix_component_ids(c, id, &[new_id]);
+        }
         if let Some(component) = remove(c, id)
             && let Some(new) = f(component)
         {

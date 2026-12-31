@@ -10,7 +10,7 @@
 use super::{command_order::ORDER, command_suggestions::SUGGESTIONS};
 use horizon_protocol::{
     buf::Writer,
-    packets::play::{CommandNode, Commands},
+    packets::play::{CommandNode, Commands, NodeSuggestions},
     registry::Builtin,
 };
 use serde_json::Value;
@@ -43,12 +43,78 @@ const INTEGRATED_ONLY: &[&str] = &["publish", "unpublish"];
 /// Commands that check permissions only on dedicated servers
 /// (`checkPermissions` in SeedCommand and VersionCommand).
 const OPEN_WHEN_INTEGRATED: &[&str] = &["seed", "version"];
-/// Game rules of experimental features (minecart improvements), which the
-/// report lists but a vanilla-features world does not register.
-const EXPERIMENTAL_RULES: &[&str] = &["max_minecart_speed", "minecraft:max_minecart_speed"];
-
 pub struct CommandTree {
-    root: Value,
+    pub(super) root: Value,
+}
+
+/// Extend mod commands with game-session tooling, never vanilla's parity tree.
+pub(super) fn with_session_tools(extra: &Value) -> Value {
+    use crate::command::vanilla::{MODPROFILE_ACTIONS, MODPROFILE_PERMISSION};
+    let children: serde_json::Map<_, _> = MODPROFILE_ACTIONS
+        .into_iter()
+        .map(|(name, _)| {
+            (
+                name.to_owned(),
+                serde_json::json!({"type":"literal", "executable":true}),
+            )
+        })
+        .collect();
+    let mut root = extra.clone();
+    root["children"]["modprofile"] = serde_json::json!({
+        "type":"literal", "permissions":{"permission":{"level":MODPROFILE_PERMISSION.1}},
+        "children": children
+    });
+    root
+}
+
+/// Advertise `/anticheat` to the moderators who may use it.
+pub(super) fn with_anticheat_tools(extra: &mut Value, level: u8) {
+    extra["children"]["anticheat"] = serde_json::json!({
+        "type": "literal",
+        "permissions": {"permission": {"level": level}},
+        "children": {
+            "top": {"type": "literal", "executable": true, "children": {
+                "minutes": {"type": "argument", "parser": "brigadier:integer",
+                            "properties": {"min": 1, "max": 60}, "executable": true}
+            }},
+            "alerts": {"type": "literal", "children": {
+                "on": {"type": "literal", "executable": true},
+                "off": {"type": "literal", "executable": true}
+            }}
+        }
+    });
+}
+
+/// Advertise forensic tools only when the server has a provenance sink.
+pub(super) fn with_provenance_tools(extra: &mut Value, level: u8, quarantine: bool) {
+    extra["children"]["antidupe"] = serde_json::json!({
+        "type": "literal",
+        "permissions": {"permission": {"level": level}},
+        "children": {
+            "status": {"type": "literal", "executable": true},
+            "trace": {"type": "literal", "children": {
+                "id": {"type": "argument", "parser": "brigadier:string",
+                       "properties": {"type": "word"}, "executable": true}
+            }},
+            "quarantine": {"type": "literal", "children": {
+                "id": {"type": "argument", "parser": "brigadier:string",
+                       "properties": {"type": "word"}, "executable": true}
+            }},
+            "release": {"type": "literal", "children": {
+                "id": {"type": "argument", "parser": "brigadier:string",
+                       "properties": {"type": "word"}, "executable": true}
+            }},
+            "alerts": {"type": "literal", "executable": true, "children": {
+                "limit": {"type": "argument", "parser": "brigadier:integer",
+                          "properties": {"min": 1}, "executable": true}
+            }}
+        }
+    });
+    if !quarantine && let Some(children) = extra["children"]["antidupe"]["children"].as_object_mut()
+    {
+        children.remove("quarantine");
+        children.remove("release");
+    }
 }
 
 /// A node of the filtered tree.
@@ -60,12 +126,16 @@ struct Node {
     children: Vec<usize>,
     redirect: Option<Vec<String>>,
     parser: Option<(String, Value)>,
-    suggestions: Option<&'static str>,
+    suggestions: Option<NodeSuggestions>,
 }
 
 /// PermissionLevel names in the report's requirements.
 fn required_level(node: &Value) -> u8 {
-    match node["permissions"]["permission"]["level"].as_str() {
+    let permission = &node["permissions"]["permission"]["level"];
+    if let Some(level) = permission.as_u64() {
+        return u8::try_from(level).unwrap_or(u8::MAX);
+    }
+    match permission.as_str() {
         Some("moderators") => 1,
         Some("gamemasters") => 2,
         Some("admins") => 3,
@@ -103,7 +173,14 @@ impl CommandTree {
         builtin: &Builtin,
         extra: &Value,
     ) -> Commands {
-        self.packet_with_features(level, dedicated, builtin, extra, &[])
+        self.packet_with_features(
+            level,
+            dedicated,
+            builtin,
+            extra,
+            &[],
+            &crate::gamerules::rule_registry(),
+        )
     }
 
     pub fn packet_with_features(
@@ -113,21 +190,7 @@ impl CommandTree {
         builtin: &Builtin,
         extra: &Value,
         features: &[String],
-    ) -> Commands {
-        self.packet_granting(level, dedicated, builtin, extra, features, &[])
-    }
-
-    /// [`CommandTree::packet_with_features`] with root commands the level
-    /// would leave out sent anyway, each as for a player of the level it
-    /// requires: a server mod granted them (`native_player_commands_sent_v2`).
-    pub fn packet_granting(
-        &self,
-        level: u8,
-        dedicated: bool,
-        builtin: &Builtin,
-        extra: &Value,
-        features: &[String],
-        granted: &[String],
+        registry: &crate::gamerules::RuleRegistry,
     ) -> Commands {
         let minecart_improvements = features
             .iter()
@@ -142,7 +205,10 @@ impl CommandTree {
             parser: None,
             suggestions: None,
         }];
-        let suggestions: HashMap<&str, &'static str> = SUGGESTIONS.iter().copied().collect();
+        let suggestions: HashMap<&str, (&'static str, &'static [&'static str])> = SUGGESTIONS
+            .iter()
+            .map(|&(path, name, values)| (path, (name, values)))
+            .collect();
         let mut paths: HashMap<Vec<String>, usize> = HashMap::new();
         paths.insert(Vec::new(), 0);
         let horizon = if crate::command::vanilla::game_dispatcher()
@@ -153,23 +219,53 @@ impl CommandTree {
         } else {
             Value::Null
         };
-        // A server mod's root of vanilla's name replaces vanilla's (`replace_vanilla`).
-        let mut vanilla = self.root.clone();
-        if let (Some(children), Some(mods)) = (
-            vanilla.get_mut("children").and_then(Value::as_object_mut),
-            extra.get("children").and_then(Value::as_object),
-        ) {
-            children.retain(|name, _| !mods.contains_key(name));
+        let mut root = self.root.clone();
+        if let Some(gamerule) = root.get_mut("children").and_then(|c| c.get_mut("gamerule")) {
+            let mut rules = serde_json::Map::new();
+            for rule in registry.available_rules(minecart_improvements) {
+                let value = match rule.default {
+                    crate::gamerules::Value::Bool(_) => {
+                        serde_json::json!({"type": "argument", "argument": {"type": "minecraft:bool"}, "executable": true})
+                    }
+                    crate::gamerules::Value::Int(_) => {
+                        let mut argument = serde_json::Map::new();
+                        argument.insert("type".into(), "minecraft:integer".into());
+                        if rule.min != i32::MIN {
+                            argument.insert("min".into(), rule.min.into());
+                        }
+                        if rule.max != i32::MAX {
+                            argument.insert("max".into(), rule.max.into());
+                        }
+                        serde_json::json!({"type": "argument", "argument": argument, "executable": true})
+                    }
+                };
+                for name in
+                    std::iter::once(rule.name.as_str()).chain(rule.name.strip_prefix("minecraft:"))
+                {
+                    rules.insert(name.to_owned(), serde_json::json!({"type":"literal", "executable": true, "children": {"value": value}}));
+                }
+            }
+            gamerule["children"] = Value::Object(rules);
         }
-        for root in [&vanilla, extra, &horizon] {
+        // Step 1: drop vanilla roots belonging only to the other server kind (Commands.CommandSelection)
+        // before merging mod commands, so a mod registering e.g. `/stop` on an integrated server is
+        // treated as a mod command rather than merged into a dropped vanilla root.
+        if let Some(children) = root.get_mut("children").and_then(Value::as_object_mut) {
+            children.retain(|name, _| {
+                !(dedicated && INTEGRATED_ONLY.contains(&name.as_str())
+                    || !dedicated && DEDICATED_ONLY.contains(&name.as_str()))
+            });
+        }
+        // Step 2: merge mod commands into the report tree (replacing vanilla's root and its
+        // aliases when a dedicated server mod took the root over via `replace_vanilla_commands`).
+        add_mod_commands(&mut root, extra);
+        for root in [&root, &horizon] {
             fill(
                 root,
                 0,
                 &mut Vec::new(),
                 level,
-                granted,
                 dedicated,
-                minecart_improvements,
                 &suggestions,
                 &mut nodes,
                 &mut paths,
@@ -209,9 +305,25 @@ impl CommandTree {
                     name: node.name.clone(),
                     parser: node.parser.as_ref().map(|(parser, props)| {
                         let id = argument_types.and_then(|t| t.id(parser)).unwrap_or(0);
-                        (id, properties(parser, props))
+                        let bytes =
+                            if horizon_protocol::packets::play::ArgumentProperties::uses_context(
+                                parser,
+                            ) {
+                                let context = props["context"]
+                                    .as_str()
+                                    .and_then(|key| {
+                                        builtin.get("minecraft:context_key_set")?.id(key)
+                                    })
+                                    .unwrap_or(0);
+                                let mut w = Writer::new();
+                                w.varint(context);
+                                w.data
+                            } else {
+                                properties(parser, props)
+                            };
+                        (id, bytes)
                     }),
-                    suggestions: node.suggestions.map(str::to_owned),
+                    suggestions: node.suggestions.clone(),
                 }
             })
             .collect();
@@ -222,17 +334,89 @@ impl CommandTree {
     }
 }
 
+/// Merge mod commands from `extra` into the report tree `root`.
+///
+/// A mod root marked `"replace_vanilla": true` (from `replace_vanilla_commands`) removes vanilla's
+/// root and its aliases first, replacing them wholesale. Otherwise, a mod root whose name matches
+/// a vanilla root merges its children into vanilla's node while keeping vanilla's type,
+/// permissions, and suggestions.
+fn add_mod_commands(root: &mut Value, extra: &Value) {
+    let Some(mods) = extra.get("children").and_then(Value::as_object) else {
+        return;
+    };
+    if mods.is_empty() {
+        return;
+    }
+    if !root.is_object() {
+        *root = serde_json::json!({"type": "root", "children": {}});
+    }
+    if !root["children"].is_object() {
+        root["children"] = Value::Object(serde_json::Map::new());
+    }
+    let children = root["children"].as_object_mut().expect("children object");
+    // Drop vanilla roots (and their aliases) that a dedicated server mod replaced wholesale.
+    let replaced: Vec<&str> = mods
+        .iter()
+        .filter_map(|(name, node)| (node["replace_vanilla"] == true).then_some(name.as_str()))
+        .collect();
+    if !replaced.is_empty() {
+        children.retain(|name, node| {
+            let alias_of = node
+                .get("redirect")
+                .and_then(|path| path.get(0))
+                .and_then(Value::as_str);
+            !replaced.contains(&name.as_str())
+                && !alias_of.is_some_and(|target| replaced.contains(&target))
+        });
+    }
+    for (name, mod_node) in mods {
+        match children.get_mut(name) {
+            Some(vanilla_node) => merge_node(vanilla_node, mod_node),
+            None => {
+                children.insert(name.clone(), mod_node.clone());
+            }
+        }
+    }
+}
+
+/// Merge `source` (a mod node) into `target` (an existing vanilla node): `target` keeps its type,
+/// parser, properties, permissions, suggestions, and redirect; an executable mod node sets
+/// `executable` and `execution_level`; children are merged recursively.
+fn merge_node(target: &mut Value, source: &Value) {
+    if source["executable"] == true {
+        target["executable"] = true.into();
+        if let Some(level) = source.get("execution_level") {
+            target["execution_level"] = level.clone();
+        }
+    }
+    let Some(src_children) = source.get("children").and_then(Value::as_object) else {
+        return;
+    };
+    if src_children.is_empty() {
+        return;
+    }
+    if !target["children"].is_object() {
+        target["children"] = Value::Object(serde_json::Map::new());
+    }
+    let dst_children = target["children"].as_object_mut().expect("children object");
+    for (name, src_child) in src_children {
+        match dst_children.get_mut(name) {
+            Some(dst_child) => merge_node(dst_child, src_child),
+            None => {
+                dst_children.insert(name.clone(), src_child.clone());
+            }
+        }
+    }
+}
+
 /// Commands.fillUsableCommands over the report: the children the source may use.
-#[allow(clippy::too_many_arguments)]
 fn fill(
     source: &Value,
     target: usize,
     path: &mut Vec<String>,
     level: u8,
-    granted: &[String],
     dedicated: bool,
-    minecart_improvements: bool,
-    suggestions: &HashMap<&str, &'static str>,
+    suggestions: &HashMap<&str, (&'static str, &'static [&'static str])>,
     nodes: &mut Vec<Node>,
     paths: &mut HashMap<Vec<String>, usize>,
 ) {
@@ -261,24 +445,7 @@ fn fill(
             } else {
                 required_level(child)
             };
-        // A granted root, and what it leads to, as for its own level.
-        let level = if path.is_empty() && granted.contains(name) {
-            level.max(required)
-        } else {
-            level
-        };
-        if required > level
-            || path.len() == 1
-                && path[0] == "gamerule"
-                && !minecart_improvements
-                && EXPERIMENTAL_RULES.contains(&name.as_str())
-        {
-            continue;
-        }
-        if path.is_empty()
-            && (dedicated && INTEGRATED_ONLY.contains(&name.as_str())
-                || !dedicated && DEDICATED_ONLY.contains(&name.as_str()))
-        {
+        if required > level {
             continue;
         }
         path.push(name.clone());
@@ -287,25 +454,42 @@ fn fill(
         nodes.push(Node {
             name: name.clone(),
             kind: if argument { 2 } else { 1 },
-            executable: child["executable"].as_bool().unwrap_or(false),
+            executable: child["executable"].as_bool().unwrap_or(false)
+                && child["execution_level"].as_u64().unwrap_or(0) <= u64::from(level),
             restricted: required > 0,
             children: Vec::new(),
             redirect: redirect(child),
             parser: argument.then(|| {
+                let report = argument_report(child);
                 (
-                    child["parser"].as_str().unwrap_or_default().to_owned(),
-                    child["properties"].clone(),
+                    report["type"].as_str().unwrap_or_default().to_owned(),
+                    report,
                 )
             }),
-            // A server mod's node with custom suggestions (the report has none)
-            // asks the server.
             suggestions: if argument {
-                suggestions
-                    .get(path.join(" ").as_str())
-                    .copied()
-                    .or(child["suggestions"]
-                        .is_string()
-                        .then_some("minecraft:ask_server"))
+                // A mod's argument type the client does not know asks the server, like a vanilla
+                // argument whose provider is `ask_server`; vanilla's own providers are the
+                // static table by path.
+                child["suggestions"]
+                    .as_str()
+                    .map(|name| NodeSuggestions::Provider(name.to_owned()))
+                    .or_else(|| {
+                        (child["parser"] == "minecraft:resource_key")
+                            .then_some(NodeSuggestions::ask_server())
+                    })
+                    .or_else(|| {
+                        suggestions
+                            .get(path.join(" ").as_str())
+                            .map(|&(name, values)| {
+                                if name == "minecraft:literal" {
+                                    NodeSuggestions::Literal(
+                                        values.iter().map(|v| (*v).to_owned()).collect(),
+                                    )
+                                } else {
+                                    NodeSuggestions::Provider(name.to_owned())
+                                }
+                            })
+                    })
             } else {
                 None
             },
@@ -317,15 +501,63 @@ fn fill(
             index,
             path,
             level,
-            granted,
             dedicated,
-            minecart_improvements,
             suggestions,
             nodes,
             paths,
         );
         path.pop();
     }
+}
+
+/// A node's 26.4 argument report. Native mods' trees (`native_server`) keep the shape of 26.3's
+/// report, `parser` and `properties` with 26.3's names, which this reads into 26.4's: one string
+/// type per kind, the entity and score holder flags as booleans, the centring of `vec2` and
+/// `vec3`, and `resource_key`, which 26.4 no longer has, as an identifier whose values the
+/// server completes (a vanilla client would refuse a `resource` of a registry it was not sent).
+fn argument_report(child: &Value) -> Value {
+    if child.get("argument").is_some() {
+        return child["argument"].clone();
+    }
+    let p = &child["properties"];
+    let mut report = p.as_object().cloned().unwrap_or_default();
+    let kind = match child["parser"].as_str().unwrap_or_default() {
+        "brigadier:string" => {
+            report.remove("type");
+            match p["type"].as_str() {
+                Some("phrase") => "minecraft:quoted_string",
+                Some("greedy") => "minecraft:greedy_string",
+                _ => "minecraft:word",
+            }
+        }
+        "brigadier:bool" => "minecraft:bool",
+        "brigadier:integer" => "minecraft:integer",
+        "brigadier:long" => "minecraft:long",
+        "brigadier:float" => "minecraft:float",
+        "brigadier:double" => "minecraft:double",
+        "minecraft:entity" => {
+            report.clear();
+            report.insert("single_result".into(), (p["amount"] == "single").into());
+            report.insert("players_only".into(), (p["type"] == "players").into());
+            "minecraft:entity"
+        }
+        "minecraft:score_holder" => {
+            report.clear();
+            report.insert("multiple".into(), (p["amount"] == "multiple").into());
+            "minecraft:score_holder"
+        }
+        "minecraft:resource_key" | "minecraft:resource_or_tag_key" => {
+            report.clear();
+            "minecraft:resource_location"
+        }
+        parser @ ("minecraft:vec2" | "minecraft:vec3") => {
+            report.insert("auto_center".into(), (child["uncentered"] != true).into());
+            parser
+        }
+        parser => parser,
+    };
+    report.insert("type".into(), kind.into());
+    Value::Object(report)
 }
 
 /// The redirect target's path. The report leaves out redirects to the root
@@ -351,7 +583,7 @@ fn properties(parser: &str, p: &Value) -> Vec<u8> {
         w.u8(u8::from(p.get("min").is_some()) | u8::from(p.get("max").is_some()) << 1);
     };
     match parser {
-        "brigadier:integer" => {
+        "minecraft:integer" => {
             flags(&mut w);
             for key in ["min", "max"] {
                 if let Some(v) = p[key].as_i64() {
@@ -359,7 +591,7 @@ fn properties(parser: &str, p: &Value) -> Vec<u8> {
                 }
             }
         }
-        "brigadier:long" => {
+        "minecraft:long" => {
             flags(&mut w);
             for key in ["min", "max"] {
                 if let Some(v) = p[key].as_i64() {
@@ -367,7 +599,7 @@ fn properties(parser: &str, p: &Value) -> Vec<u8> {
                 }
             }
         }
-        "brigadier:float" => {
+        "minecraft:float" => {
             flags(&mut w);
             for key in ["min", "max"] {
                 if let Some(v) = p[key].as_f64() {
@@ -375,7 +607,7 @@ fn properties(parser: &str, p: &Value) -> Vec<u8> {
                 }
             }
         }
-        "brigadier:double" => {
+        "minecraft:double" => {
             flags(&mut w);
             for key in ["min", "max"] {
                 if let Some(v) = p[key].as_f64() {
@@ -383,18 +615,25 @@ fn properties(parser: &str, p: &Value) -> Vec<u8> {
                 }
             }
         }
-        "brigadier:string" => w.varint(match p["type"].as_str() {
-            Some("phrase") => 1,
-            Some("greedy") => 2,
-            _ => 0,
-        }),
         "minecraft:entity" => {
-            let single = u8::from(p["amount"] == "single");
-            let players = u8::from(p["type"] == "players");
+            let single = u8::from(p["single_result"].as_bool().unwrap_or(false));
+            let players = u8::from(p["players_only"].as_bool().unwrap_or(false));
             w.u8(single | players << 1);
         }
-        "minecraft:score_holder" => w.u8(u8::from(p["amount"] == "multiple")),
-        "minecraft:time" => w.i32(p["min"].as_i64().unwrap_or(0) as i32),
+        "minecraft:score_holder" => w.u8(u8::from(p["multiple"].as_bool().unwrap_or(false))),
+        "minecraft:time" => {
+            flags(&mut w);
+            for key in ["min", "max"] {
+                if let Some(v) = p[key].as_i64() {
+                    w.i32(v as i32);
+                }
+            }
+        }
+        "minecraft:vec2" | "minecraft:vec3" => w.bool(p["auto_center"].as_bool().unwrap_or(false)),
+        "minecraft:pattern" => {
+            w.string(p["pattern"].as_str().unwrap_or_default());
+            w.bool(false);
+        }
         "minecraft:resource"
         | "minecraft:resource_key"
         | "minecraft:resource_or_tag"
@@ -445,29 +684,76 @@ mod tests {
     fn integer_bounds_and_entity_flags() {
         let p: Value = serde_json::from_str(r#"{"min": 1, "max": 1000}"#).unwrap();
         assert_eq!(
-            properties("brigadier:integer", &p),
+            properties("minecraft:integer", &p),
             vec![3, 0, 0, 0, 1, 0, 0, 3, 0xE8]
         );
-        let p: Value = serde_json::from_str(r#"{"amount": "single", "type": "players"}"#).unwrap();
+        let p: Value =
+            serde_json::from_str(r#"{"single_result": true, "players_only": true}"#).unwrap();
         assert_eq!(properties("minecraft:entity", &p), vec![3]);
-        let p: Value = serde_json::from_str(r#"{"type": "greedy"}"#).unwrap();
-        assert_eq!(properties("brigadier:string", &p), vec![2]);
+        // The split string types carry no network properties.
+        assert_eq!(properties("minecraft:word", &Value::Null), Vec::<u8>::new());
     }
 
-    /// A mod's root of a vanilla name (`NativeCommand::replace_vanilla`)
-    /// takes vanilla's place in the merged tree: the client gets one `stop`,
-    /// the mod's, and the vanilla roots the mods don't name stay.
+    /// A mod's root of a vanilla name merges its children into vanilla's node:
+    /// vanilla's existing subcommands stay (and come before the mod's), while
+    /// a mod root marked `replace_vanilla` replaces vanilla's root wholesale.
     #[test]
-    fn a_mods_root_replaces_vanillas_of_its_name() {
+    fn a_mods_root_merges_into_vanillas_of_its_name() {
         let report: Value = serde_json::from_str(
             r#"{"type":"root","children":{
-                "me":{"type":"literal","children":{"action":{"type":"argument","parser":"minecraft:message","executable":true}}},
+                "time":{"type":"literal","permissions":{"type":"require","permission":{"level":"gamemasters"}},"children":{
+                    "set":{"type":"literal","executable":true},
+                    "add":{"type":"literal","executable":true},
+                    "query":{"type":"literal","executable":true}}},
                 "stop":{"type":"literal","executable":true}}}"#,
         )
         .unwrap();
         let mods: Value = serde_json::from_str(
             r#"{"type":"root","children":{
+                "time":{"type":"literal","children":{
+                    "season":{"type":"literal","children":{
+                        "name":{"type":"argument","parser":"brigadier:string","properties":{"type":"word"},"executable":true,"execution_level":2}}}}},
                 "stop":{"type":"literal","children":{"now":{"type":"literal","executable":true}}}}}"#,
+        )
+        .unwrap();
+        let tree = CommandTree { root: report };
+        let builtin = Builtin::default();
+        // Dedicated server: `time` merges `season` after vanilla's `set`, `add`, `query`.
+        let packet = tree.packet_with(4, true, &builtin, &mods);
+        let times: Vec<_> = packet.nodes.iter().filter(|n| n.name == "time").collect();
+        assert_eq!(times.len(), 1, "one merged `time` root");
+        assert!(
+            times[0].restricted,
+            "vanilla's permission requirement stays"
+        );
+        let time_children: Vec<_> = times[0]
+            .children
+            .iter()
+            .map(|&i| packet.nodes[i as usize].name.as_str())
+            .collect();
+        assert_eq!(time_children, ["set", "add", "query", "season"]);
+        // Integrated server: vanilla's dedicated-only `stop` is dropped first, so the mod's
+        // `stop` is kept as its own non-executable root with child `now`.
+        let integrated = tree.packet_with(4, false, &builtin, &mods);
+        let stop = integrated.nodes.iter().find(|n| n.name == "stop").unwrap();
+        assert!(!stop.executable);
+        assert!(integrated.nodes.iter().any(|n| n.name == "now"));
+    }
+
+    /// A dedicated server mod's root with `replace_vanilla` (`replace_vanilla_commands`)
+    /// takes vanilla's place wholesale: the client gets one `stop`, the mod's, and
+    /// other vanilla roots stay.
+    #[test]
+    fn a_replaced_vanilla_root_replaces_vanillas_of_its_name() {
+        let report: Value = serde_json::from_str(
+            r#"{"type":"root","children":{
+                "me":{"type":"literal","children":{"action":{"type":"argument","argument":{"type":"minecraft:message"},"executable":true}}},
+                "stop":{"type":"literal","executable":true}}}"#,
+        )
+        .unwrap();
+        let mods: Value = serde_json::from_str(
+            r#"{"type":"root","children":{
+                "stop":{"type":"literal","replace_vanilla":true,"children":{"now":{"type":"literal","executable":true}}}}}"#,
         )
         .unwrap();
         let tree = CommandTree { root: report };
@@ -489,13 +775,40 @@ mod tests {
         assert!(stop.executable, "without a mod's root vanilla's is sent");
     }
 
+    /// A vanilla alias of a root a mod took over goes with it: the client is sent the mod's
+    /// `teleport` and no `tp`, which the server's dispatcher no longer has either.
+    #[test]
+    fn a_taken_roots_vanilla_alias_is_not_sent() {
+        let report: Value = serde_json::from_str(
+            r#"{"type":"root","children":{
+                "teleport":{"type":"literal","executable":true},
+                "tp":{"type":"literal","redirect":["teleport"]},
+                "tell":{"type":"literal","redirect":["me"]},
+                "me":{"type":"literal","executable":true}}}"#,
+        )
+        .unwrap();
+        let mods: Value = serde_json::from_str(
+            r#"{"type":"root","children":{
+                "teleport":{"type":"literal","replace_vanilla":true,"children":{"far":{"type":"literal","executable":true}}}}}"#,
+        )
+        .unwrap();
+        let tree = CommandTree { root: report };
+        let packet = tree.packet_with(4, true, &Builtin::default(), &mods);
+        let names: Vec<_> = packet.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert!(!names.contains(&"tp"), "{names:?}");
+        assert!(
+            names.contains(&"far") && names.contains(&"tell"),
+            "{names:?}"
+        );
+    }
+
     #[test]
     fn levels_filter_and_redirects_resolve() {
         let report: Value = serde_json::from_str(
             r#"{"type":"root","children":{
-                "say":{"type":"literal","children":{"message":{"type":"argument","parser":"minecraft:message","executable":true}},
+                "say":{"type":"literal","children":{"message":{"type":"argument","argument":{"type":"minecraft:message"},"executable":true}},
                        "permissions":{"type":"minecraft:require","permission":{"type":"minecraft:command_level","level":"gamemasters"}}},
-                "me":{"type":"literal","children":{"action":{"type":"argument","parser":"minecraft:message","executable":true}}},
+                "me":{"type":"literal","children":{"action":{"type":"argument","argument":{"type":"minecraft:message"},"executable":true}}},
                 "stop":{"type":"literal","executable":true},
                 "tell":{"type":"literal","redirect":["me"]}}}"#,
         )
@@ -518,57 +831,187 @@ mod tests {
     }
 
     #[test]
-    fn a_granted_root_comes_with_its_subtree() {
-        let report: Value = serde_json::from_str(
-            r#"{"type":"root","children":{
-                "say":{"type":"literal","children":{"message":{"type":"argument","parser":"minecraft:message","executable":true}},
-                       "permissions":{"type":"minecraft:require","permission":{"type":"minecraft:command_level","level":"gamemasters"}}},
-                "stop":{"type":"literal","executable":true,
-                       "permissions":{"type":"minecraft:require","permission":{"type":"minecraft:command_level","level":"owners"}}},
-                "me":{"type":"literal","children":{"action":{"type":"argument","parser":"minecraft:message","executable":true}}}}}"#,
-        )
-        .unwrap();
-        let tree = CommandTree { root: report };
-        let b = Builtin::default();
-        let names = |p: &Commands| p.nodes.iter().map(|n| n.name.clone()).collect::<Vec<_>>();
-        let plain = tree.packet_granting(0, true, &b, &Value::Null, &[], &[]);
-        assert_eq!(names(&plain), ["", "me", "action"]);
-        let granted = tree.packet_granting(0, true, &b, &Value::Null, &[], &["say".into()]);
-        assert_eq!(names(&granted), ["", "me", "say", "action", "message"]);
-        assert!(granted.nodes[2].restricted);
-        // Nothing granted: the same tree as before.
-        assert_eq!(
-            names(&tree.packet_with_features(0, true, &b, &Value::Null, &[])),
-            names(&plain)
+    fn native_execution_levels_filter_runnable_flags_not_public_children() {
+        let mods = serde_json::json!({"type": "root", "children": {
+            "foo": {"type": "literal", "executable": true, "execution_level": 4,
+                "children": {"bar": {"type": "literal", "executable": true, "execution_level": 0}}}
+        }});
+        let tree = CommandTree { root: Value::Null };
+        for level in 0..=4 {
+            let packet = tree.packet_with(level, true, &Builtin::default(), &mods);
+            let foo = packet.nodes.iter().find(|n| n.name == "foo").unwrap();
+            assert_eq!(foo.executable, level == 4);
+            assert!(!foo.restricted, "public child keeps the root traversable");
+            assert!(
+                packet
+                    .nodes
+                    .iter()
+                    .find(|n| n.name == "bar")
+                    .unwrap()
+                    .executable
+            );
+            let dispatcher =
+                crate::command::network::from_packet(&packet, &crate::command::Dispatcher::new());
+            let registries = crate::command::Registries::default();
+            assert_eq!(
+                dispatcher.parse("foo", &registries).executable().is_ok(),
+                level == 4
+            );
+            assert!(
+                dispatcher
+                    .parse("foo bar", &registries)
+                    .executable()
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn a_mods_custom_argument_is_a_word_that_asks_the_server() {
+        let mut builtin = Builtin::default();
+        builtin.registries.insert(
+            "minecraft:command_argument_type".into(),
+            horizon_protocol::registry::Ids::from_names(
+                horizon_protocol::packets::play::ARGUMENT_TYPES
+                    .iter()
+                    .map(|name| (*name).to_owned())
+                    .collect(),
+            ),
         );
+        let mods = serde_json::json!({"type": "root", "children": {
+            "machine": {"type": "literal", "children": {
+                "use": {"type": "literal", "children": {
+                    "mode": {"type": "argument", "parser": "minecraft:word",
+                        "properties": {}, "custom_argument": "test:machine",
+                        "suggestions": "minecraft:ask_server", "executable": true}
+                }}
+            }}
+        }});
+        let tree = CommandTree { root: Value::Null };
+        let packet = tree.packet_with(0, true, &builtin, &mods);
+        let mode_node = packet.nodes.iter().find(|n| n.name == "mode").unwrap();
+        assert_eq!(mode_node.suggestions, Some(NodeSuggestions::ask_server()));
+        let (id, properties) = mode_node.parser.as_ref().unwrap();
+        assert_eq!(
+            horizon_protocol::packets::play::ARGUMENT_TYPES[*id as usize],
+            "minecraft:word"
+        );
+        let expected = horizon_protocol::packets::play::ArgumentProperties::None;
+        assert_eq!(
+            horizon_protocol::packets::play::ArgumentProperties::decode(*id, properties),
+            Ok(expected),
+            "a vanilla client reads the custom argument as one word"
+        );
+
+        let dispatcher =
+            crate::command::network::from_packet(&packet, &crate::command::Dispatcher::new());
+        let registries = crate::command::Registries::default();
+        assert!(
+            dispatcher
+                .parse("machine use press", &registries)
+                .executable()
+                .is_ok()
+        );
+
+        let id_mods = serde_json::json!({"type": "root", "children": {
+            "modifier": {"type": "literal", "children": {
+                "id": {"type": "argument", "parser": "minecraft:resource_location",
+                    "custom_argument": "test:modifier",
+                    "suggestions": "minecraft:ask_server", "executable": true}
+            }}
+        }});
+        let id_packet = tree.packet_with(0, true, &builtin, &id_mods);
+        let id_node = id_packet.nodes.iter().find(|n| n.name == "id").unwrap();
+        assert_eq!(id_node.suggestions, Some(NodeSuggestions::ask_server()));
+        let (parser_id, parser_properties) = id_node.parser.as_ref().unwrap();
+        assert_eq!(
+            horizon_protocol::packets::play::ARGUMENT_TYPES[*parser_id as usize],
+            "minecraft:resource_location"
+        );
+        assert!(parser_properties.is_empty());
+        let id_dispatcher =
+            crate::command::network::from_packet(&id_packet, &crate::command::Dispatcher::new());
+        assert!(
+            id_dispatcher
+                .parse("modifier tconstruct:haste", &registries)
+                .executable()
+                .is_ok()
+        );
+        let typed = "machine use pr";
+        let (_, _, asks) = dispatcher.client_suggestions_asking(
+            &dispatcher.parse(typed, &registries),
+            typed.len(),
+            &registries,
+        );
+        assert!(asks, "the client asks the server for the type's values");
+    }
+
+    #[test]
+    fn native_argument_alternatives_survive_packet_reconstruction() {
+        let mut builtin = Builtin::default();
+        builtin.registries.insert(
+            "minecraft:command_argument_type".into(),
+            horizon_protocol::registry::Ids::from_names(
+                horizon_protocol::packets::play::ARGUMENT_TYPES
+                    .iter()
+                    .map(|name| (*name).to_owned())
+                    .collect(),
+            ),
+        );
+        let mods = serde_json::json!({"type": "root", "children": {
+            "foo": {"type": "literal", "children": {
+                "a": {"type": "argument", "parser": "brigadier:integer", "executable": true, "execution_level": 4,
+                    "children": {"bar": {"type": "literal", "executable": true, "execution_level": 0}}},
+                "b": {"type": "argument", "parser": "brigadier:string", "properties": {"type": "word"}, "executable": true, "execution_level": 0}
+            }},
+            "denied": {"type": "literal", "children": {
+                "a": {"type": "argument", "parser": "brigadier:integer", "executable": true, "execution_level": 4,
+                    "children": {"bar": {"type": "literal", "executable": true, "execution_level": 0}}}
+            }}
+        }});
+        let tree = CommandTree { root: Value::Null };
+        for level in 0..=4 {
+            let packet = tree.packet_with(level, true, &builtin, &mods);
+            let dispatcher =
+                crate::command::network::from_packet(&packet, &crate::command::Dispatcher::new());
+            let registries = crate::command::Registries::default();
+            let parsed = dispatcher.parse("foo 7", &registries);
+            let (context, _) = parsed.executable().unwrap();
+            assert_eq!(context.get("b").is_some(), level < 4);
+            assert!(
+                dispatcher
+                    .parse("foo 7 bar", &registries)
+                    .executable()
+                    .is_ok()
+            );
+            assert_eq!(
+                dispatcher
+                    .parse("denied 7", &registries)
+                    .executable()
+                    .is_ok(),
+                level == 4
+            );
+        }
     }
 
     #[test]
     fn server_mods_commands_follow_vanillas() {
         let report: Value = serde_json::from_str(
-            r#"{"type":"root","children":{"me":{"type":"literal","children":{"action":{"type":"argument","parser":"minecraft:message","executable":true}}}}}"#,
+            r#"{"type":"root","children":{"me":{"type":"literal","children":{"action":{"type":"argument","argument":{"type":"minecraft:message"},"executable":true}}}}}"#,
         )
         .unwrap();
         let mods: Value = serde_json::from_str(
             r#"{"type":"root","children":{"beacon":{"type":"literal","executable":true,"children":{
-                "height":{"type":"argument","parser":"brigadier:integer","properties":{"min":1,"max":64},"executable":true},
-                "who":{"type":"argument","parser":"brigadier:string","properties":{"type":"word"},"suggestions":"horizon:player_names","executable":true}}}}}"#,
+                "height":{"type":"argument","parser":"brigadier:integer","properties":{"min":1,"max":64},"executable":true}}}}}"#,
         )
         .unwrap();
         let tree = CommandTree { root: report };
         let packet = tree.packet_with(0, true, &Builtin::default(), &mods);
         let names: Vec<_> = packet.nodes.iter().map(|n| n.name.as_str()).collect();
-        assert_eq!(names, ["", "me", "beacon", "action", "height", "who"]);
-        // A mod's node with custom suggestions asks the server; vanilla's own keep theirs.
-        assert_eq!(
-            packet.nodes[5].suggestions.as_deref(),
-            Some("minecraft:ask_server")
-        );
-        assert_eq!(packet.nodes[4].suggestions, None);
-        assert_eq!(packet.nodes[3].suggestions, None);
+        assert_eq!(names, ["", "me", "beacon", "action", "height"]);
         let beacon = &packet.nodes[2];
         assert!(beacon.executable && !beacon.restricted);
-        assert_eq!(beacon.children, [4, 5]);
+        assert_eq!(beacon.children, [4]);
         let height = packet.nodes[4].parser.as_ref().unwrap();
         assert_eq!(height.1, vec![3, 0, 0, 0, 1, 0, 0, 0, 64]);
         // No mods: vanilla's tree as it is.
@@ -579,4 +1022,32 @@ mod tests {
             3
         );
     }
+
+    #[test]
+    fn the_26_4_report_builds_a_decodable_command_packet() {
+        use horizon_protocol::buf::{Codec, Reader, Writer};
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.local/horizon-client/26.4.1");
+        if !dir.is_dir() {
+            return;
+        }
+        let tree = CommandTree::load(&dir).expect("commands.json");
+        let path = Builtin::find(&dir).expect("registries.json");
+        let builtin = Builtin::load(&path).expect("registries.json");
+        let packet = tree.packet(4, false, &builtin);
+        let mut w = Writer::new();
+        Commands::write(&packet, &mut w);
+        let decoded = Commands::read(&mut Reader::new(&w.data)).expect("decodable tree");
+        assert_eq!(decoded.nodes.len(), packet.nodes.len());
+        assert!(decoded.nodes.iter().any(|n| {
+            n.name == "time"
+                && n.parser.as_ref().is_some_and(|(id, _)| {
+                    horizon_protocol::packets::play::ARGUMENT_TYPES[*id as usize]
+                        == "minecraft:time"
+                })
+        }));
+    }
 }
+
+/// Horizon selector metadata sent beside Commands.
+pub mod selector_sync;

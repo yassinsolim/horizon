@@ -516,6 +516,17 @@ impl BlockStateProvider {
                     .has_integer(state, property)
                     .ok_or(StateProviderError::InvalidState)?
                 {
+                    // 26.4 `RandomizedIntStateProvider.getState` (MC-313484)
+                    // validates the value range against the property before
+                    // sampling: a rejected range logs and returns the state
+                    // unmodified, consuming no draw. A sampled value below
+                    // the property minimum then throws in `setValue`.
+                    if !properties
+                        .integer_range_valid(state, property, values.bounds())
+                        .ok_or(StateProviderError::InvalidState)?
+                    {
+                        return Ok(Some(state));
+                    }
                     let value = values.sample(random)?;
                     Some(
                         properties
@@ -609,7 +620,7 @@ fn rotation_table(registry: &BlockRegistry) -> Result<Rotations, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nbt::Tag;
+    use horizon_core::nbt::Tag;
 
     /// air, stone, oak_log axis x/y/z, furnace facing the four horizontal
     /// ways, observer facing all six with `powered` false then true, and a

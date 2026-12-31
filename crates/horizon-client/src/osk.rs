@@ -346,6 +346,15 @@ impl Keyboard {
             ch.to_string()
         }
     }
+    /// Shift, by its key or its button: once for the next letter, again to lock capitals, a
+    /// third time to let go.
+    fn shift_step(&mut self) {
+        (self.shift, self.caps) = match (self.shift, self.caps) {
+            (false, false) => (true, false),
+            (true, false) => (false, true),
+            _ => (false, false),
+        };
+    }
     /// A pressed: the focused key's output (Shift and the symbols switch only
     /// change the keyboard).
     pub fn press(&mut self) -> Option<Output> {
@@ -356,12 +365,7 @@ impl Keyboard {
                 Some(Output::Text(text))
             }
             Key::Shift => {
-                // Shift, then Shift again locks capitals; a third press lets go.
-                (self.shift, self.caps) = match (self.shift, self.caps) {
-                    (false, false) => (true, false),
-                    (true, false) => (false, true),
-                    _ => (false, false),
-                };
+                self.shift_step();
                 None
             }
             Key::Layer => {
@@ -386,8 +390,9 @@ impl Keyboard {
             Some(MenuJob::Start) => Some(Output::Done),
             Some(MenuJob::GroupNext) if self.suggests => Some(Output::Complete),
             Some(MenuJob::Back) => Some(Output::Close),
+            // The Shift key's own steps, so twice is caps lock from the button too.
             Some(MenuJob::LeftStick | MenuJob::GroupPrev) => {
-                self.shift = !self.shift;
+                self.shift_step();
                 None
             }
             Some(MenuJob::PageNext | MenuJob::PagePrev) => {
@@ -482,7 +487,7 @@ impl Keyboard {
                 ui.rounded(x, y, w, KEY_H, ui_theme::radius(), plate);
                 let label = match key {
                     Key::Char(ch) => self.letter(*ch),
-                    Key::Shift if self.caps => "CAPS".into(),
+                    Key::Shift if self.caps => tr("horizon.osk.caps", "CAPS"),
                     Key::Shift => tr("horizon.osk.shift", "Shift"),
                     Key::Layer if self.symbols => "abc".into(),
                     Key::Layer => "&123".into(),
@@ -493,8 +498,7 @@ impl Keyboard {
                 };
                 // Smaller when the label is wider than its key (a long translation).
                 let room = w - 2.0 * LABEL_PAD;
-                let wide = ui.measure(Face::Medium, ui_theme::body(), &label);
-                let size = ui_theme::body() * (room / wide).min(1.0);
+                let size = ui.fit(Face::Medium, ui_theme::body(), &label, room);
                 let lw = ui.measure(Face::Medium, size, &label);
                 ui.text_line(
                     Face::Medium,
@@ -510,8 +514,7 @@ impl Keyboard {
         let top = y0 + keys_h + HINT_GAP;
         for (i, line) in hints.iter().enumerate() {
             // Only a line of one word wider than the panel is still too wide: smaller, to fit.
-            let wide = ui.measure(Face::Regular, ui_theme::small(), line);
-            let size = ui_theme::small() * (width / wide).min(1.0);
+            let size = ui.fit(Face::Regular, ui_theme::small(), line, width);
             ui.text_centered(
                 Face::Regular,
                 size,
@@ -580,6 +583,26 @@ mod tests {
         // No suggestions here: RT and the right stick do nothing.
         assert_eq!(k.button(Button::RightTrigger), None);
         assert_eq!(k.stick(1.0), None);
+    }
+
+    #[test]
+    fn the_shift_button_twice_locks_capitals_as_its_key_does() {
+        let mut k = Keyboard::default();
+        k.button(Button::LeftTrigger);
+        k.button(Button::LeftTrigger);
+        assert_eq!(k.press(), Some(Output::Text("Q".into())));
+        assert_eq!(k.press(), Some(Output::Text("Q".into())), "locked");
+        // A third press lets go, and the button and the key count the same presses.
+        k.button(Button::LeftTrigger);
+        assert_eq!(k.press(), Some(Output::Text("q".into())));
+        k.button(Button::LeftStick);
+        k.row = 4;
+        k.col = 0;
+        assert_eq!(k.key(), Key::Shift);
+        k.press();
+        k.row = 1;
+        assert_eq!(k.press(), Some(Output::Text("Q".into())));
+        assert_eq!(k.press(), Some(Output::Text("Q".into())), "locked");
     }
 
     #[test]

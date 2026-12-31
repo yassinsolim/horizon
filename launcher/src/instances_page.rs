@@ -2,6 +2,7 @@
 //! dialog that makes one (empty, or a copy of the selected one) or changes its name, group and
 //! icon.
 use super::*;
+use crate::a11y::A11yName;
 use gpui::RenderImage;
 use horizon_launcher::instances::{self, Icon, Instance, Kind as InstanceKind};
 use servers_page::Field;
@@ -57,8 +58,16 @@ pub(super) struct InstanceDialog {
     pub(super) java: new_instance::JavaChoice,
     /// The Horizon version it keeps (`Instance::version`); None follows the launcher's.
     pub(super) pin: Option<String>,
+    /// The builds "latest" follows (`Instance::channel`); a new instance starts on Stable.
+    pub(super) channel: instances::Channel,
     /// The loader logo `picture` was made from, when it was one.
     pub(super) logo: Option<&'static str>,
+    /// The sheet was closed with edits not saved: asking whether to drop them.
+    pub(super) discarding: bool,
+    /// Duplicate is copying this instance.
+    pub(super) copying: bool,
+    /// A Java instance's maximum memory as set in the sheet, kept with Save: None until changed.
+    pub(super) memory: Option<u32>,
 }
 
 /// The instances and their icons as images, kept between frames.
@@ -66,6 +75,8 @@ pub(super) struct InstanceDialog {
 pub(super) struct Instances {
     pub(super) list: Vec<Instance>,
     pub(super) dialog: Option<InstanceDialog>,
+    /// A new-instance dialog just closed, drawn on while it eases out ([`Instances::close_dialog`]).
+    pub(super) leaving: Option<InstanceDialog>,
     /// The instance whose Delete is waiting for its confirmation, and why the last one failed.
     confirm_delete: Option<String>,
     delete_error: Option<String>,
@@ -76,6 +87,16 @@ pub(super) struct Instances {
 }
 
 impl Instances {
+    /// Closes the dialog. A new instance's dialog is kept a moment, to ease out as it came in;
+    /// the instance sheet (editing) closes at once.
+    pub(super) fn close_dialog(&mut self) {
+        if let Some(d) = self.dialog.take() {
+            if d.editing.is_none() {
+                self.leaving = Some(d);
+            }
+        }
+    }
+
     pub(super) fn location_busy(&self) -> bool {
         self.dialog.as_ref().is_some_and(|d| d.busy)
     }
@@ -101,29 +122,22 @@ impl Launcher {
         list.iter().find(|i| i.id == id).or(list.first())
     }
 
-    /// The installed version `instance` plays: its own, else the launcher's.
+    /// The installed build this instance plays.
     pub(super) fn version_of(&self, instance: &Instance) -> Option<&String> {
-        match &instance.version {
-            Some(own) => self.installed.iter().find(|t| *t == own),
-            None => self.launcher_version(),
-        }
+        let tag = instance.installed_version(&self.installed, self.settings.selected.as_deref())?;
+        self.installed.iter().find(|installed| **installed == tag)
     }
 
-    /// Keeps the selected instance on `tag`, or lets it follow the launcher's version.
-    pub(super) fn pin_version(&mut self, tag: Option<String>) {
-        let Some(id) = self.selected_instance().map(|i| i.id.clone()) else {
-            return;
-        };
-        match instances::edit(&id, |m| m.version = tag) {
-            Ok(_) => self.reload_instances(),
-            Err(e) => self.client_error = Some(e),
-        }
+    /// Use an installed build for the instance Play starts and refresh its displayed pin.
+    pub(super) fn use_version_for(&mut self, id: &str, tag: &str) -> Result<(), String> {
+        instances::use_version_for(id, tag)?;
+        self.reload_instances();
+        Ok(())
     }
 
     pub(super) fn select_instance(&mut self, instance: &Instance) {
         // A native build's warning names the mods of the instance it was opened for.
-        self.native_confirm = None;
-        self.native_update = None;
+        self.pending_consent = None;
         self.settings.instance =
             (instance.kind != InstanceKind::Default).then(|| instance.id.clone());
         self.save_settings();
@@ -159,8 +173,6 @@ impl Launcher {
                 .items_center()
                 .justify_center()
                 .size(px(size))
-                .border_2()
-                .border_color(t.outline)
         };
         match &instance.icon {
             Some(Icon::Colour(hex)) => {
@@ -199,11 +211,12 @@ impl Launcher {
         let selected = self.selected_instance().map(|i| i.id.clone());
         let on_packs = self.page == Page::Mods && self.mods.on_modpacks();
         let mut out = Vec::new();
-        let mut group = None;
+        let mut group_key: Option<String> = None;
         for i in self.instances.list.clone() {
-            if i.group != group {
-                group = i.group.clone();
-                if let Some(g) = &group {
+            let key = i.group.as_deref().map(str::to_lowercase);
+            if key != group_key {
+                group_key = key;
+                if let Some(g) = &i.group {
                     out.push(heading(g.to_uppercase()).into_any_element());
                 }
             }
@@ -218,6 +231,12 @@ impl Launcher {
                             trf("{version} is not installed", &[("version", own)])
                         }
                         (None, None, None) => tr("No version installed").into(),
+                        (None, Some(tag), _)
+                            if horizon_launcher::developer_install::uses_developer(tag) =>
+                        {
+                            horizon_launcher::developer_install::instance_status(tag, prepared)
+                                .unwrap_or_default()
+                        }
                         (None, Some(_), _) if !prepared => tr("Needs preparing").into(),
                         (None, Some(tag), _) if self.native_build_of(tag).is_some() => {
                             let build = self.native_build_of(tag).unwrap_or_default();
@@ -270,7 +289,25 @@ impl Launcher {
     }
 
     /// Opens the dialog for a new instance, or for changing `editing`.
+    /// The instance sheet for `instance`, open on `tab`. It picks the instance, since Launch and
+    /// Storage act on the one picked.
+    pub(super) fn open_instance_sheet(&mut self, instance: Instance, tab: glass_sheet::SheetTab) {
+        if matches!(instance.kind, InstanceKind::Default | InstanceKind::Own) {
+            self.select_instance(&instance);
+        }
+        self.sheet_tab = tab;
+        self.open_instance_dialog(Some(instance));
+    }
+
     pub(super) fn open_instance_dialog(&mut self, editing: Option<Instance>) {
+        self.version_menu = false;
+        self.minecraft_menu = false;
+        // Each instance's sheet opens at its top.
+        self.sheet_scroll = Scrollbar::default();
+        // The hook fields start again from the saved instance, not from what was left typed, and
+        // so does the memory box.
+        self.launch = None;
+        self.memory_slider.forget_typing();
         let editing_one = editing.is_some();
         let (name, group) = editing
             .as_ref()
@@ -278,6 +315,17 @@ impl Launcher {
             .unwrap_or_default();
         self.servers.text(Field::InstanceName).set(name);
         self.servers.text(Field::InstanceGroup).set(group);
+        let game = editing
+            .as_ref()
+            .and_then(|i| i.java.clone())
+            .unwrap_or_default();
+        let (width, height) = game
+            .window
+            .map(|(w, h)| (w.to_string(), h.to_string()))
+            .unwrap_or_default();
+        self.servers.text(Field::JavaArgs).set(game.jvm_args);
+        self.servers.text(Field::WindowWidth).set(width);
+        self.servers.text(Field::WindowHeight).set(height);
         self.servers.focus_soon = Some(Field::InstanceName);
         // What it plays now: Edit can switch it (`instances::switch`).
         let java = match editing.as_ref().and_then(|i| i.java.as_ref()) {
@@ -298,7 +346,13 @@ impl Launcher {
         self.instances.dialog = Some(InstanceDialog {
             icon: editing.as_ref().and_then(|i| i.icon.clone()),
             pin: editing.as_ref().and_then(|i| i.version.clone()),
+            channel: editing
+                .as_ref()
+                .map_or(instances::Channel::Stable, |i| i.channel),
             logo: None,
+            discarding: false,
+            copying: false,
+            memory: None,
             picture: None,
             editing: editing.map(|i| i.id),
             copy: false,
@@ -313,39 +367,102 @@ impl Launcher {
         }
     }
 
-    /// Opens the dialog for a copy of the selected instance, named after it.
+    /// Opens the dialog for a copy of the selected instance, named after it and
+    /// starting on the build it plays: saving would otherwise hand the fresh
+    /// dialog's empty pin and Stable to `create_with_installation`, which
+    /// overwrites the copied values, and the copy would open the worlds it just
+    /// copied in another build. Both stay editable in the dialog.
     pub(super) fn start_copy(&mut self) {
-        let Some(name) = self.selected_instance().map(|i| i.name.clone()) else {
+        let Some(source) = self.selected_instance().cloned() else {
             return;
         };
         self.open_instance_dialog(None);
         self.servers
             .text(Field::InstanceName)
-            .set(format!("{name} copy"));
+            .set(format!("{} copy", source.name));
         if let Some(d) = &mut self.instances.dialog {
             d.copy = true;
+            d.pin = source.version.clone();
+            d.channel = source.channel;
         }
     }
 
-    /// Escape closes the dialog. Whether it did.
-    pub(super) fn instance_escape(&mut self) -> bool {
-        if self.instances.dialog.as_ref().is_some_and(|d| !d.busy) {
-            self.instances.dialog = None;
-            return true;
+    /// Closes the dialog; a sheet holding edits not saved asks first. A dialog that is saving
+    /// stays.
+    pub(super) fn close_instance_dialog(&mut self) {
+        let changed = self.sheet_changed();
+        if let Some(d) = self.instances.dialog.as_mut().filter(|d| !d.busy) {
+            if changed {
+                d.discarding = true;
+            } else {
+                self.instances.close_dialog();
+            }
         }
-        false
+    }
+
+    /// Escape closes the dialog, or answers the question about the edits with "Keep editing".
+    /// Whether it did anything.
+    pub(super) fn instance_escape(&mut self) -> bool {
+        match self.instances.dialog.as_mut() {
+            Some(d) if d.busy => false,
+            Some(d) if d.discarding => {
+                d.discarding = false;
+                true
+            }
+            Some(_) => {
+                self.close_instance_dialog();
+                true
+            }
+            None => false,
+        }
     }
 
     /// Creates or changes the instance as the dialog says. A copy can be gigabytes of worlds, so
     /// the work runs in the background.
     pub(super) fn save_instance(&mut self, cx: &mut Context<Self>) {
+        let edited_id = self
+            .instances
+            .dialog
+            .as_ref()
+            .filter(|d| !d.busy)
+            .and_then(|d| d.editing.clone());
+        if edited_id.is_some() {
+            // Nothing to save, as the footer's Save says.
+            if !self.sheet_changed() {
+                return;
+            }
+        }
+        let launch = match edited_id
+            .as_deref()
+            .and_then(|id| self.parsed_launch(id))
+            .transpose()
+        {
+            Ok(launch) => launch,
+            Err(e) => {
+                if let Some(d) = &mut self.instances.dialog {
+                    d.error = Some(e);
+                }
+                return;
+            }
+        };
         let selected = self.selected_instance().map(|i| i.id.clone());
         let name = self.servers.value(Field::InstanceName).trim().to_string();
         let group = Some(self.servers.value(Field::InstanceGroup).to_string());
-        // A Horizon version picked but not installed downloads once the instance is saved.
-        let download = self
-            .draft_horizon()
-            .and_then(|tag| self.release_to_install(&tag));
+        // A Java instance's arguments and window (the sheet's Launch): both sizes or neither.
+        let jvm_args = self.servers.value(Field::JavaArgs).trim().to_string();
+        let window = match validate_window(
+            self.servers.value(Field::WindowWidth),
+            self.servers.value(Field::WindowHeight),
+        ) {
+            Ok(window) => window,
+            Err(()) => {
+                if let Some(d) = &mut self.instances.dialog {
+                    d.error = Some(tr("Window size: enter both width and height as positive whole numbers, or leave both empty.").into());
+                }
+                return;
+            }
+        };
+        let download = self.draft_download();
         // An edited instance switched to another game (`instances::switch`).
         let switch_to = self
             .instances
@@ -358,11 +475,21 @@ impl Launcher {
                 self.draft_plays(i)
                     .filter(|to| *to != instances::Plays::of(i))
             });
+        // Maximum memory as the box holds it, typed or not; text that isn't a size stops Save.
+        let Ok(memory) = self.sheet_memory() else {
+            if let Some(d) = &mut self.instances.dialog {
+                d.error = Some(
+                    tr("Maximum memory: enter a whole number of MB, or leave it empty for the default.")
+                        .into(),
+                );
+            }
+            return;
+        };
         let Some(d) = self.instances.dialog.as_mut().filter(|d| !d.busy) else {
             return;
         };
         let icon = d.icon.clone();
-        let pin = d.pin.clone();
+        let (pin, channel) = (d.pin.clone(), d.channel);
         let picture = d
             .picture
             .as_ref()
@@ -370,6 +497,8 @@ impl Launcher {
         let editing = d.editing.clone();
         let edited = editing.is_some();
         let copy = selected.filter(|_| d.copy);
+        // The picture choice this save keeps: once kept, it is no longer an unsaved edit.
+        let sent_picture = picture.clone();
         // The Horizon version is Horizon's instances' alone: a Java one plays its own game.
         let plays_horizon = d.java.kind == new_instance::NewKind::Horizon;
         // A new Java instance: what it plays, and its name when none is typed.
@@ -384,7 +513,8 @@ impl Launcher {
         let Some(d) = self.instances.dialog.as_mut() else {
             return;
         };
-        let download = download.filter(|_| plays_horizon);
+        let download =
+            download.filter(|release| plays_horizon && !self.removing.contains(&release.tag));
         let (java, name) = match (java, minecraft) {
             (Some(_), Some(None)) => {
                 d.error = Some(tr("Mojang's version list isn't here yet.").into());
@@ -402,33 +532,54 @@ impl Launcher {
         };
         d.busy = true;
         d.error = None;
+        let downloading = download.as_ref().map(|release| release.tag.clone());
         let task = cx.background_executor().spawn(async move {
+            let switch_to = switch_to.map(new_instance::with_loader).transpose()?;
             let id = match (editing, java) {
-                (Some(id), _) => {
-                    if let Some(to) = switch_to {
-                        instances::switch(&id, new_instance::with_loader(to)?)?;
-                    }
-                    id
-                }
+                (Some(id), _) => id,
                 (None, Some((j, mc))) => new_instance::create_java(&j, &name, &mc)?.id,
-                (None, None) => instances::create(&name, copy.as_deref())?.id,
-            };
-            let instance = instances::edit(&id, |m| {
-                m.name = Some(name);
-                m.group = group;
-                m.icon = icon;
-                if plays_horizon {
-                    m.version = pin;
+                (None, None) => {
+                    instances::create_with_installation(
+                        &name,
+                        copy.as_deref(),
+                        pin.clone(),
+                        channel,
+                        downloading.as_deref(),
+                    )?
+                    .id
                 }
-            })?;
+            };
+            // Finish fallible picture work before committing the edited metadata and commands.
             if let Some(png) = picture {
+                let instance = instances::find(&id)?;
                 instances::set_picture(
                     &instance.home,
                     png.as_deref(),
                     &horizon_launcher::desktop_seams::to_trash,
                 )?;
             }
-            Ok(instance)
+            instances::edit_installation(&id, downloading.as_deref(), |m| {
+                if let Some(game) = switch_to {
+                    game.apply_to(m);
+                }
+                m.name = Some(name);
+                m.group = group;
+                m.icon = icon;
+                if let Some(launch) = launch {
+                    m.launch = launch;
+                }
+                if let Some(game) = m.java.as_mut().filter(|_| edited) {
+                    game.jvm_args = jvm_args;
+                    game.window = window;
+                    if let Some(memory) = memory {
+                        game.memory_mb = Some(memory);
+                    }
+                }
+                if plays_horizon {
+                    m.version = pin;
+                    m.channel = Some(channel);
+                }
+            })
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -441,9 +592,20 @@ impl Launcher {
                         } else {
                             trf("Created {name}", &name)
                         });
-                        this.instances.dialog = None;
                         this.select_instance(&instance);
                         this.reload_instances();
+                        if let Some(d) = &mut this.instances.dialog {
+                            let now = d.picture.as_ref().map(|p| p.as_ref().map(|c| &c.png));
+                            if now == sent_picture.as_ref().map(Option::as_ref) {
+                                d.picture = None;
+                            }
+                        }
+                        // Edits typed while it saved are still open: the sheet stays for them.
+                        let typed_meanwhile = edited && this.sheet_changed();
+                        match (typed_meanwhile, &mut this.instances.dialog) {
+                            (true, Some(d)) => d.busy = false,
+                            _ => this.instances.close_dialog(),
+                        }
                         // Play shows the download's progress; Versions shows it too.
                         if let Some(release) = download {
                             this.install_for_instance(release);
@@ -453,6 +615,7 @@ impl Launcher {
                         }
                     }
                     Err(e) => {
+                        this.refresh_installed();
                         if let Some(d) = &mut this.instances.dialog {
                             d.busy = false;
                             d.error = Some(e);
@@ -470,6 +633,8 @@ impl Launcher {
         if t.glass {
             return self.glass_instance_dialog(cx);
         }
+        // The blocky look's dialog closes at once.
+        self.instances.leaving = None;
         let d = self.instances.dialog.as_ref()?;
         let editing_id = d.editing.clone();
         let chosen = d
@@ -570,10 +735,9 @@ impl Launcher {
                 .items_center()
                 .justify_center()
                 .size(px(40.))
-                .border_2()
-                .border_color(if chosen { t.accent } else { t.rule })
+                .rounded(px(theme::RADIUS))
+                .when(chosen, |d| d.bg(t.accent.opacity(0.18)))
                 .cursor_pointer()
-                .hover(move |s| s.border_color(t.outline))
         };
         let instance =
             editing_id.and_then(|id| self.instances.list.iter().find(|i| i.id == id).cloned());
@@ -621,7 +785,9 @@ impl Launcher {
             let chosen = !pictured && icon == Some(Icon::Texture(name.into()));
             tiles.push(
                 tile(format!("instance-icon-{name}"), chosen)
-                    .bg(t.well)
+                    // The well under the picture, unless it is the chosen one: the tile's tint
+                    // marks it.
+                    .when(!chosen, |d| d.bg(t.well))
                     .child(gpui::img(image).size(px(28.)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if let Some(d) = &mut this.instances.dialog {
@@ -650,6 +816,7 @@ impl Launcher {
             );
         }
         let choose = shell::action("instance-picture", shell::Action::Quiet, &t)
+            .a11y_name(tr("Choose image…"))
             .child(shell::label(tr("Choose image…").to_string()))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.choose_instance_picture(cx);
@@ -681,6 +848,7 @@ impl Launcher {
             body = body.child(text(theme::CAPTION).text_color(t.danger).child(e));
         }
         let cancel = shell::action("instance-cancel", shell::Action::Quiet, &t)
+            .a11y_name(tr("Cancel"))
             .child(shell::label(tr("Cancel").to_string()));
         let label = match (editing, busy, copy) {
             (_, true, true) if !java => "Copying…",
@@ -690,14 +858,16 @@ impl Launcher {
         let save = shell::action("instance-save", shell::Action::Main, &t)
             .h(px(theme::CONTROL + 6.))
             .text_size(px(theme::night::UI.px))
+            .a11y_name(tr(label))
             .child(shell::label(tr(label).to_string()));
         // A modpack becomes an instance by being imported, on the Mods page.
         let import = (!editing && !busy).then(|| {
             shell::action("instance-import", shell::Action::Quiet, &t)
+                .a11y_name(tr("Import a modpack…"))
                 .child(shell::label(tr("Import a modpack…").to_string()))
                 .mr_auto()
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.instances.dialog = None;
+                    this.instances.close_dialog();
                     this.show_modpack(None);
                     cx.notify();
                 }))
@@ -709,15 +879,13 @@ impl Launcher {
             .gap(px(8.))
             .px(px(28.))
             .py(px(16.))
-            .border_t_1()
-            .border_color(plate::alpha(n.stroke, n.rule_alpha))
             .items_center()
             .children(import);
         let foot = if busy {
             foot.child(disabled(cancel)).child(disabled(save))
         } else {
             foot.child(cancel.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.instances.dialog = None;
+                this.instances.close_dialog();
                 cx.notify();
             })))
             .child(save.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -730,7 +898,6 @@ impl Launcher {
             theme::night::PIXEL_CORNER,
             2,
             Some(plate::alpha(n.card, 0.98)),
-            Some((plate::alpha(n.stroke, 2. * n.stroke_alpha), 1.)),
         )
         .flex()
         .flex_col()
@@ -863,7 +1030,11 @@ impl Launcher {
 
 impl Launcher {
     /// Delete…, for every instance but Horizon's own (the game's home); not while a game runs.
-    fn delete_button(&self, instance: &Instance, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    pub(super) fn delete_button(
+        &self,
+        instance: &Instance,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
         if instance.kind == InstanceKind::Default {
             return None;
         }
@@ -883,7 +1054,11 @@ impl Launcher {
     }
 
     /// "Move it to the Trash?" under the actions, once Delete… is pressed.
-    fn delete_confirmation(&self, instance: &Instance, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn delete_confirmation(
+        &self,
+        instance: &Instance,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
         if self.instances.confirm_delete.as_ref() != Some(&instance.id) {
             return None;
         }
@@ -935,7 +1110,7 @@ impl Launcher {
             .find(|i| i.id == id)
             .map(|i| i.name.clone());
         match instances::delete_with_selection(id) {
-            Ok((_, saved)) => {
+            Ok((_, store_saved, _selection_saved)) => {
                 if let Some(name) = name {
                     crate::glass_toast::say(trf("Deleted {name}", &[("name", &name)]));
                 }
@@ -945,7 +1120,13 @@ impl Launcher {
                 if self.settings.instance.as_deref() == Some(id) {
                     self.settings.instance = None;
                     self.save_settings();
-                } else if let Err(error) = saved {
+                    // save_settings just reported its own outcome; a failed
+                    // store save is separate news (the selection save's
+                    // outcome is covered by that save).
+                    if let Err(error) = store_saved {
+                        self.settings_save_error = Some(error);
+                    }
+                } else if let Err(error) = store_saved {
                     self.settings_save_error = Some(error);
                 }
                 self.reload_instances();
@@ -984,4 +1165,40 @@ pub(super) fn initial(name: &str) -> String {
         .unwrap_or('?')
         .to_uppercase()
         .to_string()
+}
+
+/// Validate the two fields together, without treating an invalid edit as an empty size.
+fn validate_window(width: &str, height: &str) -> Result<Option<(u32, u32)>, ()> {
+    let (width, height) = (width.trim(), height.trim());
+    if width.is_empty() && height.is_empty() {
+        return Ok(None);
+    }
+    let width = width.parse::<u32>().map_err(|_| ())?;
+    let height = height.parse::<u32>().map_err(|_| ())?;
+    if width == 0 || height == 0 {
+        return Err(());
+    }
+    Ok(Some((width, height)))
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::validate_window;
+
+    #[test]
+    fn window_size_requires_two_positive_dimensions_or_two_empty_fields() {
+        assert_eq!(validate_window("", " "), Ok(None));
+        assert_eq!(validate_window(" 1280", "720 "), Ok(Some((1280, 720))));
+        for (width, height) in [
+            ("", "720"),
+            ("1280", ""),
+            ("0", "720"),
+            ("1280", "0"),
+            ("wide", "720"),
+            ("1280", "1.5"),
+            ("4294967296", "720"),
+        ] {
+            assert_eq!(validate_window(width, height), Err(()));
+        }
+    }
 }

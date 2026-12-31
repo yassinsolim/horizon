@@ -872,7 +872,7 @@ def corpus():
             yield f"ginfo {node}"
         for mode, roots in [(0,list(range(20,38))),(1,list(range(20,47)))]:
             for root in roots:
-                if root == 44 and power_values[scenario % len(power_values)] in ["7fc00000","7fa00001"]:
+                if root in (42, 43, 44, 45) and power_values[scenario % len(power_values)] in ["7fc00000","7fa00001"]:
                     yield f"gtry {mode} {root}"
                     continue
                 yield f"gcompile {mode} {root}"
@@ -1069,9 +1069,9 @@ def main():
     run = test_rust_parity.run
     run(["javac", "--release", str(lock["minecraft"]["java_major"]), "-proc:none",
          "-cp", os.pathsep.join([str(jars["server"]), dependency_path]), "-d", str(classes), str(source)])
-    run(["cargo", "build", "--release", "--bin", "horizon-density-parity"])
+    run(["cargo", "build", "--profile", "fast", "--bin", "horizon-density-parity"])
     metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=lab.ROOT, text=True))
-    binary = Path(metadata["target_directory"]) / "release" / ("horizon-density-parity.exe" if os.name == "nt" else "horizon-density-parity")
+    binary = Path(metadata["target_directory"]) / "fast" / ("horizon-density-parity.exe" if os.name == "nt" else "horizon-density-parity")
     candidate = build / "rust.txt"
     with inputs.open("rb") as stdin, candidate.open("wb") as stdout:
         run([str(binary)], stdin=stdin, stdout=stdout)

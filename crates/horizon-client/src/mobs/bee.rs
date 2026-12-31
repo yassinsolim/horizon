@@ -31,8 +31,19 @@ pub struct Bee {
     pub flags: u8,
     /// `DATA_ANGER_END_TIME`, -1 when calm.
     pub anger_end: i64,
+    /// A legacy `AngerTime` read from a save: ticks of anger left, not yet
+    /// turned into the absolute `anger_end`
+    /// (`NeutralMob.setTimeToRemainAngry` adds it to the level's game time).
+    /// `from_nbt` has no clock, so `finish_load` (and the first tick)
+    /// settles it once a game time is known.
+    pub anger_time: Option<i64>,
     /// `persistentAngerTarget`.
     pub angry_at: Option<Who>,
+    /// The `angry_at` UUID read from a save naming a mob the level has not
+    /// resolved yet (`EntityReference`): `angry_at` is `Who::Mob(0)` while
+    /// this is set, and the UUID is what a save writes back until the mob
+    /// enters the level.
+    pub angry_at_ref: Option<[i32; 4]>,
     pub roll: f32,
     pub roll_o: f32,
     pub time_since_sting: i32,
@@ -63,6 +74,7 @@ struct StungUndo {
     flags: u8,
     anger_end: i64,
     angry_at: Option<Who>,
+    angry_at_ref: Option<[i32; 4]>,
     last_hurt_by: Option<Who>,
     last_hurt_by_ref: Option<[i32; 4]>,
     last_hurt_by_time: i32,
@@ -73,7 +85,9 @@ impl Default for Bee {
         Self {
             flags: 0,
             anger_end: -1,
+            anger_time: None,
             angry_at: None,
+            angry_at_ref: None,
             roll: 0.0,
             roll_o: 0.0,
             time_since_sting: 0,
@@ -99,6 +113,17 @@ fn st(m: &mut Mob) -> &mut Bee {
 }
 pub fn get(m: &Mob) -> Option<&Bee> {
     m.extra.bee.as_deref()
+}
+/// The `angry_at` UUID a loaded bee has not resolved to a mob yet, if any.
+pub fn angry_at_ref(m: &Mob) -> Option<[i32; 4]> {
+    get(m).and_then(|b| b.angry_at_ref)
+}
+/// `NeutralMob.readPersistentAngerSaveData`'s resolution for a bee: the
+/// saved UUID names `who` in the level now.
+pub fn set_angry_at_resolved(m: &mut Mob, who: Who) {
+    let b = st(m);
+    b.angry_at = Some(who);
+    b.angry_at_ref = None;
 }
 fn flag(m: &Mob, f: u8) -> bool {
     get(m).is_some_and(|b| b.flags & f != 0)
@@ -129,6 +154,7 @@ pub fn set_synced(m: &mut Mob, flags: Option<u8>, anger_end: Option<i64>) {
     }
     if let Some(anger_end) = anger_end {
         b.anger_end = anger_end;
+        b.anger_time = None;
     }
 }
 /// `Bee.setHasNectar`: nectar resets the time without it.
@@ -145,7 +171,7 @@ pub fn pollinating(m: &Mob) -> bool {
     m.species() == Species::Bee && get(m).is_some_and(|b| b.pollinating)
 }
 /// `BeeLookControl.resetXRotOnTick`: the pitch stays put while pollinating.
-fn set_pollinating(m: &mut Mob, value: bool) {
+pub(super) fn set_pollinating(m: &mut Mob, value: bool) {
     st(m).pollinating = value;
     m.ai.look.kind = if value {
         LookKind::Fixed
@@ -218,13 +244,23 @@ pub fn angry(m: &Mob, w: &MobWorld) -> bool {
 }
 /// `NeutralMob.stopBeingAngry`.
 pub fn stop_being_angry(m: &mut Mob) {
+    stop_being_angry_with_world(m, None);
+}
+
+fn stop_being_angry_with_world(m: &mut Mob, world: Option<&MobWorld>) {
     m.ai.last_hurt_by = None;
     m.ai.last_hurt_by_ref = None;
     m.ai.last_hurt_by_time = m.age as i32;
-    m.ai.target = None;
+    if let Some(world) = world {
+        m.set_ai_target(world, None);
+    } else {
+        m.ai.target = None;
+    }
     let b = st(m);
     b.angry_at = None;
+    b.angry_at_ref = None;
     b.anger_end = -1;
+    b.anger_time = None;
 }
 /// `NeutralMob.playerDied`: the anger at the player who died ends.
 pub fn forgive_dead_player(m: &mut Mob) {
@@ -235,14 +271,15 @@ pub fn forgive_dead_player(m: &mut Mob) {
 /// `Bee.startPersistentAngerTimer`: 20 to 39 seconds.
 fn start_anger_timer(m: &mut Mob, w: &MobWorld) {
     let ticks = next_int(m, 400, 780);
-    st(m).anger_end = w.game_time + i64::from(ticks);
+    let b = st(m);
+    b.anger_end = w.game_time + i64::from(ticks);
+    b.anger_time = None;
 }
 /// `NeutralMob.isValidPlayerTarget`: not creative or spectator, and not on
 /// Peaceful.
 fn valid_player_target(w: &MobWorld) -> bool {
     w.difficulty.id != 0
-        && w.player
-            .as_ref()
+        && w.selected_player()
             .is_some_and(|p| !p.creative && !p.spectator)
 }
 /// `NeutralMob.updatePersistentAnger(level, false)`.
@@ -257,20 +294,22 @@ fn update_persistent_anger(m: &mut Mob, w: &MobWorld) {
         && dead_mob(p)
         && angry_at == Some(p)
     {
-        stop_being_angry(m);
+        stop_being_angry_with_world(m, Some(w));
         return;
     }
     if let Some(target) = m.ai.target
         && angry_at != Some(target)
     {
-        st(m).angry_at = Some(target);
+        let b = st(m);
+        b.angry_at = Some(target);
+        b.angry_at_ref = None;
         start_anger_timer(m, w);
     }
     if angry_at.is_some() && !angry(m, w) {
-        stop_being_angry(m);
+        stop_being_angry_with_world(m, Some(w));
     }
     if angry_at == Some(Who::Player) && !valid_player_target(w) {
-        stop_being_angry(m);
+        stop_being_angry_with_world(m, Some(w));
     }
 }
 /// `beeCanTarget`: angry and still armed.
@@ -301,6 +340,8 @@ pub fn tick(m: &mut Mob, level_random: &mut LevelRandom) {
 }
 /// `Bee.aiStep` after `super.aiStep()`.
 pub fn ai_step(m: &mut Mob, w: &MobWorld) {
+    // A legacy `AngerTime` no load path settled yet anchors at this tick.
+    finish_load(m, w.game_time);
     let b = st(m);
     for c in [
         &mut b.stay_out_of_hive,
@@ -323,29 +364,41 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld) {
 /// `Bee.customServerAiStep`: drowning, the sting's slow death, the time
 /// without nectar and the anger.
 pub fn server_ai_step(m: &mut Mob, cx: &mut Cx) {
+    finish_load(m, cx.w.game_time);
+    let delta = super::dab::ai_step_ticks(m);
     let stung = has_stung(m);
     let in_water = m.fluids.in_water;
     let b = st(m);
-    b.under_water = if in_water { b.under_water + 1 } else { 0 };
+    b.under_water = if in_water {
+        b.under_water.saturating_add(delta)
+    } else {
+        0
+    };
     if b.under_water > 20 {
-        m.damage(1.0, Damage::of(DamageKind::Drown));
+        m.damage(cx.level, 1.0, Damage::of(DamageKind::Drown));
     }
     if stung {
-        let b = st(m);
-        b.time_since_sting += 1;
-        let t = b.time_since_sting;
-        if t % 5 == 0
-            && m.random
-                .next_int_bound((1200 - t).clamp(1, 1200))
+        let prev = st(m).time_since_sting;
+        let t = prev.saturating_add(delta);
+        st(m).time_since_sting = t;
+        for step in prev.div_euclid(5)..t.div_euclid(5) {
+            let check_t = (step + 1) * 5;
+            if m.random
+                .next_int_bound((1200 - check_t).clamp(1, 1200))
                 .unwrap_or(1)
                 == 0
-        {
-            let health = m.health;
-            m.damage(health, Damage::of(DamageKind::Generic));
+            {
+                let health = m.health;
+                m.damage(cx.level, health, Damage::of(DamageKind::Generic));
+                break;
+            }
         }
     }
     if !has_nectar(m) {
-        st(m).ticks_without_nectar += 1;
+        // Vanilla `int` increments wrap; a save can load `i32::MAX` here
+        // (`TicksSincePollination` now reads any numeric tag).
+        let ticks = &mut st(m).ticks_without_nectar;
+        *ticks = ticks.wrapping_add(delta);
     }
     update_persistent_anger(m, cx.w);
 }
@@ -372,13 +425,15 @@ pub fn sting(m: &mut Mob, who: Who, cx: &mut Cx) {
         attacker: Some(Who::Mob(m.id)),
         from: Some(from),
         attacker_species: Some(Species::Bee),
+        direct: true,
+        direct_on_fire: false,
     };
-    cx.events.push(MobEvent::Sting {
+    cx.events.push(cx.w.route_player_event(MobEvent::Sting {
         target: who,
         amount,
         poison_ticks: seconds * 20,
         source,
-    });
+    }));
     // `setHasStung(true)` and `stopBeingAngry`, which vanilla runs inside the
     // bee's tick: `Bee.tick`'s roll and the goals after the sting read them
     // before the game can hear whether the victim took the hit.
@@ -386,13 +441,14 @@ pub fn sting(m: &mut Mob, who: Who, cx: &mut Cx) {
         flags: get(m).map_or(0, |b| b.flags),
         anger_end: get(m).map_or(-1, |b| b.anger_end),
         angry_at: get(m).and_then(|b| b.angry_at),
+        angry_at_ref: get(m).and_then(|b| b.angry_at_ref),
         last_hurt_by: m.ai.last_hurt_by,
         last_hurt_by_ref: m.ai.last_hurt_by_ref,
         last_hurt_by_time: m.ai.last_hurt_by_time,
         target: m.ai.target,
     };
     set_has_stung(m, true);
-    stop_being_angry(m);
+    stop_being_angry_with_world(m, Some(cx.w));
     st(m).undo = Some(undo);
 }
 /// `Bee.doHurtTarget`'s sting landed: the stinger and the calm-down stay.
@@ -416,6 +472,7 @@ pub fn sting_refused(m: &mut Mob) {
     b.flags = undo.flags;
     b.anger_end = undo.anger_end;
     b.angry_at = undo.angry_at;
+    b.angry_at_ref = undo.angry_at_ref;
 }
 
 // --- places -------------------------------------------------------------------
@@ -463,9 +520,19 @@ fn hive_near_fire(m: &Mob, w: &MobWorld) -> bool {
 }
 /// `EnvironmentAttributes.BEES_STAY_IN_HIVE`: the overworld's night, or rain.
 pub fn bees_stay_in_hive(w: &MobWorld) -> bool {
-    let night = w.dimension_type.has_timeline("minecraft:day")
-        && (12542..23460).contains(&w.day_time.rem_euclid(24000));
-    night || w.raining
+    bees_stay_in(w.dimension_type, w.day_time, w.raining)
+}
+/// [`bees_stay_in_hive`] from the three things it reads, for a hive's tick,
+/// which has no [`MobWorld`] to build: the level's dimension type, its day
+/// time and whether it rains there (a level with weather, rain level over 0.2).
+pub fn bees_stay_in(
+    dimension_type: &horizon_world::dimension_type::DimensionFacts,
+    day_time: i64,
+    raining: bool,
+) -> bool {
+    let night = dimension_type.has_timeline("minecraft:day")
+        && (12542..23460).contains(&day_time.rem_euclid(24000));
+    night || raining
 }
 fn tired_of_looking_for_nectar(m: &Mob) -> bool {
     get(m).is_some_and(|b| b.ticks_without_nectar > 3600)
@@ -943,23 +1010,31 @@ impl Goal for LocateHive {
 /// `findNearbyHivesWithSpace`: the bee homes (`PoiTypeTags.BEE_HOME`)
 /// within 20 blocks whose hive has room, nearest first.
 fn hives_with_space(m: &Mob, w: &MobWorld) -> Vec<[i32; 3]> {
+    const RADIUS: i32 = 20;
     let here = block_pos(m);
     let dist = |p: &[i32; 3]| {
         let d = |i: usize| i64::from(p[i] - here[i]);
         d(0) * d(0) + d(1) * d(1) + d(2) * d(2)
     };
-    let mut hives: Vec<[i32; 3]> = w
-        .world
-        .block_entities
-        .iter()
-        .filter_map(|(&(x, y, z), e)| match e {
-            crate::containers::BlockEntity::Beehive(h) if !h.full() => Some([x, y, z]),
-            _ => None,
-        })
-        .filter(|p| {
-            dist(p) <= 20 * 20 && w.has_tag("minecraft:beehives", w.block_name(p[0], p[1], p[2]))
-        })
-        .collect();
+    let entities = &w.world.block_entities;
+    let mut hives = Vec::new();
+    // The chunks holding a block within the radius, not every loaded block entity.
+    for cz in (here[2] - RADIUS) >> 4..=(here[2] + RADIUS) >> 4 {
+        for cx in (here[0] - RADIUS) >> 4..=(here[0] + RADIUS) >> 4 {
+            for &(x, y, z) in entities.in_chunk((cx, cz)) {
+                let p = [x, y, z];
+                if dist(&p) <= i64::from(RADIUS * RADIUS)
+                    && matches!(
+                        entities.get(&(x, y, z)),
+                        Some(crate::containers::BlockEntity::Beehive(h)) if !h.full()
+                    )
+                    && w.has_tag("minecraft:beehives", w.block_name(x, y, z))
+                {
+                    hives.push(p);
+                }
+            }
+        }
+    }
     hives.sort_by_key(|p| (dist(p), *p));
     hives
 }
@@ -1252,14 +1327,13 @@ impl Goal for Wander {
 pub fn stable_destination(w: &MobWorld, p: [i32; 3]) -> bool {
     !w.facts.is_air(w.world.block(p[0], p[1] - 1, p[2]))
 }
-/// `Bee.addAdditionalSaveData` (and NeutralMob's `anger_end_time` and
-/// `angry_at`).
+/// `Bee.addAdditionalSaveData` (and NeutralMob's `anger_end_time`).
 pub fn to_nbt(
     m: &Mob,
-    map: &mut horizon_world::nbt::Compound,
+    map: &mut horizon_core::nbt::Compound,
     uuid_of: &mut impl FnMut(u32) -> Option<[i32; 4]>,
 ) {
-    use horizon_world::nbt::Tag;
+    use horizon_core::nbt::Tag;
     let b = get(m).cloned().unwrap_or_default();
     for (key, pos) in [("hive_pos", b.hive), ("flower_pos", b.flower)] {
         match pos {
@@ -1281,8 +1355,12 @@ pub fn to_nbt(
     map.insert("CropsGrownSincePollination".into(), Tag::Int(b.crops_grown));
     map.insert("anger_end_time".into(), Tag::Long(b.anger_end));
     // `NeutralMob.addPersistentAngerSaveData`: `storeNullable`, nothing when
-    // the bee has no target. A mob target read from the save but not in the
-    // level (`Who::Mob(0)`) keeps the loaded UUID.
+    // the bee has no target. A mob target read from the save but not yet
+    // resolved in the level keeps the loaded UUID.
+    if let Some(uuid) = b.angry_at_ref {
+        map.insert("angry_at".into(), Tag::IntArray(uuid.to_vec()));
+        return;
+    }
     match b.angry_at {
         Some(Who::Mob(0)) => {}
         target => match target.and_then(|who| crate::entity_nbt::who_uuid(who, uuid_of)) {
@@ -1295,27 +1373,60 @@ pub fn to_nbt(
         },
     }
 }
+/// `TagValueInput.getLong`: any numeric tag, by its `longValue`
+/// (`DoubleTag.longValue` floors; `FloatTag.longValue` truncates).
+fn numeric_long(tag: Option<&horizon_core::nbt::Tag>) -> Option<i64> {
+    use horizon_core::nbt::Tag;
+    Some(match tag? {
+        Tag::Byte(v) => i64::from(*v),
+        Tag::Short(v) => i64::from(*v),
+        Tag::Int(v) => i64::from(*v),
+        Tag::Long(v) => *v,
+        Tag::Float(b) => f32::from_bits(*b) as i64,
+        Tag::Double(b) => f64::from_bits(*b).floor() as i64,
+        _ => return None,
+    })
+}
+/// `NeutralMob.setTimeToRemainAngry` for a legacy `AngerTime` read at load:
+/// the remaining ticks become an absolute end at the level's game time.
+pub fn finish_load(m: &mut Mob, game_time: i64) {
+    let b = st(m);
+    if let Some(remaining) = b.anger_time.take() {
+        b.anger_end = game_time.wrapping_add(remaining);
+    }
+}
 /// `Bee.readAdditionalSaveData`.
-pub fn from_nbt(m: &mut Mob, tag: &horizon_world::nbt::Tag) {
-    use horizon_world::nbt::Tag;
-    let int = |k: &str| match tag.get(k) {
-        Some(Tag::Int(v)) => Some(*v),
-        Some(Tag::Byte(v)) => Some(i32::from(*v)),
-        _ => None,
-    };
+pub fn from_nbt(m: &mut Mob, tag: &horizon_core::nbt::Tag) {
+    use horizon_core::nbt::Tag;
+    // `getIntOr`: any numeric tag, by its `intValue` (`Mth.floor` for float
+    // and double, narrowing for long).
+    let int = |k: &str| tag.get(k).and_then(crate::nbt_path::int_value);
     let pos = |k: &str| match tag.get(k) {
         Some(Tag::IntArray(p)) if p.len() == 3 => Some([p[0], p[1], p[2]]),
         _ => None,
     };
-    set_has_nectar(m, int("HasNectar").unwrap_or(0) != 0);
-    set_has_stung(m, int("HasStung").unwrap_or(0) != 0);
-    let anger_end = match tag.get("anger_end_time") {
-        Some(Tag::Long(v)) => *v,
-        _ => -1,
+    set_has_nectar(m, crate::entity_nbt::flag(tag, "HasNectar"));
+    set_has_stung(m, crate::entity_nbt::flag(tag, "HasStung"));
+    // `NeutralMob.readPersistentAngerSaveData`: `anger_end_time` by
+    // `getLong`; absent, the legacy `AngerTime` by `getInt`, turned into an
+    // end time by `setTimeToRemainAngry` (see `finish_load`); both absent,
+    // -1.
+    let (anger_end, anger_time) = match numeric_long(tag.get("anger_end_time")) {
+        Some(end) => (end, None),
+        None => match int("AngerTime") {
+            Some(remaining) => (-1, Some(i64::from(remaining))),
+            None => (-1, None),
+        },
     };
     // `EntityReference.read`: the player's UUID is the player, any other one a
-    // mob the level may not have loaded (`Who::Mob(0)`).
-    let angry_at = match crate::save::uuid_from_tag(tag.get("angry_at")) {
+    // mob the level may not have resolved yet (kept as its UUID beside the
+    // `Who::Mob(0)` sentinel until the level answers for it).
+    let angry_at_uuid = crate::save::uuid_from_tag(tag.get("angry_at"));
+    let angry_at_ref = match angry_at_uuid {
+        Some(uuid) if uuid != crate::entity_nbt::player_uuid() => Some(uuid),
+        _ => None,
+    };
+    let angry_at = match angry_at_uuid {
         Some(uuid) if uuid == crate::entity_nbt::player_uuid() => Some(Who::Player),
         Some(_) => Some(Who::Mob(0)),
         None => None,
@@ -1327,7 +1438,9 @@ pub fn from_nbt(m: &mut Mob, tag: &horizon_world::nbt::Tag) {
     b.hive = pos("hive_pos");
     b.flower = pos("flower_pos");
     b.anger_end = anger_end;
+    b.anger_time = anger_time;
     b.angry_at = angry_at;
+    b.angry_at_ref = angry_at_ref;
 }
 
 #[cfg(test)]
@@ -1347,30 +1460,87 @@ mod tests {
         Mob::new(3, kind, Vec3::ZERO, 0.0)
     }
 
+    /// `BeeLocateHiveGoal.findNearbyHivesWithSpace`: the hives with room
+    /// within 20 blocks, nearest first, whichever chunks they lie in.
+    #[test]
+    #[ignore = "daily"]
+    fn the_hives_with_room_within_twenty_blocks_come_nearest_first() {
+        use crate::beehive::{Beehive, Occupant};
+        use crate::containers::BlockEntity;
+        let mut m = bee();
+        m.position = Vec3::new(0.5, 64.0, 0.5);
+        let mut found = Vec::new();
+        assert!(crate::mobs::world::with_built_test_world(
+            &[],
+            |world, registry| {
+                let nest = registry.default_state("minecraft:bee_nest").unwrap();
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                for cx in -2..3 {
+                    for cz in -2..3 {
+                        world.chunks.insert(
+                            (cx, cz),
+                            std::sync::Arc::new(crate::chunk::Chunk::empty(cx, cz)),
+                        );
+                    }
+                }
+                let full = vec![
+                    Occupant {
+                        entity_data: horizon_core::nbt::Tag::Compound(Default::default()),
+                        ticks_in_hive: 0,
+                        min_ticks_in_hive: 600,
+                    };
+                    3
+                ];
+                for (pos, state, bees) in [
+                    ((-20, 64, 0), nest, Vec::new()),
+                    ((17, 64, 0), nest, Vec::new()),
+                    ((0, 64, 19), nest, Vec::new()),
+                    // Full, out of range, and an entry whose block is no hive.
+                    ((-3, 64, 0), nest, full),
+                    ((21, 64, 0), nest, Vec::new()),
+                    ((2, 64, 0), stone, Vec::new()),
+                ] {
+                    world.set(pos.0, pos.1, pos.2, state).unwrap();
+                    let hive = Beehive { bees, flower: None };
+                    world
+                        .block_entities
+                        .insert(pos, BlockEntity::Beehive(Box::new(hive)));
+                }
+            },
+            |w, _| found = super::hives_with_space(&m, w),
+        ));
+        assert_eq!(found, [[17, 64, 0], [0, 64, 19], [-20, 64, 0]]);
+    }
+
     /// `NeutralMob.updatePersistentAnger`: anger at the player ends on
     /// Peaceful, as for a creative or spectator player (#11377).
     #[test]
+    #[ignore = "daily"]
     fn peaceful_ends_a_bees_anger_at_the_player() {
-        with_test_world(&[], |w, _| {
-            for (difficulty, still_angry) in [(2, true), (0, false)] {
-                let mut w = w.clone();
-                w.player = Some(crate::mobs::world::test_player(Vec3::new(1.0, 0.0, 0.0)));
-                w.difficulty =
-                    crate::mobs::spawning::LocalDifficulty::new(difficulty, 18000, 0, 0.0);
-                let mut m = bee();
-                let b = super::st(&mut m);
-                b.angry_at = Some(Who::Player);
-                b.anger_end = w.game_time + 400;
-                super::update_persistent_anger(&mut m, &w);
-                let angry = super::get(&m).is_some_and(|b| b.angry_at.is_some());
-                assert_eq!(angry, still_angry, "difficulty {difficulty}");
-            }
-        });
+        assert!(
+            with_test_world(&[], |w, _| {
+                for (difficulty, still_angry) in [(2, true), (0, false)] {
+                    let mut w = w.clone();
+                    w.player = Some(crate::mobs::world::test_player(Vec3::new(1.0, 0.0, 0.0)));
+                    w.difficulty =
+                        crate::mobs::spawning::LocalDifficulty::new(difficulty, 18000, 0, 0.0);
+                    let mut m = bee();
+                    let b = super::st(&mut m);
+                    b.angry_at = Some(Who::Player);
+                    b.anger_end = w.game_time + 400;
+                    super::update_persistent_anger(&mut m, &w);
+                    let angry = super::get(&m).is_some_and(|b| b.angry_at.is_some());
+                    assert_eq!(angry, still_angry, "difficulty {difficulty}");
+                }
+            }),
+            "vanilla data is missing"
+        );
     }
 
     /// `BeeGrowCropGoal.tick`: level event 2011 (data 15) comes before the
     /// crop's new state (#11377).
     #[test]
+    #[ignore = "daily"]
     fn a_bee_sparks_a_crop_before_growing_it() {
         use crate::mobs::goals::Goal;
         crate::mobs::world::with_built_test_world(
@@ -1386,7 +1556,7 @@ mod tests {
             |w, _| {
                 let mut m = bee();
                 m.position = Vec3::new(0.5, 64.0, 0.5);
-                let mut random = crate::mobs::world::level_random(1);
+                let mut test_level = crate::health::TestLevel::new(1);
                 let mut events = Vec::new();
                 // The goal grows on a 1-in-reduced(30) roll.
                 for _ in 0..1000 {
@@ -1395,7 +1565,7 @@ mod tests {
                     }
                     let mut cx = Cx {
                         w,
-                        lr: &mut random,
+                        level: &mut test_level.level(),
                         events: &mut events,
                     };
                     super::GrowCrop.tick(&mut m, &mut cx);
@@ -1423,59 +1593,67 @@ mod tests {
 
     /// `Bee.doHurtTarget` on Normal: a mob is poisoned for 10 seconds (200 ticks).
     #[test]
+    #[ignore = "daily"]
     fn a_bee_sting_asks_for_ten_seconds_of_poison_on_normal() {
-        with_test_world(&[], |w, _| {
-            let mut m = bee();
-            let mut events = Vec::new();
-            let mut random = crate::mobs::world::level_random(1);
-            let mut cx = Cx {
-                w,
-                lr: &mut random,
-                events: &mut events,
-            };
-            sting(&mut m, Who::Mob(9), &mut cx);
-            assert!(events.iter().any(|e| matches!(
-                e,
-                MobEvent::Sting {
-                    target: Who::Mob(9),
-                    poison_ticks: 200,
-                    ..
-                }
-            )));
-        });
+        assert!(
+            with_test_world(&[], |w, _| {
+                let mut m = bee();
+                let mut events = Vec::new();
+                let mut test_level = crate::health::TestLevel::new(1);
+                let mut cx = Cx {
+                    w,
+                    level: &mut test_level.level(),
+                    events: &mut events,
+                };
+                sting(&mut m, Who::Mob(9), &mut cx);
+                assert!(events.iter().any(|e| matches!(
+                    e,
+                    MobEvent::Sting {
+                        target: Who::Mob(9),
+                        poison_ticks: 200,
+                        ..
+                    }
+                )));
+            }),
+            "vanilla data is missing"
+        );
     }
 
     /// `NeutralMob.isAngryAtAllPlayers`: with `universal_anger` on and no
     /// persistent anger target left, a bee still angry at the player targets
     /// them; with the rule off it targets no one.
     #[test]
+    #[ignore = "daily"]
     fn universal_anger_lets_an_angry_bee_pick_the_player() {
-        with_test_world(&[], |w, _| {
-            for rule in [false, true] {
-                let mut w = w.clone();
-                w.player = Some(crate::mobs::world::test_player(Vec3::new(1.0, 0.0, 0.0)));
-                w.universal_anger = rule;
-                let mut m = bee();
-                let b = super::st(&mut m);
-                b.angry_at = None;
-                b.anger_end = w.game_time + 400;
-                m.ai.goals.add(1, super::BecomeAngryTarget::new());
-                let mut random = crate::mobs::world::level_random(1);
-                let mut events = Vec::new();
-                let mut cx = Cx {
-                    w: &w,
-                    lr: &mut random,
-                    events: &mut events,
-                };
-                let mut goals = std::mem::take(&mut m.ai.goals);
-                for _ in 0..200 {
-                    goals.tick(&mut m, &mut cx);
+        assert!(
+            with_test_world(&[], |w, _| {
+                for rule in [false, true] {
+                    let mut w = w.clone();
+                    w.player = Some(crate::mobs::world::test_player(Vec3::new(1.0, 0.0, 0.0)));
+                    w.universal_anger = rule;
+                    let mut m = bee();
+                    let b = super::st(&mut m);
+                    b.angry_at = None;
+                    b.anger_end = w.game_time + 400;
+                    m.ai.goals.add(1, super::BecomeAngryTarget::new());
+                    let mut random = crate::health::TestLevel::new(1);
+                    let mut events = Vec::new();
+                    let mut cx = Cx {
+                        w: &w,
+                        level: &mut random.level(),
+                        events: &mut events,
+                    };
+                    let mut goals = std::mem::take(&mut m.ai.goals);
+                    for _ in 0..200 {
+                        goals.tick(&mut m, &mut cx);
+                    }
+                    let targeted = m.ai.target == Some(Who::Player);
+                    m.ai.goals = goals;
+                    assert_eq!(targeted, rule, "universal_anger {rule}");
                 }
-                let targeted = m.ai.target == Some(Who::Player);
-                m.ai.goals = goals;
-                assert_eq!(targeted, rule, "universal_anger {rule}");
-            }
-        });
+            }),
+            "vanilla data is missing"
+        );
     }
 
     /// `NeutralMob.addPersistentAngerSaveData` and
@@ -1488,7 +1666,7 @@ mod tests {
     #[test]
     fn a_bees_anger_target_survives_a_save() {
         use crate::entity_nbt::{mob_from_nbt, mob_to_nbt, player_uuid};
-        use horizon_world::nbt::Tag;
+        use horizon_core::nbt::Tag;
         let mut m = bee();
         {
             let b = super::st(&mut m);
@@ -1511,5 +1689,100 @@ mod tests {
         let calm = bee();
         let saved = mob_to_nbt(&calm, [1, 2, 3, 4], Some(&saved), None, |_| None);
         assert_eq!(saved.get("angry_at"), None, "no target, no key");
+        // Anger at a mob: the loaded UUID is kept beside the sentinel until
+        // the level resolves it, and a save writes it back as it was read.
+        let mut raw = mob_to_nbt(&bee(), [1, 2, 3, 4], None, None, |_| None);
+        if let Tag::Compound(map) = &mut raw {
+            map.insert("angry_at".into(), Tag::IntArray(vec![9, 8, 7, 6]));
+            map.insert("anger_end_time".into(), Tag::Long(500));
+        }
+        let back = mob_from_nbt(&raw, &types, 3, None).unwrap();
+        let b = super::get(&back).unwrap();
+        assert_eq!(b.angry_at, Some(Who::Mob(0)), "unresolved sentinel");
+        assert_eq!(b.angry_at_ref, Some([9, 8, 7, 6]), "the loaded UUID");
+        let again = mob_to_nbt(&back, [1, 2, 3, 4], None, None, |_| None);
+        assert_eq!(
+            again.get("angry_at"),
+            Some(&Tag::IntArray(vec![9, 8, 7, 6])),
+            "written back as read"
+        );
+    }
+
+    /// `Bee.readAdditionalSaveData` and
+    /// `NeutralMob.readPersistentAngerSaveData` read every number through
+    /// `TagValueInput`'s any-numeric getters: a short, long, float or double
+    /// tag converts by `intValue`/`longValue`/`byteValue`, `anger_end_time`
+    /// absent falls back to the legacy `AngerTime` remaining ticks, and
+    /// `setTimeToRemainAngry` anchors that at the level's game time.
+    #[test]
+    fn a_bees_saved_numbers_read_as_any_numeric_tag() {
+        use horizon_core::nbt::Tag;
+        let load = |fields: Vec<(&str, Tag)>| {
+            let mut m = bee();
+            let tag = Tag::compound(fields);
+            super::from_nbt(&mut m, &tag);
+            m
+        };
+        let m = load(vec![
+            ("HasNectar", Tag::Short(1)),
+            ("HasStung", Tag::Long(2)),
+            ("TicksSincePollination", Tag::Short(5)),
+            ("CannotEnterHiveTicks", Tag::Long(7)),
+            ("CropsGrownSincePollination", Tag::Double(9.9_f64.to_bits())),
+            ("anger_end_time", Tag::Int(123)),
+        ]);
+        let b = super::get(&m).unwrap();
+        assert!(super::has_nectar(&m), "a short 1 is nectar");
+        assert!(super::has_stung(&m), "a long 2 has stung");
+        assert_eq!(b.ticks_without_nectar, 5);
+        assert_eq!(b.stay_out_of_hive, 7);
+        assert_eq!(b.crops_grown, 9, "a double floors to its intValue");
+        assert_eq!(b.anger_end, 123, "anger_end_time by getLong, any numeric");
+        assert_eq!(b.anger_time, None);
+
+        // `getBooleanOr` by byteValue (26.4): an integral 256 keeps low byte 0, but a
+        // double saturates to 127, so it is nectar.
+        let m = load(vec![("HasNectar", Tag::Int(256))]);
+        assert!(!super::has_nectar(&m));
+        let m = load(vec![("HasNectar", Tag::Double(256.0_f64.to_bits()))]);
+        assert!(super::has_nectar(&m));
+        // `getLong` floors a double (`DoubleTag.longValue`).
+        let m = load(vec![("anger_end_time", Tag::Double((-1.5_f64).to_bits()))]);
+        assert_eq!(super::get(&m).unwrap().anger_end, -2);
+        let m = load(vec![("anger_end_time", Tag::Float(300.9_f32.to_bits()))]);
+        assert_eq!(super::get(&m).unwrap().anger_end, 300);
+
+        // No `anger_end_time`: the legacy `AngerTime` is ticks remaining,
+        // settled against the game time by `finish_load`.
+        for saved in [
+            Tag::Int(600),
+            Tag::Long(600),
+            Tag::Double(600.9_f64.to_bits()),
+        ] {
+            let mut m = load(vec![("AngerTime", saved)]);
+            let b = super::get(&m).unwrap();
+            assert_eq!(b.anger_end, -1, "unset until the clock is known");
+            assert_eq!(b.anger_time, Some(600));
+            super::finish_load(&mut m, 1000);
+            let b = super::get(&m).unwrap();
+            assert_eq!(b.anger_end, 1600, "setTimeToRemainAngry at load");
+            assert_eq!(b.anger_time, None);
+        }
+        // Both present: `anger_end_time` wins. Neither: -1, as vanilla.
+        let m = load(vec![
+            ("anger_end_time", Tag::Long(42)),
+            ("AngerTime", Tag::Int(600)),
+        ]);
+        let b = super::get(&m).unwrap();
+        assert_eq!(b.anger_end, 42);
+        assert_eq!(b.anger_time, None);
+        let m = load(vec![]);
+        let b = super::get(&m).unwrap();
+        assert_eq!(b.anger_end, -1);
+        assert_eq!(b.anger_time, None);
     }
 }
+
+#[cfg(test)]
+#[path = "eyeblossom_poison_tests.rs"]
+mod eyeblossom_poison_tests;

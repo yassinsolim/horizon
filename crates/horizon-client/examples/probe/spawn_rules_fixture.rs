@@ -139,7 +139,7 @@ impl NaturalLevel for Column<'_> {
         _x: i32,
         _y: i32,
         _z: i32,
-    ) -> Option<&HashMap<String, Vec<horizon_client::biome::SpawnEntry>>> {
+    ) -> Option<&horizon_client::biome::BiomeSpawns> {
         None
     }
     fn spawn_cost(&self, _entity: &str, _x: i32, _y: i32, _z: i32) -> Option<SpawnCost> {
@@ -147,6 +147,9 @@ impl NaturalLevel for Column<'_> {
     }
     fn creature_probability(&self, _x: i32, _y: i32, _z: i32) -> f32 {
         0.0
+    }
+    fn chunk_has_structures(&self, _x: i32, _z: i32) -> bool {
+        false
     }
     fn structures_at(
         &self,
@@ -228,8 +231,12 @@ pub fn main() -> horizon_client::Result<()> {
     let assets = Assets::load(root)?;
     let registry = assets.registry;
     let facts = BlockFacts::load(root, registry)?;
-    let data = MobData::load(root, &facts);
-    let items = Items::tags_only(root, &PackOverlay::NONE)?;
+    let data = MobData::load(
+        &horizon_assets::resource_source::ResourceRoot::directory(root.to_path_buf()),
+        &facts,
+    );
+    let defaults = horizon_world::item_defaults::read(root)?;
+    let items = Items::tags_only(root, &PackOverlay::NONE, &defaults)?;
     let types = MobTypes::load(root)?;
     let mut out = String::new();
     for raw in input.lines() {
@@ -301,6 +308,17 @@ pub fn main() -> horizon_client::Result<()> {
             unobstructed: !get("unobstructed", "1").eq("0"),
             structure_spawns: StructureSpawns::default(),
         };
+        if c.get("mode") == Some(&"empty_spawn") {
+            let s = kind.species;
+            let empty = spawn_rules::is_valid_empty_spawn(s, &level, x0, y, z0);
+            let state = level.state(x0, y, z0);
+            let signal = data
+                .states
+                .get(state.0 as usize)
+                .is_some_and(|s| s.flags & horizon_client::mobs::data::SIGNAL_SOURCE != 0);
+            let _ = writeln!(out, "{name} empty={empty} signal={signal}");
+            continue;
+        }
         if c.get("mode") == Some(&"obstruction") {
             let s = kind.species;
             let bounds = spawn_aabb(
@@ -318,15 +336,14 @@ pub fn main() -> horizon_client::Result<()> {
         }
         let mut random = LegacyRandom::new(get("seed", "0").parse()?);
         let s = kind.species;
-        let ok = spawn_rules::is_spawn_position_ok(s, &level, x0, y, z0);
+        let ok = spawn_rules::is_spawn_position_ok(c["type"], s, &level, x0, y, z0);
         let rules = spawn_rules::check_spawn_rules(
+            c["type"],
             s,
             &level,
             reason(&get("reason", "natural")),
             &mut random,
-            x0,
-            y,
-            z0,
+            [x0, y, z0],
         );
         let next = random.next_int_bound(1000).unwrap_or(0);
         let _ = writeln!(out, "{name} {ok} {rules} {next}");

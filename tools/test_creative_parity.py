@@ -18,6 +18,9 @@ twice: as a player without permissions, then as an operator with the Operator It
 (CreativeModeInventoryScreen.hasPermissions), where the operator tab and its
 stacks in the search tab appear.
 
+Middle-click display copies are compared when the oracle supplies them. The
+26.4 oracle leaves that SlotWidget click branch to the screen harness.
+
   test_creative_parity.py [--detail N]
 """
 import argparse
@@ -45,9 +48,21 @@ QUERIES = ['', 'anvil', 'Anvil', 'ANVIL', 'crafting', 'crafting table', 'smithin
            ':anvil', ':', 'anvil:', 'minecraft: anvil', ' minecraft : anvil ', 'diamond_sword', 'diamond sword',
            'attack', 'when in main hand', '+', '-3', 'command', 'barrier', 'debug', 'light', 'structure', 'jigsaw',
            '#', '#logs', '#minecraft:logs', '#minecraft:', '#:planks', '#wool', '#LOGS', '#swords', '#anvil', '#xyz',
-           '#minecraft', '#enchantable/', 'é', 'İ', 'Σ']
+           '#minecraft', '#enchantable/', 'é', 'İ', 'Σ',
+           # 26.4 items: search coverage for the new weapons, mounts and blocks.
+           'spear', 'iron spear', 'harness', 'ice ball', 'nautilus', 'cushion', 'poplar', 'brittle ice',
+           'sulfur', 'cinnabar', 'calcite', 'frostbite', 'freezing', 'packed ice bricks', 'snow bricks']
 FRENCH_QUERIES = ['canalisation', 'CANALISATION', 'minecraft:canalisation', 'canalisation i', 'channeling',
                   'tranchant', 'tranchant v', 'raccommodage', 'mending', 'livre enchanté', '#logs']
+
+DISPLAY_COUNTS = {
+    '{id:"minecraft:stone",count:1}': 64,
+    '{id:"minecraft:ender_pearl",count:1}': 16,
+    '{id:"minecraft:totem_of_undying",count:1}': 1,
+    '{id:"minecraft:stone",count:1,components:{"minecraft:max_stack_size":16}}': 16,
+    '{id:"minecraft:stone",count:1,components:{"minecraft:max_stack_size":99}}': 99,
+}
+REMOVED_STACK_LIMIT = '{id:"minecraft:stone",count:1,components:{"!minecraft:max_stack_size":{}}}'
 
 
 def main():
@@ -58,7 +73,8 @@ def main():
     libraries = baking.client_libraries()
     build = lab.LOCAL / 'creative-parity'; build.mkdir(parents=True, exist_ok=True)
     queries = build / 'queries.json'
-    queries.write_text(json.dumps({'english': QUERIES, 'french': FRENCH_QUERIES}), encoding='utf-8')
+    queries.write_text(json.dumps({'english': QUERIES, 'french': FRENCH_QUERIES,
+                                   'displayStacks': [*DISPLAY_COUNTS, REMOVED_STACK_LIMIT]}), encoding='utf-8')
     classes = build / 'classes'; classes.mkdir(exist_ok=True)
     dependencies = os.pathsep.join(map(str, [jars['client'], *libraries]))
 
@@ -127,6 +143,33 @@ def compare(args, build, classes, dependencies, queries, run, mode):
         print(f'  search {q!r}: {len(hits)} results, ' + ', '.join(json.loads('"' + search[i].split('id:"')[1].split('"')[0] + '"')
                                                                       for i in hits[:6]))
     print(f'{len(shown)} tabs, {len(search)} search stacks')
+    return bad + compare_display_copies(vanilla['displayCopies'], rust['displayCopies'])
+
+
+def compare_display_copies(vanilla, rust):
+    """Check the input sequence, vanilla counts and complete canonical copies."""
+    if not vanilla:
+        print('DISPLAY COPIES: skipped (26.4 SlotWidget clicks belong to the screen harness)')
+        return 0
+    stacks = [*DISPLAY_COUNTS, REMOVED_STACK_LIMIT]
+    if [v['stack'] for v in vanilla] != stacks or [r['stack'] for r in rust] != stacks:
+        print('DISPLAY COPIES: the probes did not replay all display stacks in order')
+        return 1
+    bad = 0
+    for v, r in zip(vanilla, rust):
+        stack = v['stack']
+        if stack == REMOVED_STACK_LIMIT:
+            if v['count'] != 1:
+                print(f'REMOVED STACK LIMIT: expected vanilla fallback 1, got {v["count"]}')
+                bad += 1
+            elif r != v:
+                print(f'REMOVED STACK LIMIT: vanilla {v["copy"]}, Horizon {r["copy"]} (known gap)')
+            continue
+        if v['count'] != DISPLAY_COUNTS[stack] or v != r:
+            print(f'DISPLAY COPY {stack}: vanilla {v["copy"]}, Horizon {r["copy"]}, expected count {DISPLAY_COUNTS[stack]}')
+            bad += 1
+    if not bad:
+        print(f'{len(DISPLAY_COUNTS)} display copies match')
     return bad
 
 

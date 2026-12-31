@@ -9,29 +9,11 @@ use crate::{
     environment::Sky,
     world::World,
 };
+use horizon_core::geometry::Direction;
 use horizon_core::random::{LegacyRandom, RandomSource};
+use horizon_world::registry::BlockStateId;
+pub use mod_api::client::fog::{FogData, FogType};
 use std::path::Path;
-
-/// `FogType` of the camera position.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FogType {
-    Atmospheric,
-    Water,
-    Lava,
-    PowderSnow,
-}
-
-/// The fog uniform (`FogData`).
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct FogData {
-    pub color: [f32; 4],
-    pub environmental_start: f32,
-    pub environmental_end: f32,
-    pub render_distance_start: f32,
-    pub render_distance_end: f32,
-    pub sky_end: f32,
-    pub cloud_end: f32,
-}
 
 /// Per-biome water fog end multipliers (`visual/water_fog_end_distance`).
 #[derive(Default)]
@@ -132,15 +114,23 @@ impl FogState {
     }
 }
 
-/// `FluidState.getHeightForCamera`.
-fn camera_fluid_height(world: &World, facts: &BlockFacts, b: [i32; 3]) -> Option<(Fluid, f64)> {
-    let s = facts.get(world.block(b[0], b[1], b[2]));
+/// `FluidState.getHeightForCamera`, reading each block's state through `block`.
+fn camera_fluid_height(
+    block: &impl Fn([i32; 3]) -> BlockStateId,
+    facts: &BlockFacts,
+    b: [i32; 3],
+) -> Option<(Fluid, f64)> {
+    let s = facts.get(block(b));
     if s.fluid == Fluid::None {
         return None;
     }
-    let above = facts.get(world.block(b[0], b[1] + 1, b[2]));
+    let above = facts.get(block([b[0], b[1] + 1, b[2]]));
     let source = s.fluid_level >= 8 && !s.fluid_falling;
-    let height = if (source && above.full_collision) || above.fluid == s.fluid {
+    // `FluidState.getHeightForCamera`: a source under a block whose face toward
+    // it is sturdy for FULL support (`isFaceSturdy(.., DOWN)`, ordinal 0 in
+    // `sturdy_full`) reads as a full block high, as under a bottom slab or stair.
+    let sturdy_down = above.sturdy_full & (1 << Direction::Down as u8) != 0;
+    let height = if (source && sturdy_down) || above.fluid == s.fluid {
         1.0
     } else {
         f64::from(s.fluid_level) / 9.0
@@ -148,13 +138,23 @@ fn camera_fluid_height(world: &World, facts: &BlockFacts, b: [i32; 3]) -> Option
     Some((s.fluid, height))
 }
 /// `Camera.getFluidInCamera`: water at the camera, then lava or powder snow
-/// at the near plane's centre and corners.
-pub fn fog_type(world: &World, facts: &BlockFacts, camera: [f64; 3], near: &NearPlane) -> FogType {
+/// at the near plane's centre and corners. `seen` answers, for the state at each block read,
+/// the state the camera sees there (`IBlockStateExtension.getStateAtViewpoint`); the fluid and
+/// powder snow tests read the answer.
+#[horizon_mod_api_macros::replaceable]
+pub fn fog_type(
+    world: &World,
+    facts: &BlockFacts,
+    camera: [f64; 3],
+    near: &NearPlane,
+    seen: &dyn Fn(BlockStateId, [i32; 3]) -> BlockStateId,
+) -> FogType {
+    let block = |b: [i32; 3]| seen(world.block(b[0], b[1], b[2]), b);
     camera_fog_type(
         camera,
         near,
-        |b| camera_fluid_height(world, facts, b),
-        |b| &*facts.get(world.block(b[0], b[1], b[2])).name == "minecraft:powder_snow",
+        |b| camera_fluid_height(&block, facts, b),
+        |b| &*facts.get(block(b)).name == "minecraft:powder_snow",
     )
 }
 /// `fog_type` over a block lookup: the fluid and its camera height, and
@@ -223,6 +223,11 @@ pub struct FogInputs<'a> {
     pub boss_world_fog: bool,
     /// The camera entity is a spectator (`LavaFogEnvironment`).
     pub spectator: bool,
+    /// The camera entity is the local player itself (`FogRenderer.computeFogColor` and
+    /// `WaterFogEnvironment.setupFog` test `camera.entity() instanceof LocalPlayer`): a
+    /// spectated other entity's water brightens fully at once and its fog ends at the full
+    /// distance, while the local player's own vision ramps up over 600 ticks.
+    pub camera_is_local_player: bool,
     /// The camera entity has Fire Resistance (`LavaFogEnvironment`), or PvP & HUD's clear lava
     /// asks for its fog.
     pub fire_resistance: bool,
@@ -242,7 +247,12 @@ pub fn setup_fog(tables: &FogTables, state: &FogState, input: &FogInputs) -> Fog
     let rd = input.render_distance_chunks as f32 * 16.0;
     let sky = input.sky;
     let eye_in_water = input.fog_type == FogType::Water;
-    let water_vision = if input.full_water_vision && eye_in_water {
+    let water_vision = if eye_in_water && !input.camera_is_local_player {
+        // `FogRenderer.computeFogColor`'s brightenFactor and
+        // `WaterFogEnvironment.setupFog`'s end multiplier for a camera that is not the
+        // local player.
+        1.0
+    } else if input.full_water_vision && eye_in_water {
         1.0
     } else {
         state.water_vision(eye_in_water)
@@ -311,6 +321,8 @@ pub fn setup_fog(tables: &FogTables, state: &FogState, input: &FogInputs) -> Fog
     let env = &input.environment;
     let brighten = if eye_in_water && input.full_water_vision {
         water_vision
+    } else if eye_in_water && !input.camera_is_local_player {
+        env.water_fog_brightening
     } else if eye_in_water {
         state.water_vision_over(true, env.water_fog_brightening_time) * env.water_fog_brightening
     } else {
@@ -511,6 +523,7 @@ mod tests {
             darken_world: 0.0,
             boss_world_fog: false,
             spectator: false,
+            camera_is_local_player: true,
             fire_resistance: false,
             full_water_vision: false,
             night_vision: 0.0,
@@ -534,6 +547,128 @@ mod tests {
         assert_eq!(fog(surface + 0.05, 0.0), FogType::Atmospheric);
         // The eye itself is not tested: looking up, the whole plane is above it.
         assert_eq!(fog(surface - 0.01, -90.0), FogType::Atmospheric);
+    }
+    /// `FluidState.getHeightForCamera`: a source fluid under a block whose face
+    /// toward it is sturdy for FULL support reads a full block high, whether or
+    /// not that block's collision shape is the full cube (a bottom slab or
+    /// stair above the water). A flowing fluid keeps its amount over 9.
+    #[test]
+    fn a_source_under_a_sturdy_face_reads_full_height_for_the_camera() {
+        use crate::blocks::{RenderShape, Sounds, StateFacts};
+        use std::sync::Arc;
+        fn fact(name: &str, fluid: Fluid, level: u8, sturdy_full: u8) -> StateFacts {
+            let sound: Arc<str> = Arc::from("");
+            StateFacts {
+                name: Arc::from(name),
+                emission: 0,
+                dynamic_light: false,
+                dampening: 0,
+                skylight_down: false,
+                shape_occlusion: false,
+                can_occlude: false,
+                solid_render: false,
+                hardness: 1.0,
+                requires_tool: false,
+                replaceable: false,
+                random_ticks: false,
+                block_entity: false,
+                render_shape: RenderShape::Model,
+                spawn_terrain_particles: true,
+                destroy_overlay: true,
+                // Not the full cube's collision shape, like a bottom slab.
+                full_collision: false,
+                friction: 0.6,
+                explosion_resistance: 1.0,
+                item: Arc::from(name),
+                pick_item: Arc::from(name),
+                sounds: Sounds {
+                    volume: 1.0,
+                    pitch: 1.0,
+                    break_sound: sound.clone(),
+                    step: sound.clone(),
+                    place: sound.clone(),
+                    hit: sound.clone(),
+                    fall: sound,
+                },
+                fluid,
+                fluid_level: level,
+                fluid_falling: false,
+                waterlogged: false,
+                random_offset: false,
+                outline_offset: false,
+                legacy_solid: false,
+                sturdy_full,
+                classes: Arc::from([]),
+                outline: Arc::from([]),
+                outline_edges: Arc::from([]),
+                map_color: 0,
+            }
+        }
+        // 0 air, 1 source water, 2 a block sturdy toward DOWN (bit 0), 3 flowing water.
+        let sturdy_down = 1 << Direction::Down as u8;
+        let facts = BlockFacts {
+            states: vec![
+                fact("minecraft:air", Fluid::None, 0, 0),
+                fact("minecraft:water", Fluid::Water, 8, 0),
+                fact("minecraft:stone_slab", Fluid::None, 0, sturdy_down),
+                fact("minecraft:water", Fluid::Water, 4, 0),
+            ]
+            .into(),
+            contacts: Default::default(),
+            air: BlockStateId(0),
+            woods: Default::default(),
+            sign_texts: Default::default(),
+            experience: Default::default(),
+        };
+        let at = |fluid: u32, above: u32| {
+            move |b: [i32; 3]| {
+                BlockStateId(match b[1] {
+                    64 => fluid,
+                    65 => above,
+                    _ => 0,
+                })
+            }
+        };
+        // Source water under the sturdy-faced block: height 1.0, so a camera in
+        // the fluid's top ninth (above 64 + 8/9) is in the water.
+        let slab = at(1, 2);
+        assert_eq!(
+            camera_fluid_height(&slab, &facts, [0, 64, 0]),
+            Some((Fluid::Water, 1.0))
+        );
+        let mut camera = crate::camera::Camera::default();
+        camera.set_rotation(0.0, 0.0);
+        let near = camera.near_plane(70.0, 1600.0, 900.0);
+        assert_eq!(
+            camera_fog_type(
+                [0.5, 64.95, 0.5],
+                &near,
+                |b| camera_fluid_height(&slab, &facts, b),
+                |_| false,
+            ),
+            FogType::Water
+        );
+        // Source water under air keeps 8/9: the same camera is clear of it.
+        let open = at(1, 0);
+        assert_eq!(
+            camera_fluid_height(&open, &facts, [0, 64, 0]),
+            Some((Fluid::Water, 8.0 / 9.0))
+        );
+        assert_eq!(
+            camera_fog_type(
+                [0.5, 64.95, 0.5],
+                &near,
+                |b| camera_fluid_height(&open, &facts, b),
+                |_| false,
+            ),
+            FogType::Atmospheric
+        );
+        // Flowing water is no source: its own 4/9, sturdy block above or not.
+        let flowing = at(3, 2);
+        assert_eq!(
+            camera_fluid_height(&flowing, &facts, [0, 64, 0]),
+            Some((Fluid::Water, 4.0 / 9.0))
+        );
     }
     #[test]
     fn the_dragon_fights_world_fog_leaves_out_the_sky() {
@@ -830,6 +965,38 @@ mod tests {
         }
         assert_eq!(s.water_vision(true), 1.0);
         assert_eq!(s.water_vision(false), 0.0);
+    }
+    #[test]
+    fn spectating_another_entity_starts_with_full_water_vision() {
+        // `FogRenderer.computeFogColor` / `WaterFogEnvironment.setupFog`: a camera that is
+        // not the local player gets brightenFactor 1.0 and the full fog end at once, while
+        // the local player's (even a spectator's own eye) ramps from 0.
+        let sky = Sky::default();
+        let tables = FogTables {
+            water_fog_end: vec![1.0],
+        };
+        let mut input = inputs(&sky);
+        input.fog_type = FogType::Water;
+        input.water_fog_color = [0.1, 0.2, 0.4];
+        let mut state = FogState::default();
+        state.tick(true, false);
+        let own = setup_fog(&tables, &state, &input);
+        assert_eq!(own.environmental_end, 24.0);
+        input.camera_is_local_player = false;
+        let spectated = setup_fog(&tables, &state, &input);
+        assert_eq!(spectated.environmental_end, 96.0);
+        // The washed-out colour of 600 ticks under water, reached at once.
+        let mut settled = FogState::default();
+        for _ in 0..600 {
+            settled.tick(true, false);
+        }
+        let mut own_input = inputs(&sky);
+        own_input.fog_type = FogType::Water;
+        own_input.water_fog_color = [0.1, 0.2, 0.4];
+        assert_eq!(
+            setup_fog(&tables, &settled, &own_input).color,
+            spectated.color
+        );
     }
     #[test]
     fn clear_water_sees_as_far_as_after_thirty_seconds_under_water() {

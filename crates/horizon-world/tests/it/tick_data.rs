@@ -2,11 +2,9 @@ use horizon_core::{
     position::BlockPos,
     ticks::{SavedTick, TickPriority, TickTypeId},
 };
-use horizon_world::{
-    DATA_VERSION,
-    chunk::ChunkData,
-    nbt::{NamedTag, Tag},
-    tick_data::{self, TickKind},
+use {
+    horizon_core::nbt::{NamedTag, Tag},
+    horizon_world::{WORLD_DATA_VERSION, chunk::ChunkData, tick_data, tick_data::TickKind},
 };
 
 fn saved(pos: BlockPos) -> SavedTick {
@@ -21,7 +19,7 @@ fn root() -> NamedTag {
     NamedTag {
         name: "".into(),
         tag: Tag::compound([
-            ("DataVersion", Tag::Int(DATA_VERSION)),
+            ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
             ("xPos", Tag::Int(-1)),
             ("zPos", Tag::Int(-1)),
             ("sections", Tag::List(vec![])),

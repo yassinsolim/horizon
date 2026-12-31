@@ -15,7 +15,7 @@ pub(super) struct Shared<'a> {
     pub uuid: Option<[i32; 4]>,
     pub level_id: &'static str,
     /// The blocks whose collision changed since the last tick: mobs re-path around them.
-    pub path_changes: &'a [[i32; 3]],
+    pub path_changes: &'a [([i32; 3], i64)],
     /// The guests' entity ids by connection, for the shulker bullets fired at the guest a mob
     /// sees.
     pub guest_ids: &'a [(u32, u32)],
@@ -42,6 +42,8 @@ pub(super) struct Group<M: MobSlot> {
     /// The first slot of each id, as a scan would find it.
     index: FxHashMap<u32, u32>,
     villager_slots: Vec<u32>,
+    village: horizon_client::mobs::village_index::VillageIndex,
+    species_slots: horizon_client::mobs::species_slots::SpeciesSlots,
     solid_slots: Vec<u32>,
     pub pushes: PendingPushes,
     pub events: Vec<MobEvent>,
@@ -64,9 +66,6 @@ pub(super) struct Group<M: MobSlot> {
     pub corpses: Vec<Mob>,
     pub gone: Vec<Gone>,
     pub guest_events: Vec<(u32, u32, MobEvent)>,
-    /// The mod hooks its turns kept for the join, with each turn's place in the whole list (a
-    /// group of the parallel tick with mods loaded: `native_client_hooks::Deferred`).
-    pub deferred: Vec<(usize, horizon_client::native_client_hooks::Deferred)>,
     /// Whether each turn draws its level-random rolls from a stream of its own, so that it waits
     /// for no other lane (`parallel::mobs_own_random`, read once where the group is made).
     own_random: bool,
@@ -89,8 +88,6 @@ fn own_random() -> bool {
 /// What decides each turn besides the group, read at the turn as the serial loop reads it.
 pub(super) struct Turns<'t, 'w> {
     pub base: &'t MobWorld<'w>,
-    /// `base` for the despawn checks: no snapshot, no player.
-    pub despawn: MobWorld<'w>,
     /// Whether a block column is in an entity-ticking chunk.
     pub ticking: &'t dyn Fn(i32, i32) -> bool,
     pub nearest: &'t super::prep::MobsNearest<'t>,
@@ -102,6 +99,12 @@ pub(super) struct Turns<'t, 'w> {
     pub difficulty: &'t (dyn Fn([f64; 3]) -> LocalDifficulty + Sync),
     /// The last chunk's difficulty: mobs come in runs of one chunk.
     pub cached_difficulty: Option<((i32, i32), LocalDifficulty)>,
+    /// The doses of the clouds that joined between the mobs, given before the turn of the first
+    /// mob that joined after each (`potions/cloud_tick.rs`): only a serial loop has them.
+    pub doses: Option<(
+        &'t mut super::super::potions::CloudDoses,
+        &'t super::super::potions::EntityTags,
+    )>,
 }
 
 /// What a group starts from besides its mobs and their snapshot.
@@ -133,6 +136,7 @@ impl<M: MobSlot> Group<M> {
             }
         }
         let n = mobs.len();
+        let species_slots = horizon_client::mobs::species_slots::SpeciesSlots::new(&snapshot);
         Self {
             spare: start.guests.first().map(|g| g.1.clone()),
             mobs,
@@ -142,6 +146,8 @@ impl<M: MobSlot> Group<M> {
             grid,
             index,
             villager_slots,
+            village: Default::default(),
+            species_slots,
             solid_slots,
             pushes: PendingPushes::default(),
             events: start.events,
@@ -157,7 +163,6 @@ impl<M: MobSlot> Group<M> {
             corpses: Vec::new(),
             gone: Vec::new(),
             guest_events: Vec::new(),
-            deferred: Vec::new(),
             own_random: own_random(),
         }
     }
@@ -186,6 +191,8 @@ impl<M: MobSlot> Group<M> {
     ) {
         // A panic in a turn still lets the other groups finish (the threads' join passes it on).
         let _done = self.random.lane_done();
+        // A cloud that joined before a mob keeps the tick serial (`Islands::plan`), and the
+        // serial loop gives its doses (`Game::run_cloud_doses`); no group has one to give.
         for i in 0..self.mobs.len() {
             let at = self.at(i);
             self.random.begin_item(at);
@@ -196,15 +203,7 @@ impl<M: MobSlot> Group<M> {
             }
             if let Some(foreign) = foreign {
                 foreign.in_seed_order(at, || {
-                    if foreign.defers {
-                        let ((), kept) =
-                            horizon_client::native_client_hooks::deferring_turn(|| {
-                                self.turn(i, turns, shared);
-                            });
-                        self.deferred.extend(kept.into_iter().map(|d| (at, d)));
-                    } else {
-                        self.turn(i, turns, shared);
-                    }
+                    self.turn(i, turns, shared);
                 });
             } else {
                 self.turn(i, turns, shared);
@@ -235,17 +234,15 @@ impl<M: MobSlot> Group<M> {
             self.unloaded(i);
             return;
         }
+        // ServerLevel.tick: entities outside entity-ticking chunks do not tick
+        // and do not check despawn (#16553).
+        if !(turns.ticking)(bx, bz) {
+            self.keep.push(true);
+            return;
+        }
         let nearest_player = turns
             .single_player
             .unwrap_or_else(|| turns.nearest.at(self.at(i), position));
-        // ServerLevel.tick: every loaded entity checks despawning, but
-        // only those in entity-ticking chunks (within the simulation
-        // distance) tick.
-        if !(turns.ticking)(bx, bz) {
-            turns.despawn.nearest_player = nearest_player;
-            self.rest(i, &turns.despawn);
-            return;
-        }
         let controlling = self.controlling(i);
         // A mod canceled its tick: it stays as it is.
         if (turns.canceled)(self.mobs[i].mob().id) {
@@ -269,12 +266,13 @@ impl<M: MobSlot> Group<M> {
 
     /// The guest mob `i` sees now, kept in the bindings: none while no guest is on.
     pub(super) fn bind_guest(&mut self, i: usize) -> Option<u32> {
-        if self.guests.is_empty() {
+        if self.guests.is_empty() && self.bindings.is_empty() {
             return None;
         }
         let m = self.mobs[i].mob();
         let bound = self.bindings.get(&m.id).copied();
-        let conn = super::super::lan_mobs::player_for(m, self.player.as_ref(), &self.guests, bound);
+        let (conn, _) =
+            super::super::lan_mobs::player_for(m, self.player.as_ref(), &self.guests, bound);
         match conn {
             Some(conn) => self.bindings.insert(m.id, conn),
             None => self.bindings.remove(&m.id),
@@ -286,18 +284,6 @@ impl<M: MobSlot> Group<M> {
     fn unloaded(&mut self, i: usize) {
         let m = self.mobs[i].mob();
         self.keep.push(!m.hostile() || m.persistent);
-    }
-
-    /// Mob `i`'s turn outside the entity-ticking area: only its despawn check, which reads the
-    /// nearest player and the difficulty, not the player the mob sees.
-    fn rest(&mut self, i: usize, despawn_w: &MobWorld) {
-        let m = self.mobs[i].mob_mut();
-        let kept = horizon_client::mobs::ai::despawn_check(m, despawn_w);
-        if !kept {
-            self.died.remove(&m.id);
-            self.snapshot[i].alive = false;
-        }
-        self.keep.push(kept);
     }
 
     /// Who controls mob `i`'s moves this tick: the velocity of the player riding it, when it is
@@ -337,7 +323,6 @@ impl<M: MobSlot> Group<M> {
     ) {
         let m = self.mobs[i].mob_mut();
         horizon_client::mobs::apply_mob_pushes(m, &mut self.pushes);
-        horizon_client::mobs::blocks_changed(m, shared.path_changes);
         let from = self.events.len();
         // The guest's view is lent to the mob for its tick, not copied:
         // the tick only reads it (`&MobWorld`), and it goes back to the
@@ -351,21 +336,29 @@ impl<M: MobSlot> Group<M> {
                 .map(|stand_in| std::mem::replace(&mut self.guests[k].1, stand_in)),
             (Some(_), None) => None,
         };
+        if let (Some(conn), Some(view)) = (seen_guest, &active_player) {
+            m.ai.guest_identity = Some((conn, view.uuid));
+        }
         let mut w = MobWorld {
             others: &self.snapshot,
             others_grid: Some(&self.grid),
             others_index: Some(&self.index),
             others_villagers: Some(&self.villager_slots),
+            village: Some(&self.village),
+            species_slots: Some(&self.species_slots),
             others_solid: Some(&self.solid_slots),
             difficulty,
             nearest_player,
             player: active_player,
             teams: std::sync::Arc::clone(&base.teams),
+            section_writer: None,
             ..*base
         };
         w.controlling_player_movement = controlling_player_movement;
+        horizon_client::mobs::blocks_changed(m, &w, shared.path_changes);
         self.ticked.insert(self.mobs[i].mob().id);
-        let sampled = super::super::tick_profile::start_mob(&self.mobs[i].mob().kind);
+        let mob = self.mobs[i].mob();
+        let sampled = super::super::tick_profile::start_mob(&mob.kind, mob.position);
         // The level's stream is one for every lane: a turn that draws from it waits for the
         // turns before it. On its own stream it waits for none.
         let mut own = self.own_random.then(|| {
@@ -374,11 +367,21 @@ impl<M: MobSlot> Group<M> {
                 w.game_time,
             ))
         });
-        let kept = horizon_client::mobs::riders::tick(
+        let mut attachments = horizon_mod_runtime::attachments::Attachments::default();
+        let mut attachment_syncs = Default::default();
+        let mut level = horizon_client::health::DamageLevel::hookless(
+            base.world,
+            base.registry,
+            base.items,
+            own.as_mut().unwrap_or(&mut self.random),
+            &mut attachments,
+            &mut attachment_syncs,
+        );
+        let kept = horizon_client::mobs::riders::tick_slots(
             &mut self.mobs,
             i,
             &w,
-            own.as_mut().unwrap_or(&mut self.random),
+            &mut level,
             &mut self.events,
         );
         super::super::tick_profile::end_mob(shared.level_id, sampled);
@@ -390,47 +393,9 @@ impl<M: MobSlot> Group<M> {
                 .player
                 .map(|v| std::mem::replace(&mut self.guests[k].1, v));
         }
-        // Its tick changed its target: the mods may keep the one it had
-        // (`native_living_change_target`), and then what the tick did to
-        // the new one is not dealt.
         if let Some(&before) = self.targets.get(i)
             && m.ai.target != before
         {
-            let named = target_named(
-                m.ai.target,
-                seen_guest,
-                &self.guests,
-                shared.guest_ids,
-                self.player.as_ref(),
-            );
-            // A grouped turn runs while no mod hooks the change (`horizon_mod_api_gen::mob_turn`).
-            if let Some((player, mob)) = named
-                && !horizon_client::native_client_hooks::deferring()
-            {
-                let kind = super::super::native_hooks::mob_kind(m);
-                let mut cancel = false;
-                Game::native_living_change_target(
-                    shared.level_id,
-                    m.id,
-                    &kind,
-                    player,
-                    mob,
-                    &mut cancel,
-                );
-                if cancel {
-                    if let Some(new) = m.ai.target {
-                        let mut k = from;
-                        while k < self.events.len() {
-                            if hits_target(&self.events[k], new) {
-                                self.events.remove(k);
-                            } else {
-                                k += 1;
-                            }
-                        }
-                    }
-                    m.ai.target = before;
-                }
-            }
             self.targets[i] = m.ai.target;
         }
         // A killed mob's body is removed: its effects that act on
@@ -457,29 +422,14 @@ impl<M: MobSlot> Group<M> {
             };
             self.gone.push((m.id, m.position, width, height, split));
         }
-        if let Some(conn) = seen_guest {
-            // ShulkerBullet.finalTarget is the guest's entity: the
-            // bullet homes on it while the projectiles tick, where
-            // `Who::Player` is the host's own player.
-            if let Some(&(_, id)) = shared.guest_ids.iter().find(|g| g.0 == conn) {
-                for e in &mut self.events[from..] {
-                    if let MobEvent::Projectile(p) = e
-                        && let ProjectileKind::ShulkerBullet { target, .. } = &mut p.kind
-                        && *target == Some(Who::Player)
-                    {
-                        *target = Some(Who::Mob(id));
-                    }
-                }
-            }
-            let mut k = from;
-            while k < self.events.len() {
-                if super::super::lan_mobs::acts_on_player(&self.events[k]) {
-                    self.guest_events.push((conn, m.id, self.events.remove(k)));
-                } else {
-                    k += 1;
-                }
-            }
-        }
+        super::borrowed_tick::route_player_events(
+            &mut self.events,
+            from,
+            seen_guest,
+            shared.guest_ids,
+            &mut self.guest_events,
+            m.id,
+        );
         // Killed during its own tick (drowning, burning, falling...).
         if !m.alive() && !m.removed && self.died.insert(m.id) {
             self.dead.push(m.clone());
@@ -491,7 +441,14 @@ impl<M: MobSlot> Group<M> {
         // ServerLevel ticks entities one after another: the ones
         // after this mob see it as it is now.
         let collisions = self.snapshot[i].collisions;
-        self.snapshot[i] = seen(m, shared.uuid);
+        let fresh = seen(m, shared.uuid, base.items.expect("mob world has items"));
+        self.village.mark(i, &self.snapshot[i], &fresh);
+        let reclassified = self.snapshot[i].species != fresh.species;
+        self.snapshot[i] = fresh;
+        if reclassified {
+            self.species_slots =
+                horizon_client::mobs::species_slots::SpeciesSlots::new(&self.snapshot);
+        }
         self.snapshot[i].collisions = collisions;
         self.snapshot[i].alive &= kept;
         // The server's collision cap (`mobs::max_collisions`): each mob `m` pushed in its turn
@@ -504,6 +461,11 @@ impl<M: MobSlot> Group<M> {
             }
         }
         self.grid.update(i, self.snapshot[i].bounds);
-        horizon_client::mobs::apply_brain_events(&mut self.mobs, &mut self.events, from);
+        horizon_client::mobs::apply_brain_events_slots(
+            &mut self.mobs,
+            &mut level,
+            &mut self.events,
+            from,
+        );
     }
 }

@@ -11,6 +11,8 @@
 pub mod availability;
 pub mod client;
 pub mod download;
+mod draw_notice;
+mod players_list;
 pub mod upload;
 
 use crate::hud::{HudAtlas, HudBatch, rgba};
@@ -22,6 +24,7 @@ use client::{
     WorldDownload, WorldTemplate, WorldTemplateList,
 };
 use horizon_client_render::auth::{self, AuthSession};
+pub(crate) use players_list::{PlayerAction, PlayerColumn};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -252,6 +255,10 @@ fn extend_link(server: &RealmServer, profile: u128, expired: bool) -> String {
     }
 }
 
+/// `RealmsSettingsTab`'s two `EditBox`es both call `setMaxLength(32)`: a refill
+/// (`EditBox.setValue`) and typing alike keep at most 32 UTF-16 units.
+const SETTINGS_FIELD_MAX_UNITS: usize = 32;
+
 /// `RealmsSettingsTab`'s fields: the name, the description and the region preference,
 /// as the player is editing them.
 #[derive(Clone, Debug, PartialEq)]
@@ -284,9 +291,15 @@ impl SettingsDraft {
                 )
             },
         );
+        // `EditBox.setValue` on refill keeps at most the box's 32 UTF-16
+        // units, so a longer server name or description opens truncated
+        // and saves truncated, exactly as the fields hold it while editing.
         Self {
-            name: server.name.clone(),
-            description: server.motd.clone(),
+            name: horizon_client_render::ui::utf16_prefix(&server.name, SETTINGS_FIELD_MAX_UNITS),
+            description: horizon_client_render::ui::utf16_prefix(
+                &server.motd,
+                SETTINGS_FIELD_MAX_UNITS,
+            ),
             preference,
             region,
             on_description: false,
@@ -459,6 +472,20 @@ fn settings_column_top(h: f32, content_height: f32) -> f32 {
     24.0 + ((h - 24.0 - 33.0 - content_height) / 6.0).trunc()
 }
 
+/// `StringUtil.isBlank`: Java whitespace plus nonbreaking spaces, but not U+0085.
+fn is_blank(text: &str) -> bool {
+    text.chars()
+        .all(|c| (c.is_whitespace() && c != '\u{85}') || ('\u{1c}'..='\u{1f}').contains(&c))
+}
+
+fn player_uuid(player: &PlayerInfo) -> Option<u128> {
+    player
+        .uuid
+        .as_deref()
+        .and_then(auth::parse_uuid)
+        .filter(|&id| id != 0)
+}
+
 /// A configuration screen with no data yet, for an error screen's `nextScreen`
 /// (`RealmsConfigureWorldScreen.createErrorScreen` returns the list or the tab it came
 /// from); the fetch starters run when it is restored.
@@ -471,6 +498,7 @@ fn configure_screen(server: RealmServer, tab: ConfigureTab) -> SubScreen {
         detail: None,
         detail_job: None,
         deleting: None,
+        switching_slot: None,
         member_job: None,
         settings: None,
         players_scroll: crate::ui::Scroll::default(),
@@ -866,8 +894,8 @@ pub enum Popup {
     Delete(RealmServer),
     /// `RealmsPlayersTab.PlayerEntry.uninvite`'s confirm (`RealmsConfirmScreen`).
     Uninvite {
-        server: RealmServer,
         player: PlayerInfo,
+        parent: Box<SubScreen>,
     },
     /// `RealmsWorldsTab.switchToFullSlot`'s question, then `RealmsClient.switchSlot`.
     SwitchSlot { server: RealmServer, slot: i32 },
@@ -989,21 +1017,7 @@ pub struct CreateWorldRequest {
     pub creation: Option<(String, String)>,
 }
 
-/// What the Create New World screen decided, for the temporary world
-/// `RealmsCreateWorldFlow.createTemporaryWorldFolder` writes before the upload.
-#[derive(Clone, Debug)]
-pub struct CreatedWorld {
-    /// The world's level data, its name, game type, difficulty, game rules and features.
-    pub level: crate::save::Level,
-    pub world_gen: crate::save::WorldGen,
-    pub flat_settings: Option<horizon_world::nbt::Tag>,
-    pub single_biome: Option<String>,
-    /// level.dat's `DataPacks`: enabled and disabled ids.
-    pub data_packs: (Vec<String>, Vec<String>),
-    /// The Create World screen's temporary pack folder, moved into the world
-    /// (`Files.move(tempDataPackDir, worldFolder.resolve("datapacks"))`).
-    pub pack_dir: Option<PathBuf>,
-}
+include!("realms/preset_world.rs");
 
 impl TemplateGroup {
     const ALL: [Self; 4] = [
@@ -1118,8 +1132,10 @@ pub enum SubScreen {
         detail_job: Option<Job<Result<RealmServer, RealmsError>>>,
         /// `RealmsClient.deleteRealm` on a worker, from the subscription tab's question.
         deleting: Option<Job<Result<(), RealmsError>>>,
-        /// `RealmsClient.op`/`deop`/`uninvite` on a worker, from the players tab.
-        member_job: Option<Job<Result<(), RealmsError>>>,
+        /// `RealmsClient.switchSlot` from the Worlds tab's question.
+        switching_slot: Option<Job<Result<(), RealmsError>>>,
+        /// `RealmsClient.op`/`deop` returns the complete operator roster.
+        member_job: Option<Job<Result<client::Ops, RealmsError>>>,
         /// The settings tab's editable fields, once the tab has been opened.
         settings: Option<SettingsDraft>,
         /// The players tab's list scroll (`InvitedObjectSelectionList`).
@@ -1375,9 +1391,9 @@ pub struct Screen {
     /// The subscription tab's Extend and Delete button tops, as the draw laid the
     /// column out (`RealmsSubscriptionTab`'s centred stack).
     subscription_buttons: std::cell::Cell<(f32, f32)>,
-    /// The players tab's per-row buttons as last drawn: the rect and its id (the op
-    /// toggle's width follows its label, which only the draw measures).
-    players_button_rects: std::cell::RefCell<Vec<([f32; 4], u8)>>,
+    players_list: players_list::PlayersList,
+    /// The original configuration page behind Invite and the invite-code flow.
+    players_parent: Option<Box<SubScreen>>,
     /// `RealmsBackupScreen.Entry`'s Changes/Restore buttons as last drawn.
     backup_row_buttons: std::cell::RefCell<Vec<([f32; 4], u8)>>,
     /// The settings tab's `ScrollableLayout`: the column is taller than the tab area on
@@ -1567,12 +1583,13 @@ fn create_temporary_world(world: &CreatedWorld) -> std::result::Result<PathBuf, 
             world.world_gen,
             world.flat_settings.clone(),
             world.single_biome.as_deref(),
+            world.dimensions.clone(),
         )
         .map_err(|e| e.to_string())?;
         if let Some(pack_dir) = &world.pack_dir {
             // `Files.move(tempDataPackDir, worldFolder.resolve("datapacks"))`; the
             // Create World screen's temporary folder is gone afterwards.
-            crate::datapack::install(pack_dir, &dir, &world.data_packs.0)?;
+            crate::datapack::install(pack_dir, &dir)?;
             let _ = std::fs::remove_dir_all(pack_dir);
         }
         Ok(())
@@ -1676,7 +1693,8 @@ fn reset_tile(cx: f32, top: f32, i: usize) -> (f32, f32) {
     (cx - 122.0 + column * 92.0, top + row * 85.0)
 }
 
-/// `Unit.humanReadable`: binary units, a tenth at GB (`mco.upload.failed.too_big`).
+/// `Unit.humanReadable`: binary units, a tenth at GB (`mco.upload.failed.too_big`), rounded
+/// half-up with Java's fixed-point formatter.
 fn human_readable(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
     if bytes < 1024 {
@@ -1688,11 +1706,17 @@ fn human_readable(bytes: u64) -> String {
         value /= 1024.0;
         unit += 1;
     }
-    if unit == UNITS.len() - 1 {
-        format!("{value:.1} {}", UNITS[unit])
-    } else {
-        format!("{value:.0} {}", UNITS[unit])
-    }
+    let decimals = usize::from(unit == UNITS.len() - 1);
+    format!(
+        "{} {}",
+        horizon_core::java_number::format_fixed(value, decimals),
+        UNITS[unit]
+    )
+}
+
+/// Realms upload/download percentage text (`String.format(Locale.ROOT, "%.1f", fraction * 100.0)`).
+fn transfer_percent(fraction: f64) -> String {
+    horizon_core::java_number::format_fixed(fraction * 100.0, 1)
 }
 
 /// The row `y` falls on in a list that starts at `top` and has scrolled `offset` pixels.
@@ -1755,7 +1779,8 @@ impl Screen {
             popup_buttons: std::cell::Cell::new([[0.0; 4]; 2]),
             main_scroll: crate::ui::Scroll::default(),
             subscription_buttons: std::cell::Cell::new((0.0, 0.0)),
-            players_button_rects: std::cell::RefCell::new(Vec::new()),
+            players_list: players_list::PlayersList::default(),
+            players_parent: None,
             backup_row_buttons: std::cell::RefCell::new(Vec::new()),
             settings_scroll: crate::ui::Scroll::default(),
             settings_slider: None,
@@ -1880,11 +1905,11 @@ impl Screen {
         let (value, signature) = {
             let mut profiles = self.skin_workers.profiles.lock().ok()?;
             let crate::skins::Resolve::Done(Some(profile)) =
-                profiles.state(&crate::skins::NameOrId::Id(id))
+                profiles.state_for_game(&crate::skins::NameOrId::Id(id))
             else {
                 return None;
             };
-            profile.textures()?
+            profile.textures(crate::skins::profile_property_keys())?
         };
         let textures = crate::skins::unpack(&value, signature, crate::skins::texture_uris());
         let url = textures.skin?;
@@ -2290,6 +2315,7 @@ impl Screen {
                 detail,
                 detail_job,
                 deleting,
+                switching_slot,
                 member_job,
                 settings,
                 tier,
@@ -2358,12 +2384,28 @@ impl Screen {
                     }
                     *tier = Some(result);
                 }
+                if let Some(result) = switching_slot.as_ref().and_then(take) {
+                    *switching_slot = None;
+                    match result {
+                        Ok(()) => refetch_detail = true,
+                        Err(e) => *error = Some(e.text()),
+                    }
+                }
                 if let Some(result) = member_job.as_ref().and_then(take) {
                     *member_job = None;
                     match result {
-                        // `updateOps`: the list reads again with the new operators.
-                        Ok(()) => refetch_detail = true,
-                        Err(e) => *error = Some(e.text()),
+                        Ok(ops) => {
+                            let update = |players: &mut [PlayerInfo]| {
+                                for player in players {
+                                    player.operator = ops.ops.contains(&player.name);
+                                }
+                            };
+                            update(&mut server.players);
+                            if let Some(Ok(detail)) = detail {
+                                update(&mut detail.players);
+                            }
+                        }
+                        Err(e) => log::warn!("Couldn't update Realm operators: {}", e.text()),
                     }
                 }
                 if let Some(result) = regions_job.as_ref().and_then(take) {
@@ -2434,37 +2476,19 @@ impl Screen {
                     }
                 }
             }
-            SubScreen::Invite {
-                server, job, error, ..
-            } => {
+            SubScreen::Invite { job, error, .. } => {
                 if let Some(result) = job.as_ref().and_then(take) {
                     *job = None;
                     match result {
-                        Ok(_players) => {
-                            // `invitePlayer` succeeded: back to the players tab, which
-                            // reads the list again.
-                            let server = server.clone();
-                            self.subscreen = SubScreen::Configure {
-                                server,
-                                tab: ConfigureTab::Players,
-                                subscription: None,
-                                subscription_job: None,
-                                detail: None,
-                                detail_job: None,
-                                deleting: None,
-                                member_job: None,
-                                settings: None,
-                                players_scroll: crate::ui::Scroll::default(),
-                                tier: None,
-                                tier_job: None,
-                                regions: None,
-                                regions_job: None,
-                                saving: None,
-                                error: None,
-                                job: None,
-                            };
-                            self.start_configure_subscription();
-                            self.start_configure_detail();
+                        Ok(players) => {
+                            self.back_to_players();
+                            if let SubScreen::Configure { server, detail, .. } = &mut self.subscreen
+                            {
+                                server.players.clone_from(&players);
+                                if let Some(Ok(detail)) = detail {
+                                    detail.players = players;
+                                }
+                            }
                         }
                         // `RealmsInviteScreen.onInvite`: any refusal reads as the fixed
                         // "no such player" text, not the service's own message.
@@ -2806,7 +2830,10 @@ impl Screen {
                     &[&code as &dyn std::fmt::Display],
                 ),
                 detail,
-                next: Box::new(configure_screen(server, ConfigureTab::Players)),
+                next: self
+                    .players_parent
+                    .take()
+                    .unwrap_or_else(|| Box::new(configure_screen(server, ConfigureTab::Players))),
             };
         }
         if let Some((server, code, active, expiration, e)) = edit_error {
@@ -3082,9 +3109,17 @@ impl Screen {
                 settings: Some(draft),
                 ..
             } => Some(if draft.on_description {
-                (REALMS_SETTINGS_DESC, &mut draft.description, 32)
+                (
+                    REALMS_SETTINGS_DESC,
+                    &mut draft.description,
+                    SETTINGS_FIELD_MAX_UNITS,
+                )
             } else {
-                (REALMS_SETTINGS_NAME, &mut draft.name, 32)
+                (
+                    REALMS_SETTINGS_NAME,
+                    &mut draft.name,
+                    SETTINGS_FIELD_MAX_UNITS,
+                )
             }),
             _ => None,
         }
@@ -3191,6 +3226,9 @@ impl Screen {
     /// `AbstractSliderButton.onDrag`: the settings tab's held distance slider follows the
     /// pointer while the button stays down.
     pub fn drag(&mut self, cursor: (f32, f32), (w, h): (f32, f32)) {
+        if self.drag_players(cursor.1, (w, h)) {
+            return;
+        }
         // `ScrollableLayout`'s held scrollbar (the settings tab's column).
         if self.settings_scroll.held()
             && let SubScreen::Configure {
@@ -3268,11 +3306,18 @@ impl Screen {
         }
     }
 
-    /// `AbstractSliderButton.onRelease`.
-    pub fn release(&mut self) {
+    /// `AbstractSliderButton.onRelease`: the held slider is let go and its down
+    /// sound plays. True when a slider was held, so the caller plays the click
+    /// (the settings column's scrollbar release stays silent, as in options).
+    pub fn release(&mut self) -> bool {
+        let held = self.settings_slider.is_some() || self.other_slider.is_some();
         self.settings_slider = None;
         self.other_slider = None;
         self.settings_scroll.release();
+        if let SubScreen::Configure { players_scroll, .. } = &mut self.subscreen {
+            players_scroll.release();
+        }
+        held
     }
 
     /// Escape: a sub-screen goes back to the list (cancelling a join); the list goes back to
@@ -3416,10 +3461,20 @@ impl Screen {
         // configure screen's questions over it, so they go back there; the leave question
         // (`RealmsMainScreen.leaveClicked`) and the resource pack's (`GetServerDetailsTask`)
         // keep the list they were started from.
+        if matches!(
+            self.subscreen,
+            SubScreen::Invite { .. } | SubScreen::InviteCodes { .. }
+        ) {
+            self.back_to_players_tab();
+            return false;
+        }
+        if let SubScreen::Popup(Popup::Uninvite { parent, .. }) = &self.subscreen {
+            self.subscreen = *parent.clone();
+            return false;
+        }
         if let SubScreen::Popup(popup) = &self.subscreen {
             let server = match popup {
                 Popup::Delete(server) => Some(server.clone()),
-                Popup::Uninvite { server, .. } => Some(server.clone()),
                 Popup::SwitchSlot { server, .. } | Popup::SwitchEmpty { server, .. } => {
                     Some(server.clone())
                 }
@@ -3662,15 +3717,13 @@ impl Screen {
                 job,
                 ..
             } if job.is_none() => (
-                name.trim().to_owned(),
+                name.clone(),
                 server.id,
-                players
-                    .iter()
-                    .any(|p| p.name.eq_ignore_ascii_case(name.trim())),
+                players.iter().any(|p| p.name.eq_ignore_ascii_case(name)),
             ),
             _ => return,
         };
-        let refusal = if name.is_empty() {
+        let refusal = if is_blank(&name) {
             Some("mco.configure.world.players.error")
         } else if already {
             Some("mco.configure.world.players.invite.duplicate")
@@ -3684,7 +3737,9 @@ impl Screen {
             }
             if let Some(client) = client() {
                 *error = None;
-                *job = Some(spawn(move || client.invite_player(id, &name)));
+                *job = Some(spawn(move || {
+                    client.invite_player(id, name.trim_matches(|c| c <= ' '))
+                }));
             }
         }
     }
@@ -3705,6 +3760,7 @@ impl Screen {
             detail,
             detail_job: None,
             deleting: None,
+            switching_slot: None,
             member_job: None,
             tier,
             tier_job: None,
@@ -3867,6 +3923,7 @@ impl Screen {
             detail: None,
             detail_job: None,
             deleting: None,
+            switching_slot: None,
             member_job: None,
             settings: None,
             players_scroll: crate::ui::Scroll::default(),
@@ -4189,64 +4246,111 @@ impl Screen {
         self.start_download(download, world_name, progress);
     }
 
-    /// Back to the players tab from the codes screens.
-    fn back_to_players_tab(&mut self) {
-        let server = match &self.subscreen {
-            SubScreen::InviteCodes { server, .. } | SubScreen::EditCode { server, .. } => {
-                server.clone()
+    fn players_ready(&self) -> bool {
+        matches!(
+            self.subscreen,
+            SubScreen::Configure {
+                tab: ConfigureTab::Players,
+                detail: Some(Ok(_)),
+                subscription: Some(Ok(_)),
+                regions: Some(Ok(_)),
+                tier: Some(Ok(_)),
+                ..
             }
-            _ => return,
-        };
-        self.subscreen = SubScreen::Configure {
-            server,
-            tab: ConfigureTab::Players,
-            subscription: None,
-            subscription_job: None,
-            detail: None,
-            detail_job: None,
-            deleting: None,
-            member_job: None,
-            settings: None,
-            players_scroll: crate::ui::Scroll::default(),
-            tier: None,
-            tier_job: None,
-            regions: None,
-            regions_job: None,
-            saving: None,
-            error: None,
-            job: None,
-        };
-        self.start_configure_subscription();
-        self.start_configure_detail();
+        )
     }
 
-    /// `RealmsInviteScreen.onClose`: back to the players tab.
-    fn back_to_players(&mut self) {
-        let SubScreen::Invite { server, .. } = &self.subscreen else {
-            return;
-        };
-        let server = server.clone();
-        self.subscreen = SubScreen::Configure {
+    pub(crate) fn click_player_action(&mut self, action: PlayerAction) -> Outcome {
+        if !self.players_ready() {
+            return Outcome::None;
+        }
+        let SubScreen::Configure {
             server,
-            tab: ConfigureTab::Players,
-            subscription: None,
-            subscription_job: None,
-            detail: None,
-            detail_job: None,
-            deleting: None,
-            member_job: None,
-            settings: None,
-            players_scroll: crate::ui::Scroll::default(),
-            tier: None,
-            tier_job: None,
-            regions: None,
-            regions_job: None,
-            saving: None,
-            error: None,
-            job: None,
+            detail: Some(Ok(detail)),
+            switching_slot,
+            member_job,
+            ..
+        } = &mut self.subscreen
+        else {
+            return Outcome::None;
         };
-        self.start_configure_subscription();
-        self.start_configure_detail();
+        if member_job.is_some() || switching_slot.is_some() {
+            return Outcome::None;
+        }
+        let id = match action {
+            PlayerAction::Op(id) | PlayerAction::Deop(id) | PlayerAction::Remove(id) => id,
+        };
+        if id == 0 {
+            return Outcome::None;
+        }
+        let Some(player) = detail.players.iter().find(|p| player_uuid(p) == Some(id)) else {
+            return Outcome::None;
+        };
+        match action {
+            PlayerAction::Remove(_) => {
+                let player = player.clone();
+                let parent = Box::new(std::mem::replace(&mut self.subscreen, SubScreen::Main));
+                self.subscreen = SubScreen::Popup(Popup::Uninvite { player, parent });
+            }
+            PlayerAction::Op(_) | PlayerAction::Deop(_) => {
+                let op = matches!(action, PlayerAction::Op(_));
+                if player.operator != op
+                    && let Some(client) = client()
+                {
+                    let realm = server.id;
+                    let uuid = format!("{id:032x}");
+                    *member_job = Some(spawn(move || {
+                        if op {
+                            client.op_player(realm, &uuid)
+                        } else {
+                            client.deop_player(realm, &uuid)
+                        }
+                    }));
+                }
+            }
+        }
+        Outcome::None
+    }
+
+    fn confirm_player_removal(
+        &mut self,
+        player: &PlayerInfo,
+        parent: SubScreen,
+        uninvite: impl FnOnce(i64, u128),
+    ) {
+        self.subscreen = parent;
+        if let Some(uuid) = player_uuid(player)
+            && let SubScreen::Configure {
+                server,
+                detail: Some(Ok(detail)),
+                ..
+            } = &mut self.subscreen
+        {
+            server.players.retain(|p| player_uuid(p) != Some(uuid));
+            detail.players.retain(|p| player_uuid(p) != Some(uuid));
+            uninvite(server.id, uuid);
+        }
+    }
+
+    fn back_to_players_tab(&mut self) {
+        let server = match &self.subscreen {
+            SubScreen::Invite { server, .. }
+            | SubScreen::InviteCodes { server, .. }
+            | SubScreen::EditCode { server, .. } => server.clone(),
+            _ => return,
+        };
+        if let Some(parent) = self.players_parent.take() {
+            self.subscreen = *parent;
+        } else {
+            self.restore_after_error(configure_screen(server, ConfigureTab::Players));
+        }
+    }
+
+    /// `RealmsInviteScreen.onClose`: back to the configuration page that opened it.
+    fn back_to_players(&mut self) {
+        if matches!(self.subscreen, SubScreen::Invite { .. }) {
+            self.back_to_players_tab();
+        }
     }
 
     /// `RealmsConfigureWorldScreen` with the worlds tab, its data read again: the screen a
@@ -4260,6 +4364,7 @@ impl Screen {
             detail: None,
             detail_job: None,
             deleting: None,
+            switching_slot: None,
             member_job: None,
             settings: None,
             players_scroll: crate::ui::Scroll::default(),
@@ -4552,6 +4657,10 @@ impl Screen {
             };
             let world_dir = saves.join(&world.folder);
             spawn(move || {
+                let archive = upload::pack_world(&world_dir, &progress)?;
+                if progress.is_cancelled() {
+                    return Err(upload::UploadError::Cancelled);
+                }
                 // `RealmsUploadScreen.init`'s tasks: `RealmCreationTask` (initializeRealm) runs
                 // first, then the slot switch, then the upload itself.
                 if let Some((name, description)) = creation.as_ref() {
@@ -4559,13 +4668,16 @@ impl Screen {
                         .initialize_realm(server.id, name, description)
                         .map_err(|e| upload::UploadError::Failed(e.text()))?;
                 }
+                if progress.is_cancelled() {
+                    return Err(upload::UploadError::Cancelled);
+                }
                 // `RealmsUploadScreen.init`: `SwitchSlotTask` first, when the slot isn't active.
                 if slot != active {
                     client
                         .switch_slot(server.id, slot)
                         .map_err(|e| upload::UploadError::Failed(e.text()))?;
                 }
-                upload::upload_world(&client, server.id, &realm_slot, &world_dir, &progress)
+                upload::upload_archive(&client, server.id, &realm_slot, archive, &progress)
             })
         });
         self.subscreen = SubScreen::Uploading {
@@ -4656,11 +4768,13 @@ impl Screen {
         kind: ResetKind,
         creation: Option<(String, String)>,
     ) {
-        let worlds = self
+        let mut worlds = self
             .saves
             .as_deref()
             .map(crate::title::list_worlds)
             .unwrap_or_default();
+        // LevelSummary.canUpload excludes worlds that require manual conversion.
+        worlds.retain(|world| !world.manual_conversion);
         self.subscreen = SubScreen::UploadSelect {
             server,
             slot,
@@ -4675,6 +4789,12 @@ impl Screen {
 
     pub fn click(&mut self, hit: Option<u8>, x: f32, y: f32, (w, h): (f32, f32)) -> Outcome {
         self.list_clicked = false;
+        if hit.is_none()
+            && let Some((outcome, action_clicked)) = self.press_players((x, y), (w, h))
+        {
+            self.list_clicked = action_clicked;
+            return outcome;
+        }
         // `RealmsTermsScreen.mouseClicked`: a click on the underlined link opens
         // `CommonLinks.REALMS_TERMS` (the draw recorded the text's box).
         if hit.is_none() && matches!(self.subscreen, SubScreen::Terms { .. }) {
@@ -4696,6 +4816,7 @@ impl Screen {
                         detail: None,
                         detail_job: None,
                         deleting: None,
+                        switching_slot: None,
                         member_job: None,
                         settings: None,
                         players_scroll: crate::ui::Scroll::default(),
@@ -4830,9 +4951,12 @@ impl Screen {
                     self.back_to_settings(server, settings, detail, tier);
                     return Outcome::None;
                 }
+                if let SubScreen::Popup(Popup::Uninvite { parent, .. }) = &self.subscreen {
+                    self.subscreen = *parent.clone();
+                    return Outcome::None;
+                }
                 let server = match &self.subscreen {
                     SubScreen::Popup(Popup::Delete(server)) => Some(server.clone()),
-                    SubScreen::Popup(Popup::Uninvite { server, .. }) => Some(server.clone()),
                     SubScreen::Popup(Popup::SwitchSlot { server, .. })
                     | SubScreen::Popup(Popup::SwitchEmpty { server, .. }) => Some(server.clone()),
                     _ => None,
@@ -5341,23 +5465,22 @@ impl Screen {
                 Outcome::None
             }
             Some(67) => {
-                if let SubScreen::Configure { server, tab, .. } = &self.subscreen
-                    && *tab == ConfigureTab::Players
+                if self.players_ready()
+                    && let SubScreen::Configure {
+                        server,
+                        detail: Some(Ok(detail)),
+                        ..
+                    } = &self.subscreen
                 {
-                    let players = match &self.subscreen {
-                        SubScreen::Configure {
-                            detail: Some(Ok(detail)),
-                            ..
-                        } => detail.players.clone(),
-                        _ => Vec::new(),
-                    };
-                    self.subscreen = SubScreen::Invite {
+                    let invite = SubScreen::Invite {
                         server: server.clone(),
-                        players,
+                        players: detail.players.clone(),
                         name: String::new(),
                         job: None,
                         error: None,
                     };
+                    self.players_parent =
+                        Some(Box::new(std::mem::replace(&mut self.subscreen, invite)));
                 }
                 Outcome::None
             }
@@ -5487,18 +5610,20 @@ impl Screen {
             }
             // RealmsInviteCodesScreen: the Players tab's second button.
             Some(68) => {
-                if let SubScreen::Configure { server, .. } = &self.subscreen
-                    && let Some(client) = client()
+                if self.players_ready()
+                    && let SubScreen::Configure { server, .. } = &self.subscreen
                 {
                     let id = server.id;
-                    self.subscreen = SubScreen::InviteCodes {
+                    let codes = SubScreen::InviteCodes {
                         server: server.clone(),
                         codes: None,
-                        list_job: Some(spawn(move || client.invite_codes(id))),
+                        list_job: client().map(|client| spawn(move || client.invite_codes(id))),
                         job: None,
                         error: None,
                         selected: None,
                     };
+                    self.players_parent =
+                        Some(Box::new(std::mem::replace(&mut self.subscreen, codes)));
                 }
                 Outcome::None
             }
@@ -5750,13 +5875,10 @@ impl Screen {
                 Outcome::None
             }
             Some(btn @ 100..=200) => {
-                // The button's meaning: a pending invite's answer, or a player row's
-                // Op/Deop/Remove (`RealmsPlayersTab.PlayerEntry`).
+                // Pending invites and invite codes use these page-local button IDs.
                 enum Row {
                     Nothing,
                     Pending(bool, String),
-                    Member(bool, i64, String),
-                    Uninvite(RealmServer, PlayerInfo),
                     Copy(String),
                     Edit(InviteCode),
                     DeleteCode(String),
@@ -5787,30 +5909,6 @@ impl Screen {
                             _ => Row::Nothing,
                         }
                     }
-                    SubScreen::Configure {
-                        server,
-                        tab,
-                        detail,
-                        member_job,
-                        ..
-                    } if *tab == ConfigureTab::Players && member_job.is_none() => {
-                        let index = usize::from((btn - 100) / 3);
-                        let which = (btn - 100) % 3;
-                        let player = match detail {
-                            Some(Ok(detail)) => detail.players.get(index).cloned(),
-                            _ => None,
-                        };
-                        match player {
-                            Some(player) if which < 2 => match &player.uuid {
-                                Some(uuid) if !uuid.is_empty() => {
-                                    Row::Member(which == 0, server.id, uuid.clone())
-                                }
-                                _ => Row::Nothing,
-                            },
-                            Some(player) => Row::Uninvite(server.clone(), player),
-                            None => Row::Nothing,
-                        }
-                    }
                     _ => Row::Nothing,
                 };
                 match row {
@@ -5829,23 +5927,6 @@ impl Screen {
                                 done.and_then(|()| client.pending_invites())
                             }));
                         }
-                    }
-                    Row::Member(op, realm_id, uuid) => {
-                        if let SubScreen::Configure { member_job, .. } = &mut self.subscreen
-                            && member_job.is_none()
-                            && let Some(client) = client()
-                        {
-                            *member_job = Some(spawn(move || {
-                                if op {
-                                    client.op_player(realm_id, &uuid).map(drop)
-                                } else {
-                                    client.deop_player(realm_id, &uuid).map(drop)
-                                }
-                            }));
-                        }
-                    }
-                    Row::Uninvite(server, player) => {
-                        self.subscreen = SubScreen::Popup(Popup::Uninvite { server, player });
                     }
                     Row::Copy(code) => return Outcome::Copy(code),
                     Row::Edit(code) => {
@@ -6171,6 +6252,17 @@ impl Screen {
         }
     }
 
+    /// The active `FrameButton` hitbox, shared by dispatch and click feedback.
+    pub(crate) fn reset_tile_at(&self, x: f32, y: f32, (w, h): (f32, f32)) -> Option<usize> {
+        if !matches!(self.subscreen, SubScreen::ResetWorld { reset: None, .. }) {
+            return None;
+        }
+        (0..6).find(|&i| {
+            let (tx, ty) = reset_tile((w / 2.0).floor(), reset_content_y(h), i);
+            crate::ui::hovered((x, y), tx, ty, 60.0, 69.0)
+        })
+    }
+
     /// `RealmsMainScreen.leaveClicked`: someone else's Realm only, and only the question:
     /// nothing is sent until Continue.
     fn leave_clicked(&mut self, me: Option<u128>) {
@@ -6399,7 +6491,8 @@ impl Screen {
                     detail: None,
                     detail_job: None,
                     deleting: None,
-                    member_job: Some(spawn(move || client.switch_slot(id, slot).map(drop))),
+                    switching_slot: Some(spawn(move || client.switch_slot(id, slot).map(drop))),
+                    member_job: None,
                     settings: None,
                     players_scroll: crate::ui::Scroll::default(),
                     tier: None,
@@ -6420,34 +6513,19 @@ impl Screen {
                 self.open_reset_world(server, slot, ResetKind::Empty);
                 Outcome::None
             }
-            // RealmsPlayersTab.PlayerEntry.uninvite, answered: the player goes and the
-            // list reads again.
-            Popup::Uninvite { server, player } => {
-                let Some(client) = client() else {
-                    return Outcome::None;
-                };
-                let (id, uuid) = (server.id, player.uuid.clone().unwrap_or_default());
-                self.subscreen = SubScreen::Configure {
-                    server,
-                    tab: ConfigureTab::Players,
-                    subscription: None,
-                    subscription_job: None,
-                    detail: None,
-                    detail_job: None,
-                    deleting: None,
-                    member_job: Some(spawn(move || client.uninvite_player(id, &uuid))),
-                    settings: None,
-                    players_scroll: crate::ui::Scroll::default(),
-                    tier: None,
-                    tier_job: None,
-                    regions: None,
-                    regions_job: None,
-                    saving: None,
-                    error: None,
-                    job: None,
-                };
-                self.start_configure_subscription();
-                self.start_configure_detail();
+            // `RealmsPlayersTab.PlayerEntry.uninvite`: remove immediately when confirmed.
+            Popup::Uninvite { player, parent } => {
+                if let Some(client) = client() {
+                    self.confirm_player_removal(&player, *parent, |id, uuid| {
+                        let _ = spawn(move || {
+                            if let Err(e) = client.uninvite_player(id, &format!("{uuid:032x}")) {
+                                log::warn!("Couldn't uninvite Realm player: {}", e.text());
+                            }
+                        });
+                    });
+                } else {
+                    self.subscreen = *parent;
+                }
                 Outcome::None
             }
             // RealmsSubscriptionTab.deleteRealm: the question was asked over the
@@ -6466,6 +6544,7 @@ impl Screen {
                     detail: None,
                     detail_job: None,
                     deleting: Some(spawn(move || client.delete_realm(id))),
+                    switching_slot: None,
                     member_job: None,
                     settings: None,
                     players_scroll: crate::ui::Scroll::default(),
@@ -6562,21 +6641,10 @@ impl Screen {
                 return Outcome::None;
             }
         }
-        // `RealmsResetWorldScreen`'s tiles are drawn, not widgets: the click is a rectangle.
-        if let SubScreen::ResetWorld { reset, .. } = &self.subscreen {
-            if reset.is_some() {
-                return Outcome::None;
-            }
-            let cx = (w / 2.0).floor();
-            let top = reset_content_y(h);
-            // `FrameButton` is 60 wide and 69 tall (its label is part of the control).
-            let tile = (0..6).find(|i| {
-                let (tx, ty) = reset_tile(cx, top, *i);
-                x >= tx && x < tx + 60.0 && y >= ty && y < ty + 69.0
-            });
-            if let Some(tile) = tile {
-                return self.click(Some(70 + tile as u8), x, y, (w, h));
-            }
+        if let Some(tile) = self.reset_tile_at(x, y, (w, h)) {
+            return self.click(Some(70 + tile as u8), x, y, (w, h));
+        }
+        if matches!(self.subscreen, SubScreen::ResetWorld { .. }) {
             return Outcome::None;
         }
         // `Entry.mouseClicked` checks its two link buttons before the list; the question
@@ -6859,7 +6927,10 @@ impl Screen {
 
     /// `AbstractScrollArea.mouseScrolled` over the product page's list, the template and
     /// upload lists.
-    pub fn wheel(&mut self, delta: f32, cursor: (f32, f32), (_, h): (f32, f32)) {
+    pub fn wheel(&mut self, delta: f32, cursor: (f32, f32), (w, h): (f32, f32)) {
+        if self.wheel_players(delta, cursor, (w, h)) {
+            return;
+        }
         if let SubScreen::AddRealm {
             scroll, content, ..
         } = &mut self.subscreen
@@ -6930,17 +7001,6 @@ impl Screen {
             SubScreen::BackupInfo { backup, .. } => {
                 Some((33.0, h - 33.0, backup.change_list.len() as f32 * 36.0, 36.0))
             }
-            // The players tab's list scrolls from the header row (RealmsPlayersTab).
-            SubScreen::Configure {
-                tab: ConfigureTab::Players,
-                detail: Some(Ok(detail)),
-                ..
-            } => Some((
-                25.0,
-                h - 68.0,
-                17.0 + detail.players.len() as f32 * 36.0,
-                36.0,
-            )),
             _ => None,
         };
         if let Some((top, bottom, content, height)) = scrolled
@@ -6957,13 +7017,6 @@ impl Screen {
                 }
                 SubScreen::RegionPreference { scroll, .. } => {
                     scroll.wheel(delta, height / 2.0, top, bottom, content);
-                }
-                SubScreen::Configure {
-                    tab: ConfigureTab::Players,
-                    players_scroll,
-                    ..
-                } => {
-                    players_scroll.wheel(delta, height / 2.0, top, bottom, content);
                 }
                 _ => {}
             }
@@ -7220,30 +7273,7 @@ impl Screen {
                         None,
                     ));
                 }
-                // RealmsPlayersTab: each row's op toggle (make or remove, by the
-                // player's state) and Remove, chained from the row's right edge - each
-                // button 16 wider than its label (`SpriteIconButton`), 20 tall at the
-                // row's middle; then Invite Player.
-                if *tab == ConfigureTab::Players && matches!(detail, Some(Ok(_))) {
-                    // The rows' buttons as the draw laid them out; the sprites sit to
-                    // the right of each label (the port's trailing slot).
-                    for ([bx, by, bw, _bh], id) in self.players_button_rects.borrow().iter() {
-                        let (label, icon) = match id % 3 {
-                            0 => (
-                                t("mco.configure.world.invites.normal.tooltip"),
-                                "player_list/make_operator",
-                            ),
-                            1 => (
-                                t("mco.configure.world.invites.ops.tooltip"),
-                                "player_list/remove_operator",
-                            ),
-                            _ => (
-                                t("mco.configure.world.invites.remove.tooltip"),
-                                "player_list/remove_player",
-                            ),
-                        };
-                        buttons.push((*bx, *by, *bw, label, true, *id, Some((icon, 8.0))));
-                    }
+                if self.players_ready() {
                     // `init`'s actions row: Invite Player and the invite codes, two
                     // default-width buttons 8 apart, bottom-aligned under the list.
                     // The tab's actions row: 8 under the list's `contentHeight - 36`
@@ -7976,7 +8006,6 @@ impl Screen {
         buttons
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
         batch: &mut HudBatch,
@@ -7987,12 +8016,26 @@ impl Screen {
         w: f32,
         h: f32,
         list_focused: bool,
+        phases: &mut dyn FnMut(crate::screen_draw::RenderPhase, &mut HudBatch),
     ) {
         let (w, h) = (w.ceil(), h.ceil());
         let cx = (w / 2.0).floor();
         let mid = (h / 2.0).floor();
         let t = crate::lang::get;
         crate::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
+        // Popup underlays and the configure tab strip are part of the active
+        // screen's background; report only after their final background paint.
+        match &self.subscreen {
+            SubScreen::Configure { .. } => {}
+            SubScreen::Popup(popup)
+                if !matches!(popup, Popup::Uninvite { .. } | Popup::OpenLink { .. }) => {}
+            SubScreen::Backups {
+                restore_job,
+                download_task,
+                ..
+            } if restore_job.is_some() || download_task.is_some() => {}
+            _ => phases(crate::screen_draw::RenderPhase::Background, batch),
+        }
 
         match &self.subscreen {
             SubScreen::JoinCode { code, error, job } => {
@@ -8040,13 +8083,16 @@ impl Screen {
                     GREY,
                     true,
                 );
-                caret.draw(
+                let rect = [cx - 100.0, content_y + 13.0, 200.0, 20.0];
+                let hovered = crate::ui::hovered(cursor, rect[0], rect[1], rect[2], rect[3]);
+                caret.draw_hovered(
                     batch,
                     atlas,
                     (REALMS_INVITE_CODE, code, 32),
-                    [cx - 100.0, content_y + 13.0, 200.0, 20.0],
+                    rect,
                     true,
                     focused_at,
+                    hovered,
                 );
                 // `EditBox.setHint` draws only while the box is not focused; this screen
                 // focuses the box on open, so the hint never shows.
@@ -8246,6 +8292,7 @@ impl Screen {
                 // the dots show. Nothing of the list may leak through behind them.
                 if restore_job.is_some() || download_task.is_some() {
                     crate::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
+                    phases(crate::screen_draw::RenderPhase::Background, batch);
                     let top = task_stack_top((w, h));
                     realms_logo(batch, atlas, cx, top);
                     let title = if download_task.is_some() {
@@ -8485,7 +8532,7 @@ impl Screen {
                         15.0,
                         0xFF80_8080,
                     );
-                    let percent = format!("{:.1}", percentage * 100.0);
+                    let percent = transfer_percent(percentage);
                     centered(
                         batch,
                         atlas,
@@ -8601,7 +8648,6 @@ impl Screen {
                 subscription,
                 detail,
                 settings,
-                players_scroll,
                 tier,
                 regions,
                 saving,
@@ -8623,6 +8669,7 @@ impl Screen {
                     16.0,
                     u32::MAX,
                 );
+                phases(crate::screen_draw::RenderPhase::Background, batch);
                 let (bar_x, tab_w) = tab_geometry(w);
                 let now = crate::hud_overlays::now_ms();
                 for (i, which) in ConfigureTab::ALL.iter().enumerate() {
@@ -9004,123 +9051,10 @@ impl Screen {
                             u32::MAX,
                         ),
                     },
+                    ConfigureTab::Players if self.players_ready() => {
+                        self.draw_players(batch, atlas, cursor, (w, h), list_focused);
+                    }
                     ConfigureTab::Players => match detail {
-                        Some(Ok(detail)) => {
-                            // `RealmsPlayersTab`: its `GridLayout` places the list in the
-                            // tab area's first row (`contentHeight - 36` tall) with the
-                            // 28-tall actions row 8 under it; the 1/6 alignment puts the
-                            // list at 25, its first entry at 27, the 17-tall "Invited: N"
-                            // header next and the 36-tall player rows from 44. The list
-                            // draws no band or separators (both overrides are empty).
-                            let rx = ((w - 300.0) / 2.0).floor();
-                            let list_top = 25.0;
-                            let list_bottom = list_top + (h - 93.0);
-                            let top = 27.0;
-                            let heading = Text::translate(
-                                "mco.configure.world.invited.number",
-                                &[Text::literal(detail.players.len().to_string())],
-                            )
-                            .underlined();
-                            // `invitedWidget.getWidth()`: the formatted message's width.
-                            let hw = HudBatch::text_width(
-                                atlas,
-                                &crate::lang::tr(
-                                    "mco.configure.world.invited.number",
-                                    &[&detail.players.len() as &dyn std::fmt::Display],
-                                ),
-                            );
-                            batch.text_styled(
-                                atlas,
-                                &heading,
-                                rx + 150.0 - (hw / 2.0).floor(),
-                                top + 4.0,
-                                u32::MAX,
-                                true,
-                            );
-                            // `InvitedObjectSelectionList`: rows of 36 from the header's
-                            // 17; the scroll keeps the lower players reachable.
-                            // `PlayerEntry`: each row's op toggle and Remove, chained
-                            // from the row's right edge - each 16 wider than its label,
-                            // 20 tall at the row's middle; the op toggle swaps its
-                            // sprite and label with the player's state.
-                            let mut rects = Vec::new();
-                            for (i, player) in detail.players.iter().enumerate() {
-                                let row_y = top + 17.0 + i as f32 * 36.0 - players_scroll.amount;
-                                if row_y + 36.0 <= list_top || row_y >= list_bottom {
-                                    continue;
-                                }
-                                let id = 100 + i as u8 * 3;
-                                let (op_key, op_icon) = if player.operator {
-                                    (
-                                        "mco.configure.world.invites.ops.tooltip",
-                                        "player_list/remove_operator",
-                                    )
-                                } else {
-                                    (
-                                        "mco.configure.world.invites.normal.tooltip",
-                                        "player_list/make_operator",
-                                    )
-                                };
-                                let _ = op_icon;
-                                let op_label = t(op_key);
-                                let remove_label = t("mco.configure.world.invites.remove.tooltip");
-                                let op_w = 16.0 + HudBatch::text_width(atlas, &op_label);
-                                let remove_w = 16.0 + HudBatch::text_width(atlas, &remove_label);
-                                // `getContentRight()` is the row's right edge - 2.
-                                let remove_x = rx + 298.0 - remove_w;
-                                let remove_y = row_y + 8.0;
-                                if row_y + 36.0 > list_top {
-                                    rects.push(([remove_x, remove_y, remove_w, 20.0], id + 2));
-                                    rects.push((
-                                        [remove_x - op_w - 8.0, remove_y, op_w, 20.0],
-                                        if player.operator { id + 1 } else { id },
-                                    ));
-                                }
-                            }
-                            *self.players_button_rects.borrow_mut() = rects;
-                            let first = batch.vertices.len();
-                            for (i, player) in detail.players.iter().enumerate() {
-                                let row_y = top + 17.0 + i as f32 * 36.0 - players_scroll.amount;
-                                if row_y + 36.0 <= list_top || row_y >= list_bottom {
-                                    continue;
-                                }
-                                // `PlayerEntry.extractContent`: the 32px face at the
-                                // content origin, the name at contentX + 40 centred in
-                                // the row — grey before accepting, green while online,
-                                // white otherwise.
-                                let face =
-                                    self.face_sprite(batch, atlas, player.uuid.as_deref(), i);
-                                batch.sprite_scaled(
-                                    atlas,
-                                    face.as_deref().unwrap_or("misc/unknown_server"),
-                                    rx + 2.0,
-                                    row_y + 2.0,
-                                    32.0,
-                                    32.0,
-                                    u32::MAX,
-                                );
-                                let color = if !player.accepted {
-                                    GREY
-                                } else if player.online {
-                                    0xFF00_FF00
-                                } else {
-                                    u32::MAX
-                                };
-                                let text_y = row_y + 2.0 + 16.0 - 4.0;
-                                batch.text(atlas, &player.name, rx + 42.0, text_y, color, true);
-                            }
-                            let content = detail.players.len() as f32 * 36.0 + 17.0;
-                            batch.clip_since(first, rx, list_top, rx + 300.0, list_bottom);
-                            crate::ui::scrollbar(
-                                batch,
-                                atlas,
-                                rx + 308.0,
-                                list_top,
-                                list_bottom,
-                                content,
-                                players_scroll.amount,
-                            );
-                        }
                         Some(Err(e)) => {
                             for (i, line) in
                                 wrap_lines(&e.text(), atlas, w - 40.0).iter().enumerate()
@@ -9128,7 +9062,7 @@ impl Screen {
                                 centered(batch, atlas, line, cx, 60.0 + i as f32 * 10.0, RED);
                             }
                         }
-                        None => centered(
+                        None | Some(Ok(_)) => centered(
                             batch,
                             atlas,
                             &t("mco.configure.world.loading"),
@@ -9168,14 +9102,22 @@ impl Screen {
                                 true,
                             );
                             let name_rect = [left, widget_y(0), 212.0, 20.0];
-                            caret.draw_color(
+                            let hovered = crate::ui::hovered(
+                                cursor,
+                                name_rect[0],
+                                name_rect[1],
+                                name_rect[2],
+                                name_rect[3],
+                            ) && (view_top..view_bottom).contains(&cursor.1);
+                            caret.draw_color_hovered(
                                 batch,
                                 atlas,
-                                (REALMS_SETTINGS_NAME, &draft.name, 32),
+                                (REALMS_SETTINGS_NAME, &draft.name, SETTINGS_FIELD_MAX_UNITS),
                                 name_rect,
                                 !draft.on_description,
                                 focused_at,
                                 if name_ok { 0xFFE0_E0E0 } else { 0xFFDF_5050 },
+                                hovered,
                             );
                             // The validation tooltip is drawn by `draw_tooltip`, after
                             // every widget and the scrollbar.
@@ -9187,13 +9129,26 @@ impl Screen {
                                 GREY,
                                 true,
                             );
-                            caret.draw(
+                            let desc_rect = [left, widget_y(1), 212.0, 20.0];
+                            let hovered = crate::ui::hovered(
+                                cursor,
+                                desc_rect[0],
+                                desc_rect[1],
+                                desc_rect[2],
+                                desc_rect[3],
+                            ) && (view_top..view_bottom).contains(&cursor.1);
+                            caret.draw_hovered(
                                 batch,
                                 atlas,
-                                (REALMS_SETTINGS_DESC, &draft.description, 32),
-                                [left, widget_y(1), 212.0, 20.0],
+                                (
+                                    REALMS_SETTINGS_DESC,
+                                    &draft.description,
+                                    SETTINGS_FIELD_MAX_UNITS,
+                                ),
+                                desc_rect,
                                 draft.on_description,
                                 focused_at,
+                                hovered,
                             );
                             if let Some(Ok(config)) = tier.as_ref() {
                                 // `createDistanceOption`: a slider over the range, its value
@@ -9495,13 +9450,16 @@ impl Screen {
                     u32::MAX,
                     true,
                 );
-                caret.draw(
+                let rect = [cx - 75.0, content_top + 13.0, 150.0, 20.0];
+                let hovered = crate::ui::hovered(cursor, rect[0], rect[1], rect[2], rect[3]);
+                caret.draw_hovered(
                     batch,
                     atlas,
                     (REALMS_SLOT_NAME, name, 32),
-                    [cx - 75.0, content_top + 13.0, 150.0, 20.0],
+                    rect,
                     true,
                     focused_at,
+                    hovered,
                 );
                 let off = *spawn_protection == 0;
                 let label = crate::lang::tr(
@@ -9783,13 +9741,16 @@ impl Screen {
                     GREY,
                     true,
                 );
-                caret.draw(
+                let rect = [cx - 100.0, 76.0, 200.0, 20.0];
+                let hovered = crate::ui::hovered(cursor, rect[0], rect[1], rect[2], rect[3]);
+                caret.draw_hovered(
                     batch,
                     atlas,
                     (REALMS_PLAYER_NAME, name, 32),
-                    [cx - 100.0, 76.0, 200.0, 20.0],
+                    rect,
                     true,
                     focused_at,
+                    hovered,
                 );
                 // `showMessage`: the inviting text is grey (-6250336), an error red.
                 let status = if job.is_some() {
@@ -10082,6 +10043,7 @@ impl Screen {
                         rgba(16, 16, 16, 255),
                     );
                 }
+                phases(crate::screen_draw::RenderPhase::Background, batch);
                 let mut y = top;
                 let heading = Text::literal(title.clone()).bold();
                 let tw = HudBatch::text_width(atlas, title);
@@ -10170,6 +10132,7 @@ impl Screen {
                         detail: detail.clone(),
                         detail_job: None,
                         deleting: None,
+                        switching_slot: None,
                         member_job: None,
                         settings: Some(settings.clone()),
                         players_scroll: crate::ui::Scroll::default(),
@@ -10240,7 +10203,17 @@ impl Screen {
                 if let Some(subscreen) = underlay {
                     let mut parent = self.clone();
                     parent.subscreen = subscreen;
-                    parent.draw(batch, atlas, caret, focused_at, cursor, w, h, list_focused);
+                    parent.draw(
+                        batch,
+                        atlas,
+                        caret,
+                        focused_at,
+                        cursor,
+                        w,
+                        h,
+                        list_focused,
+                        &mut |_, _| {},
+                    );
                 }
                 // `PopupScreen`: the dimmed background, the `popup/background` panel — the
                 // 250-wide default minus its 18 border on each side, so 214 of content —
@@ -10319,6 +10292,7 @@ impl Screen {
                         rgba(16, 16, 16, 255),
                     );
                 }
+                phases(crate::screen_draw::RenderPhase::Background, batch);
                 let heading = Text::translate(title, &[]).bold();
                 let tw = HudBatch::text_width(atlas, &t(title));
                 batch.text_styled(atlas, &heading, cx - (tw / 2.0).floor(), top, color, true);
@@ -10440,42 +10414,16 @@ impl Screen {
                     let content_y = reset_content_y(h);
                     for (i, (label, image)) in tiles.iter().enumerate() {
                         let (x, y) = reset_tile(cx, content_y, i);
-                        // The control is 60x69: the frame plus its label.
-                        let hover = crate::ui::hovered(cursor, x, y, 60.0, 69.0);
-                        let frame = if hover { 0xFF90_9090 } else { u32::MAX };
-                        batch.fill(atlas, x + 2.0, y + 2.0, 56.0, 56.0, 0xFF20_2020);
-                        // `FrameButton`: the picture inside `widget/slot_frame`.
-                        crate::ui::blit_sprite(
+                        let rect = [x, y, 60.0, 69.0];
+                        crate::ui::frame_button::draw(
                             batch,
                             atlas,
+                            [x, y],
+                            &Text::tr(label, &[]),
                             image,
-                            x + 2.0,
-                            y + 2.0,
-                            56.0,
-                            56.0,
-                            frame,
-                        );
-                        crate::ui::blit_sprite(
-                            batch,
-                            atlas,
-                            "gui/sprites/widget/slot_frame",
-                            x,
-                            y,
-                            60.0,
-                            60.0,
-                            frame,
-                        );
-                        let color = if hover { GREY } else { u32::MAX };
-                        let text = t(label);
-                        let width = HudBatch::text_width(atlas, &text);
-                        // `FrameButton.extractContents`: `centeredText(..., x + 28, y - 14)`.
-                        batch.text(
-                            atlas,
-                            &text,
-                            x + 28.0 - (width / 2.0).floor(),
-                            y - 14.0,
-                            color,
                             true,
+                            crate::ui::hovered(cursor, x, y, rect[2], rect[3]),
+                            crate::widgets::narration_focused(rect),
                         );
                     }
                 }
@@ -10773,13 +10721,16 @@ impl Screen {
                     u32::MAX,
                     true,
                 );
-                caret.draw(
+                let rect = [left, content_y + 13.0, 210.0, 20.0];
+                let hovered = crate::ui::hovered(cursor, rect[0], rect[1], rect[2], rect[3]);
+                caret.draw_hovered(
                     batch,
                     atlas,
                     (REALMS_CREATE_NAME, name, 32),
-                    [left, content_y + 13.0, 210.0, 20.0],
+                    rect,
                     !*on_description,
                     focused_at,
+                    hovered,
                 );
                 batch.text(
                     atlas,
@@ -10789,13 +10740,16 @@ impl Screen {
                     u32::MAX,
                     true,
                 );
-                caret.draw(
+                let rect = [left, content_y + 54.0, 210.0, 20.0];
+                let hovered = crate::ui::hovered(cursor, rect[0], rect[1], rect[2], rect[3]);
+                caret.draw_hovered(
                     batch,
                     atlas,
                     (REALMS_CREATE_DESC, description, 32),
-                    [left, content_y + 54.0, 210.0, 20.0],
+                    rect,
                     *on_description,
                     focused_at,
+                    hovered,
                 );
                 if let Some(e) = error {
                     for (i, line) in wrap_lines(e, atlas, w - 40.0).iter().enumerate() {
@@ -10821,13 +10775,16 @@ impl Screen {
                     0.0,
                     u32::MAX,
                 );
-                caret.draw(
+                let rect = [cx - 100.0, 13.0, 200.0, 20.0];
+                let hovered = crate::ui::hovered(cursor, rect[0], rect[1], rect[2], rect[3]);
+                caret.draw_hovered(
                     batch,
                     atlas,
                     (REALMS_UPLOAD_SEARCH, query, 32),
-                    [cx - 100.0, 13.0, 200.0, 20.0],
+                    rect,
                     true,
                     focused_at,
+                    hovered,
                 );
                 if query.is_empty() {
                     batch.text(
@@ -11004,7 +10961,7 @@ impl Screen {
                         15.0,
                         0xFF80_8080,
                     );
-                    let percent = format!("{:.1}", percentage * 100.0);
+                    let percent = transfer_percent(percentage);
                     centered(
                         batch,
                         atlas,
@@ -11069,100 +11026,6 @@ impl Screen {
             }
             SubScreen::Main => self.draw_main(batch, atlas, cursor, w, h, list_focused),
         }
-    }
-
-    /// `RealmsMainScreen.NotificationMessageEntry`: the info sprite, the message centred in
-    /// the 220 the 40-wide margins leave, the dismiss cross and the open-link button.
-    /// Returns the entry's height, which moves the servers below it.
-    fn draw_notice(
-        &self,
-        batch: &mut HudBatch,
-        atlas: &HudAtlas,
-        cursor: (f32, f32),
-        rx: f32,
-        top: f32,
-        bottom: f32,
-    ) -> f32 {
-        let Some(notification) = self.notice() else {
-            self.notice_height.set(0.0);
-            return 0.0;
-        };
-        let lines = self.notice_lines(atlas);
-        // `MultiLineTextWidget`'s line height is 9 (`wordWrapHeight`).
-        let message_height = lines.len() as f32 * 9.0;
-        // `addEntriesForNotification`: HEIGHT_WITHOUT_TEXT 38 plus the wrapped message.
-        let height = 38.0 + message_height;
-        let y = top + 2.0;
-        self.notice_height.set(height);
-        // The list scrolled the entry out of view: nothing draws, nothing clicks.
-        if y + height <= top || y >= bottom {
-            self.notice_rects.set([[0.0; 4]; 2]);
-            return height;
-        }
-        // The grid starts at the entry's content origin: the entry's own +2.
-        let content_x = rx + 2.0;
-        // `ImageWidget.sprite(20, 20, icon/info)`, padded 7.
-        crate::ui::blit_sprite(
-            batch,
-            atlas,
-            "gui/sprites/icon/info",
-            content_x + 7.0,
-            y + 7.0,
-            20.0,
-            20.0,
-            u32::MAX,
-        );
-        // Row 0's height is the icon's 27 or the text frame's 7 + message; the text is
-        // centred in `textWidth` (300 - 80) from the content's 40.
-        let row_height = 27.0_f32.max(7.0 + message_height);
-        for (i, line) in lines.iter().enumerate() {
-            let width = HudBatch::text_width(atlas, line);
-            batch.text(
-                atlas,
-                line,
-                content_x + 40.0 + ((ROW_WIDTH - 80.0 - width) / 2.0).floor(),
-                y + 7.0 + i as f32 * 9.0,
-                u32::MAX,
-                true,
-            );
-        }
-        // `VisitUrl.buildOpenLinkButton`: 150 wide, 4 below row 0, centred in the text
-        // frame's 220.
-        let button = [
-            content_x + 40.0 + ((ROW_WIDTH - 80.0 - 150.0) / 2.0).floor(),
-            y + row_height + 4.0,
-            150.0,
-            20.0,
-        ];
-        let label = Text::literal(notification.visit_button_text());
-        let hovered = crate::ui::hovered(cursor, button[0], button[1], button[2], button[3]);
-        crate::ui::button(
-            batch, atlas, button[0], button[1], button[2], button[3], &label, true, hovered,
-        );
-        // `CrossButton`: 14x14, padded 7 from the content's right and top.
-        let dismiss = [content_x + ROW_WIDTH - 7.0 - 14.0, y + 7.0, 14.0, 14.0];
-        if notification.dismissable {
-            let hovered =
-                crate::ui::hovered(cursor, dismiss[0], dismiss[1], dismiss[2], dismiss[3]);
-            let sprite = if hovered {
-                "gui/sprites/widget/cross_button_highlighted"
-            } else {
-                "gui/sprites/widget/cross_button"
-            };
-            crate::ui::blit_sprite(
-                batch,
-                atlas,
-                sprite,
-                dismiss[0],
-                dismiss[1],
-                dismiss[2],
-                dismiss[3],
-                u32::MAX,
-            );
-        }
-        self.notice_rects.set([button, dismiss]);
-        self.notice_height.set(height);
-        height
     }
 
     fn draw_main(
@@ -11806,1172 +11669,4 @@ fn task_stack_top((_, h): (f32, f32)) -> f32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn server(id: i64, owner_uuid: Option<&str>) -> RealmServer {
-        RealmServer {
-            id,
-            name: "Friends".into(),
-            state: "OPEN".into(),
-            owner_uuid: owner_uuid.map(str::to_owned),
-            active_slot: 1,
-            ..Default::default()
-        }
-    }
-
-    fn listed(servers: Vec<RealmServer>) -> Screen {
-        Screen {
-            state: FetchState::Loaded(servers),
-            subscreen: SubScreen::Main,
-            selected: Some(0),
-            joining: None,
-            leaving: None,
-            last_click: None,
-            saves: None,
-            news_link: None,
-            news_job: None,
-            news_unread: false,
-            pending_invites: 0,
-            pending_invites_job: None,
-            join_width: std::cell::Cell::new(90.0),
-            pdp_row: None,
-            list_clicked: false,
-            link_buttons: std::cell::Cell::new([(0.0, 0.0); 3]),
-            terms_link: std::cell::Cell::new([0.0; 4]),
-            notifications: Vec::new(),
-            notifications_job: None,
-            handled_seen: Vec::new(),
-            dismiss_job: None,
-            notice_rects: std::cell::Cell::new([[0.0; 4]; 2]),
-            notice_height: std::cell::Cell::new(0.0),
-            notice_buttons: std::cell::Cell::new([[0.0; 4]; 2]),
-            popup_buttons: std::cell::Cell::new([[0.0; 4]; 2]),
-            main_scroll: crate::ui::Scroll::default(),
-            subscription_buttons: std::cell::Cell::new((0.0, 0.0)),
-            players_button_rects: std::cell::RefCell::new(Vec::new()),
-            backup_row_buttons: std::cell::RefCell::new(Vec::new()),
-            settings_scroll: crate::ui::Scroll::default(),
-            settings_slider: None,
-            other_slider: None,
-            after_save: None,
-            redirect_to_pdp: false,
-            template_link_rect: std::cell::Cell::new([0.0; 4]),
-            trial: false,
-            trial_job: None,
-            live_players: std::collections::HashMap::new(),
-            live_job: None,
-            last_list_refresh: Instant::now(),
-            last_pending_refresh: Instant::now(),
-            last_news_refresh: Instant::now(),
-            region_screen_requested: false,
-            template_images: std::cell::RefCell::new(std::collections::HashMap::new()),
-            world_icons: std::cell::RefCell::new(std::collections::HashMap::new()),
-            skin_workers: SkinWorkers {
-                profiles: std::sync::Arc::new(std::sync::Mutex::new(crate::skins::Resolver::new())),
-                downloads: std::sync::Arc::new(std::sync::Mutex::new(
-                    crate::skins::Downloader::new(std::env::temp_dir().join("horizon-test-skins")),
-                )),
-            },
-            skin_faces: std::cell::RefCell::new(std::collections::HashMap::new()),
-        }
-    }
-
-    fn notice(uuid: &str) -> RealmsNotification {
-        RealmsNotification {
-            uuid: uuid.to_owned(),
-            dismissable: true,
-            seen: false,
-            kind: "visitUrl".into(),
-            url: Some("https://realms.example/notice".into()),
-            button_text: None,
-            message: None,
-            title: None,
-            image: None,
-            url_button: None,
-        }
-    }
-
-    /// `RealmsMainScreen`: a notification alone makes the list, and the first `visitUrl` is
-    /// its entry; it is answered seen once (`handledSeenNotifications`).
-    #[test]
-    fn the_lists_first_visit_url_is_answered_seen_once() {
-        let mut screen = listed(Vec::new());
-        screen.notifications = vec![notice("a"), notice("b")];
-        assert_eq!(screen.layout_state(), LayoutState::List);
-        screen.mark_notifications_seen();
-        assert_eq!(screen.handled_seen, vec!["a".to_owned()]);
-        screen.mark_notifications_seen();
-        assert_eq!(screen.handled_seen, vec!["a".to_owned()], "once");
-        // An infoPopup is not the list's entry.
-        let mut info = notice("c");
-        info.kind = "infoPopup".into();
-        screen.notifications = vec![info];
-        assert!(screen.notice().is_none());
-    }
-
-    /// `RealmsMainScreen.dismissNotification`: a dismissable entry leaves at once; without a
-    /// session no request goes out.
-    #[test]
-    fn dismissing_a_notification_takes_it_off_the_list() {
-        let mut screen = listed(Vec::new());
-        screen.notifications = vec![notice("a")];
-        screen.dismiss_notification("a");
-        assert!(screen.notifications.is_empty());
-        assert!(screen.dismiss_job.is_none());
-    }
-
-    #[test]
-    fn join_addresses_need_a_host_and_a_numeric_port() {
-        for good in [
-            "1.2.3.4:25565",
-            "eu-west.realms.example:30001",
-            "[2001:db8::1]:25565",
-            " a.b:1 ",
-        ] {
-            assert_eq!(
-                connect_address(good).as_deref(),
-                Some(good.trim()),
-                "{good}"
-            );
-        }
-        for bad in [
-            "",
-            ":25565",
-            "1.2.3.4",
-            "1.2.3.4:",
-            "1.2.3.4:http",
-            "1.2.3.4:65536",
-            "1.2.3.4:0",
-            "1.2.3.4:-1",
-            "https://1.2.3.4:25565",
-            "tcp://host:25565",
-            "user@host:25565",
-            "host/path:25565",
-            "2001:db8::1:25565",
-            "[]:25565",
-            "host name:25565",
-        ] {
-            assert_eq!(connect_address(bad), None, "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn leave_asks_first_and_cancel_leaves_nothing() {
-        const ME: u128 = 0x0123_4567_89ab_cdef_0123_4567_89ab_cdef;
-        let theirs = server(7, Some("fedcba9876543210fedcba9876543210"));
-        // Our own Realm: no question, nothing to leave.
-        let mut screen = listed(vec![server(7, Some("0123456789abcdef0123456789abcdef"))]);
-        screen.leave_clicked(Some(ME));
-        assert!(matches!(screen.subscreen, SubScreen::Main));
-
-        // Someone else's: the first click only asks.
-        let mut screen = listed(vec![theirs.clone()]);
-        screen.leave_clicked(Some(ME));
-        assert!(matches!(&screen.subscreen, SubScreen::Popup(Popup::Leave(s)) if *s == theirs));
-        assert!(screen.leaving.is_none());
-        let ids: Vec<u8> = screen.buttons(800.0, 600.0).iter().map(|b| b.5).collect();
-        assert_eq!(ids, [50, 51]);
-
-        // Cancel goes back with nothing sent and the Realm still selected.
-        let _ = screen.click(Some(51), 0.0, 0.0, (800.0, 600.0));
-        assert!(matches!(screen.subscreen, SubScreen::Main));
-        assert!(screen.leaving.is_none());
-        assert_eq!(screen.selected, Some(0));
-
-        // Escape closes the question too.
-        screen.leave_clicked(Some(ME));
-        assert!(!screen.escape());
-        assert!(matches!(screen.subscreen, SubScreen::Main));
-        assert!(screen.leaving.is_none());
-
-        // Signed out: no question at all.
-        screen.leave_clicked(None);
-        assert!(matches!(screen.subscreen, SubScreen::Main));
-    }
-
-    #[test]
-    fn the_pack_question_connects_only_after_continue_with_the_pack_queued() {
-        let pack = RealmsPack {
-            address: "9.8.7.6:25565".into(),
-            id: 5,
-            url: "https://packs.test/p.zip".into(),
-            hash: "0".repeat(40),
-        };
-        let mut screen = listed(vec![]);
-        screen.subscreen = SubScreen::Popup(Popup::ResourcePack { pack: pack.clone() });
-        let _ = screen.click(Some(51), 0.0, 0.0, (800.0, 600.0));
-        assert!(matches!(screen.subscreen, SubScreen::Main));
-
-        screen.subscreen = SubScreen::Popup(Popup::ResourcePack { pack: pack.clone() });
-        let outcome = screen.click(Some(50), 0.0, 0.0, (800.0, 600.0));
-        assert!(matches!(outcome, Outcome::Connect(ref a) if a == "9.8.7.6:25565"));
-        assert_eq!(take_pending_pack("other:1"), None);
-        // A taken pack is gone, whatever the address.
-        assert_eq!(take_pending_pack("9.8.7.6:25565"), None);
-
-        screen.subscreen = SubScreen::Popup(Popup::ResourcePack { pack: pack.clone() });
-        let _ = screen.click(Some(50), 0.0, 0.0, (800.0, 600.0));
-        assert_eq!(take_pending_pack("9.8.7.6:25565"), Some(pack));
-    }
-
-    #[test]
-    fn a_join_answer_becomes_a_checked_connect_or_the_pack_question() {
-        let mut screen = listed(vec![server(7, None)]);
-        let answer = |address: &str, pack: bool| RealmAddress {
-            address: Some(address.into()),
-            resource_pack_url: pack.then(|| "https://packs.test/p.zip".into()),
-            resource_pack_hash: pack.then(|| "ab".repeat(20)),
-        };
-        let start = |screen: &mut Screen, result: Result<RealmAddress, RealmsError>| {
-            let job = Arc::new(Mutex::new(Some(result)));
-            screen.joining = Some((job, Arc::new(AtomicBool::new(false))));
-            screen.subscreen = SubScreen::Connecting {
-                server: server(7, None),
-                error: None,
-                last: Box::new(SubScreen::Main),
-            };
-            screen.poll()
-        };
-        assert!(
-            matches!(start(&mut screen, Ok(answer("1.2.3.4:25565", false))), Outcome::Connect(a) if a == "1.2.3.4:25565")
-        );
-        assert!(matches!(screen.subscreen, SubScreen::Main));
-
-        assert!(matches!(
-            start(&mut screen, Ok(answer("http://evil:25565", false))),
-            Outcome::None
-        ));
-        // `LongRunningTask.error` replaces the connecting screen with the generic error
-        // screen; its OK returns to the list.
-        assert!(matches!(
-            screen.subscreen,
-            SubScreen::Error { ref next, .. } if matches!(**next, SubScreen::Main)
-        ));
-
-        assert!(matches!(
-            start(&mut screen, Ok(answer("1.2.3.4:25565", true))),
-            Outcome::None
-        ));
-        match &screen.subscreen {
-            SubScreen::Popup(Popup::ResourcePack { pack }) => {
-                assert_eq!(pack.address, "1.2.3.4:25565");
-                assert_eq!(pack.id, pack_id(&server(7, None)));
-            }
-            other => panic!("{other:?}"),
-        }
-
-        assert!(matches!(
-            start(&mut screen, Err(RealmsError::Timeout)),
-            Outcome::None
-        ));
-        // `LongRunningTask.error` replaces the connecting screen with the generic error
-        // screen; its OK returns to the list.
-        assert!(matches!(
-            screen.subscreen,
-            SubScreen::Error { ref next, .. } if matches!(**next, SubScreen::Main)
-        ));
-    }
-
-    /// `GetServerDetailsTask`: a 6002 answer shows `RealmsTermsScreen`, and Disagree
-    /// returns to the screen the join started from.
-    #[test]
-    fn a_6002_join_shows_the_terms_and_disagree_goes_back() {
-        let mut screen = listed(vec![server(7, None)]);
-        let job = Arc::new(Mutex::new(Some(Err(RealmsError::Service {
-            status: 400,
-            code: Some(6002),
-            reason: None,
-            message: None,
-        }))));
-        screen.joining = Some((job, Arc::new(AtomicBool::new(false))));
-        screen.subscreen = SubScreen::Connecting {
-            server: server(7, None),
-            error: None,
-            last: Box::new(SubScreen::Main),
-        };
-        assert!(matches!(screen.poll(), Outcome::None));
-        assert!(matches!(screen.subscreen, SubScreen::Terms { .. }));
-        // `RealmsTermsScreen.init`: Agree and Disagree are 23 and 24; Disagree is the
-        // screen the join started from.
-        let buttons = screen.buttons(800.0, 600.0);
-        assert!(buttons.iter().any(|b| b.5 == 23));
-        assert!(buttons.iter().any(|b| b.5 == 24));
-        assert!(matches!(
-            screen.click(Some(24), 0.0, 0.0, (800.0, 600.0)),
-            Outcome::None
-        ));
-        assert!(matches!(screen.subscreen, SubScreen::Main));
-    }
-
-    #[test]
-    fn cancelling_a_join_aborts_its_worker() {
-        let mut screen = listed(vec![server(7, None)]);
-        let aborted = Arc::new(AtomicBool::new(false));
-        screen.joining = Some((Arc::new(Mutex::new(None)), Arc::clone(&aborted)));
-        screen.subscreen = SubScreen::Connecting {
-            server: server(7, None),
-            error: None,
-            last: Box::new(SubScreen::Main),
-        };
-        let _ = screen.click(Some(52), 0.0, 0.0, (800.0, 600.0));
-        assert!(aborted.load(Ordering::Relaxed));
-        assert!(screen.joining.is_none());
-        assert!(matches!(screen.subscreen, SubScreen::Main));
-    }
-
-    #[test]
-    fn pack_ids_are_javas_name_uuids() {
-        // UUID.nameUUIDFromBytes("realms:Friends:1"): MD5 with the version-3 bits,
-        // computed outside Rust.
-        assert_eq!(
-            horizon_protocol::crypto::uuid_string(pack_id(&server(7, None))),
-            "9b833ced-6630-3283-b4a6-778948c32b5f"
-        );
-    }
-
-    #[test]
-    fn without_a_session_nothing_is_requested() {
-        let screen = Screen::new();
-        assert!(matches!(screen.state, FetchState::Unauthenticated));
-        let buttons = screen.buttons(800.0, 600.0);
-        let enabled = |id| buttons.iter().find(|b| b.5 == id).map(|b| b.4);
-        assert_eq!(enabled(14), Some(false), "Join Realm");
-        assert_eq!(enabled(15), Some(false), "invites");
-    }
-
-    /// `InviteCodeExpiration.closestTo`: an existing expiration reads back as the choice
-    /// nearest to the time left.
-    #[test]
-    fn an_expiration_reads_back_as_the_closest_choice() {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
-        assert_eq!(closest_expiration(now + 30 * 60 * 1000), 0);
-        assert_eq!(closest_expiration(now + 60 * 60 * 1000), 1);
-        assert_eq!(closest_expiration(now + 6 * 24 * 60 * 60 * 1000), 5);
-        // A week is the longest timed choice: anything further reads back as it. (The
-        // "never" row is the fallback for a code with no expiration, not a nearest.)
-        assert_eq!(closest_expiration(now + 30 * 24 * 60 * 60 * 1000), 5);
-    }
-
-    /// `RealmsSettingsTab.updateData`: the draft starts from the Realm's own name,
-    /// description and region preference; a Realm without one is automatic by owner
-    /// (`RegionSelectionPreferenceDto.DEFAULT`), and only a manual choice sends its region.
-    #[test]
-    fn the_settings_draft_starts_from_the_realm() {
-        let server: RealmServer = serde_json::from_str(
-            r#"{"id":7,"name":"Mine","motd":"Hello",
-                "regionSelectionPreference":{"regionSelectionPreference":2,"preferredRegion":"EastUs2"}}"#,
-        )
-        .unwrap();
-        let mut draft = SettingsDraft::of(&server);
-        assert_eq!(
-            (draft.name.as_str(), draft.description.as_str()),
-            ("Mine", "Hello")
-        );
-        assert_eq!(
-            (draft.preference, draft.region.as_deref()),
-            (2, Some("EastUs2"))
-        );
-        draft.preference = client::AUTOMATIC_PLAYER;
-        assert_eq!(draft.preference_dto().preferred_region, None);
-        let bare = SettingsDraft::of(&RealmServer::default());
-        assert_eq!((bare.preference, bare.region), (1, None));
-    }
-
-    /// `ScrollableLayout`'s scissor: the region and open/close buttons live inside the
-    /// scroll view, so one below it must not be drawn (nor clickable) outside the tab.
-    #[test]
-    fn the_settings_buttons_leave_the_scroll_view() {
-        let mut screen = listed(vec![server(7, None)]);
-        let server = server(7, None);
-        screen.subscreen = SubScreen::Configure {
-            server: server.clone(),
-            tab: ConfigureTab::Settings,
-            subscription: None,
-            subscription_job: None,
-            detail: None,
-            detail_job: None,
-            deleting: None,
-            member_job: None,
-            settings: Some(SettingsDraft::of(&server)),
-            players_scroll: crate::ui::Scroll::default(),
-            tier: None,
-            tier_job: None,
-            regions: None,
-            regions_job: None,
-            saving: None,
-            error: None,
-            job: None,
-        };
-        let ids =
-            |h: f32| -> Vec<u8> { screen.buttons(800.0, h).into_iter().map(|b| b.5).collect() };
-        // 230 tall: the toggle (row 5) is past the 24..h-33 view, the region button is in.
-        let short = ids(230.0);
-        assert!(short.contains(&89));
-        assert!(!short.contains(&30), "{short:?}");
-        // Tall enough for the whole column: both are offered.
-        let tall = ids(400.0);
-        assert!(tall.contains(&89) && tall.contains(&30), "{tall:?}");
-    }
-
-    /// `RealmsWorldOptions.getSlotName`: the player's name, else the empty marker, else
-    /// "World N" by the slot.
-    #[test]
-    fn a_slot_without_a_name_says_world_n_or_empty() {
-        let options = RealmWorldOptions::default();
-        assert_eq!(
-            slot_name(&options, 3),
-            crate::lang::tr("mco.configure.world.slot", &[&3])
-        );
-        let empty = RealmWorldOptions {
-            empty: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            slot_name(&empty, 2),
-            crate::lang::get("mco.configure.world.slot.empty")
-        );
-        let named = RealmWorldOptions {
-            slot_name: "Base".into(),
-            ..Default::default()
-        };
-        assert_eq!(slot_name(&named, 1), "Base");
-    }
-
-    /// `RealmsWorldsTab`: the active slot is 80 square, the others 50, 16 apart, centred.
-    #[test]
-    fn the_slot_buttons_give_the_active_slot_eighty_pixels() {
-        let boxes = slot_boxes(427.0, 2);
-        // 80 + 50*3 + 16*3 = 278 wide, centred on 427 starts at 74.
-        assert_eq!(boxes[0], (74.0, 50.0, 1));
-        assert_eq!(boxes[1].0, 140.0);
-        assert_eq!(boxes[1].1, 80.0);
-        assert_eq!(boxes[1].2, 2);
-        assert_eq!(boxes[3].1, 50.0);
-    }
-
-    /// `RealmsWorldSlotButton.State`'s texture order: the minigame's image (or
-    /// `isles.png`), the empty frame, the slot's template image, the panoramas.
-    #[test]
-    fn the_slot_picture_follows_vanillas_order() {
-        assert_eq!(
-            slot_picture(4, true, Some("img")),
-            SlotPicture::Image("img")
-        );
-        assert_eq!(slot_picture(4, true, None), SlotPicture::Preset);
-        assert_eq!(slot_picture(4, false, None), SlotPicture::Preset);
-        assert_eq!(slot_picture(2, true, Some("img")), SlotPicture::Empty);
-        assert_eq!(
-            slot_picture(2, false, Some("img")),
-            SlotPicture::Image("img")
-        );
-        assert_eq!(
-            slot_picture(1, false, None),
-            SlotPicture::Panorama("panorama_0")
-        );
-        assert_eq!(
-            slot_picture(2, false, None),
-            SlotPicture::Panorama("panorama_2")
-        );
-        assert_eq!(
-            slot_picture(3, false, None),
-            SlotPicture::Panorama("panorama_3")
-        );
-    }
-
-    /// `RealmsSelectWorldTemplateScreen`'s empty message: vanilla passes `"%link"` as the
-    /// translation's `%s` argument, so only that line carries the link.
-    #[test]
-    fn the_empty_template_message_links_one_line() {
-        let lines = template_none_lines("Oops.\nPlease check back,\n%s.", "submit something");
-        assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0], ("Oops.".into(), None, String::new()));
-        assert_eq!(lines[1], ("Please check back,".into(), None, String::new()));
-        assert_eq!(
-            lines[2],
-            ("".into(), Some("submit something".into()), ".".into())
-        );
-        // The Chinese translation's third line is `%s。`.
-        let zh = template_none_lines("抱歉。\n请稍后再来，\n%s。", "提交内容");
-        assert_eq!(zh[2], ("".into(), Some("提交内容".into()), "。".into()));
-    }
-
-    /// `RealmsInviteScreen.onInvite`: a blank name and one already invited are refused
-    /// before any request.
-    #[test]
-    fn inviting_an_empty_or_duplicate_name_asks_nothing() {
-        let mut screen = Screen {
-            state: FetchState::Loaded(vec![server(7, None)]),
-            subscreen: SubScreen::Invite {
-                server: server(7, None),
-                players: vec![PlayerInfo {
-                    name: "Alex".into(),
-                    uuid: Some("01234567-89ab-cdef-0123-456789abcdef".into()),
-                    ..Default::default()
-                }],
-                name: "  ".into(),
-                job: None,
-                error: None,
-            },
-            selected: Some(0),
-            joining: None,
-            leaving: None,
-            last_click: None,
-            saves: None,
-            news_link: None,
-            news_job: None,
-            news_unread: false,
-            pending_invites: 0,
-            pending_invites_job: None,
-            join_width: std::cell::Cell::new(90.0),
-            pdp_row: None,
-            list_clicked: false,
-            link_buttons: std::cell::Cell::new([(0.0, 0.0); 3]),
-            terms_link: std::cell::Cell::new([0.0; 4]),
-            notifications: Vec::new(),
-            notifications_job: None,
-            handled_seen: Vec::new(),
-            dismiss_job: None,
-            notice_rects: std::cell::Cell::new([[0.0; 4]; 2]),
-            notice_height: std::cell::Cell::new(0.0),
-            notice_buttons: std::cell::Cell::new([[0.0; 4]; 2]),
-            popup_buttons: std::cell::Cell::new([[0.0; 4]; 2]),
-            main_scroll: crate::ui::Scroll::default(),
-            subscription_buttons: std::cell::Cell::new((0.0, 0.0)),
-            players_button_rects: std::cell::RefCell::new(Vec::new()),
-            backup_row_buttons: std::cell::RefCell::new(Vec::new()),
-            settings_scroll: crate::ui::Scroll::default(),
-            settings_slider: None,
-            other_slider: None,
-            after_save: None,
-            redirect_to_pdp: false,
-            template_link_rect: std::cell::Cell::new([0.0; 4]),
-            trial: false,
-            trial_job: None,
-            live_players: std::collections::HashMap::new(),
-            live_job: None,
-            last_list_refresh: Instant::now(),
-            last_pending_refresh: Instant::now(),
-            last_news_refresh: Instant::now(),
-            region_screen_requested: false,
-            template_images: std::cell::RefCell::new(std::collections::HashMap::new()),
-            world_icons: std::cell::RefCell::new(std::collections::HashMap::new()),
-            skin_workers: SkinWorkers {
-                profiles: std::sync::Arc::new(std::sync::Mutex::new(crate::skins::Resolver::new())),
-                downloads: std::sync::Arc::new(std::sync::Mutex::new(
-                    crate::skins::Downloader::new(std::env::temp_dir().join("horizon-test-skins")),
-                )),
-            },
-            skin_faces: std::cell::RefCell::new(std::collections::HashMap::new()),
-        };
-        screen.invite_clicked();
-        let SubScreen::Invite { error, job, .. } = &screen.subscreen else {
-            panic!("still the invite screen");
-        };
-        assert!(job.is_none(), "a blank name asks the service nothing");
-        assert_eq!(
-            error.as_deref(),
-            Some(crate::lang::get("mco.configure.world.players.error").as_str())
-        );
-
-        if let SubScreen::Invite { name, error, .. } = &mut screen.subscreen {
-            *name = "ALEX".into();
-            *error = None;
-        }
-        screen.invite_clicked();
-        let SubScreen::Invite { error, job, .. } = &screen.subscreen else {
-            panic!("still the invite screen");
-        };
-        assert!(job.is_none(), "a duplicate name asks the service nothing");
-        assert_eq!(
-            error.as_deref(),
-            Some(crate::lang::get("mco.configure.world.players.invite.duplicate").as_str())
-        );
-    }
-
-    #[test]
-    fn join_realm_button_navigates_to_join_code_screen() {
-        let mut screen = listed(vec![]);
-        let _ = screen.click(Some(14), 0.0, 0.0, (800.0, 600.0));
-        assert!(matches!(screen.subscreen, SubScreen::JoinCode { .. }));
-        let btns = screen.buttons(800.0, 600.0);
-        let join_btn = btns.iter().find(|b| b.5 == 20).expect("Join button exists");
-        assert!(!join_btn.4, "Join is off while the code is empty");
-        assert!(!screen.escape());
-        assert!(matches!(screen.subscreen, SubScreen::Main));
-    }
-
-    /// `RealmsConfigureWorldScreen`'s `MenuTabBar`: Worlds, Players, Subscription,
-    /// Settings, and an expired Realm's settings tab is off.
-    #[test]
-    fn configure_tabs_follow_the_vanilla_order_and_expiry() {
-        assert_eq!(
-            ConfigureTab::ALL,
-            [
-                ConfigureTab::Worlds,
-                ConfigureTab::Players,
-                ConfigureTab::Subscription,
-                ConfigureTab::Settings,
-            ]
-        );
-        for tab in ConfigureTab::ALL {
-            assert!(tab.enabled(false), "{}", tab.title());
-        }
-        assert!(!ConfigureTab::Settings.enabled(true));
-        for tab in [
-            ConfigureTab::Worlds,
-            ConfigureTab::Players,
-            ConfigureTab::Subscription,
-        ] {
-            assert!(tab.enabled(true), "{}", tab.title());
-        }
-    }
-
-    /// `MenuTabBar.builder(this, width)`: at most 400 wide, centred, four even tabs.
-    #[test]
-    fn the_tab_bar_is_centred_and_four_tabs_wide() {
-        // 854x480 at GUI scale 2 is 427x240: 372 inner width, 28 from the left, 94 a tab.
-        assert_eq!(tab_geometry(427.0), (28.0, 94.0));
-        // A window narrower than 400 keeps its own width less the bar's margins:
-        // 272 inner width over four tabs, 14 from the left.
-        assert_eq!(tab_geometry(300.0), (14.0, 68.0));
-    }
-
-    /// `RealmsWorldsTab`'s four slot buttons: the active slot is 80 square, the others 50,
-    /// spaced 16 and centred (`GridLayout.spacing(16)`).
-    fn slot_boxes(w: f32, active_slot: i32) -> [(f32, f32, i32); 4] {
-        let sizes: [f32; 4] = std::array::from_fn(|i| {
-            if i as i32 + 1 == active_slot {
-                80.0
-            } else {
-                50.0
-            }
-        });
-        let total: f32 = sizes.iter().sum::<f32>() + 16.0 * 3.0;
-        let mut x = ((w - total) / 2.0).floor();
-        std::array::from_fn(|i| {
-            let at = (x, sizes[i], i as i32 + 1);
-            x += sizes[i] + 16.0;
-            at
-        })
-    }
-
-    /// `RealmsWorldOptions.getSlotName`: the player's own name, else the empty marker, else
-    /// "World N" by the slot's number.
-    fn slot_name(options: &RealmWorldOptions, slot: i32) -> String {
-        if !options.slot_name.trim().is_empty() {
-            return options.slot_name.clone();
-        }
-        if options.empty {
-            return crate::lang::get("mco.configure.world.slot.empty");
-        }
-        crate::lang::tr("mco.configure.world.slot", &[&slot])
-    }
-
-    /// `InviteCodeExpiration.closestTo`: the choice nearest the time left on the code.
-    fn closest_expiration(expiration_millis: i64) -> usize {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        let left = (expiration_millis - now).max(0) / 1000;
-        let mut best = EXPIRATIONS.len() - 1;
-        let mut best_delta = i64::MAX;
-        for (i, (_, seconds)) in EXPIRATIONS.iter().enumerate() {
-            let Some(seconds) = seconds else { continue };
-            let delta = (left - seconds).abs();
-            if delta < best_delta {
-                best_delta = delta;
-                best = i;
-            }
-        }
-        best
-    }
-
-    /// `RealmsSubscriptionTab.daysLeftPresentation`, compared with the same translations
-    /// so the check reads in any language.
-    #[test]
-    fn days_left_says_what_vanilla_says() {
-        let t = crate::lang::get;
-        assert_eq!(
-            days_left_text(-1, true),
-            t("mco.configure.world.subscription.expired")
-        );
-        let less = t("mco.configure.world.subscription.less_than_a_day");
-        assert_eq!(days_left_text(0, false), less);
-        assert_eq!(days_left_text(1, false), less);
-        assert_eq!(
-            days_left_text(45, false),
-            crate::lang::tr(
-                "mco.configure.world.subscription.remaining.months.days",
-                &[&1, &15]
-            )
-        );
-        assert_eq!(
-            days_left_text(60, false),
-            crate::lang::tr("mco.configure.world.subscription.remaining.months", &[&2])
-        );
-        assert_eq!(
-            days_left_text(5, false),
-            crate::lang::tr("mco.configure.world.subscription.remaining.days", &[&5])
-        );
-        // An expired Realm still shows its remaining time while it has some.
-        assert_eq!(
-            days_left_text(60, true),
-            crate::lang::tr("mco.configure.world.subscription.remaining.months", &[&2])
-        );
-    }
-
-    /// An unreadable start date says nothing rather than a wrong date.
-    #[test]
-    fn an_unreadable_start_date_is_empty() {
-        assert_eq!(start_date_text(i64::MAX), "");
-    }
-    /// `RealmsSettingsTab.save`: only a distance the player changed, and only when the tier
-    /// answer names the range, is sent.
-    #[test]
-    fn a_distance_is_saved_only_when_it_differs_from_the_service() {
-        let range = RealmTierRange {
-            min: 2,
-            max: 16,
-            default_value: 8,
-            current: Some(10),
-        };
-        assert_eq!(changed_distance(Some(10), Some(&range)), None);
-        assert_eq!(changed_distance(Some(12), Some(&range)), Some(12));
-        // No tier answer: the slider was never usable, so nothing goes out.
-        assert_eq!(changed_distance(Some(12), None), None);
-        assert_eq!(changed_distance(None, Some(&range)), None);
-        // A range without `current` compares against its default (`currentOrDefault`).
-        let default = RealmTierRange {
-            current: None,
-            ..range
-        };
-        assert_eq!(changed_distance(Some(8), Some(&default)), None);
-        assert_eq!(changed_distance(Some(9), Some(&default)), Some(9));
-    }
-
-    /// `ConfirmLinkScreen`: Open in Browser, Copy to Clipboard and Cancel, 100 wide each,
-    /// and every answer — Escape's no included — returns to the screen that asked.
-    #[test]
-    fn a_link_asks_three_ways_and_returns_to_its_parent() {
-        let mut screen = listed(Vec::new());
-        // The product page asks (its news button, `RealmsHeader.openNews`).
-        screen.click(Some(13), 0.0, 0.0, (854.0, 480.0));
-        let url = "https://realms.example/news".to_owned();
-        screen.news_link = Some(url.clone());
-        screen.click(Some(16), 0.0, 0.0, (854.0, 480.0));
-        assert!(matches!(
-            &screen.subscreen,
-            SubScreen::Popup(Popup::OpenLink { .. })
-        ));
-        let answers: Vec<(u8, f32)> = screen
-            .buttons(854.0, 480.0)
-            .iter()
-            .map(|b| (b.5, b.2))
-            .collect();
-        assert_eq!(answers, vec![(53, 100.0), (54, 100.0), (55, 100.0)]);
-        // Cancel returns to the product page.
-        screen.click(Some(55), 0.0, 0.0, (854.0, 480.0));
-        assert!(screen.pdp_list());
-        // Copy answers the link and returns there too.
-        screen.click(Some(16), 0.0, 0.0, (854.0, 480.0));
-        match screen.click(Some(54), 0.0, 0.0, (854.0, 480.0)) {
-            Outcome::Copy(copied) => assert_eq!(copied, url),
-            _ => panic!("the copy answer"),
-        }
-        assert!(screen.pdp_list());
-        // So does Open.
-        screen.click(Some(16), 0.0, 0.0, (854.0, 480.0));
-        match screen.click(Some(53), 0.0, 0.0, (854.0, 480.0)) {
-            Outcome::OpenUri(opened) => assert_eq!(opened, url),
-            _ => panic!("the open answer"),
-        }
-        assert!(screen.pdp_list());
-        // Escape is the no button.
-        screen.click(Some(16), 0.0, 0.0, (854.0, 480.0));
-        assert!(!screen.escape());
-        assert!(screen.pdp_list());
-    }
-
-    /// `ObjectSelectionList.nextFocusPath`: the arrows move through the product page's
-    /// rows, the first one taking the end it heads to (`nextEntry`'s null start).
-    #[test]
-    fn the_pdp_rows_take_the_arrows_at_their_ends() {
-        let mut screen = listed(Vec::new());
-        screen.click(Some(13), 0.0, 0.0, (854.0, 480.0));
-        assert!(screen.pdp_arrow(false));
-        assert_eq!(screen.pdp_row, Some(0));
-        assert!(screen.pdp_arrow(false));
-        assert_eq!(screen.pdp_row, Some(1));
-        assert!(screen.pdp_arrow(true));
-        assert_eq!(screen.pdp_row, Some(0));
-        // The ends hold.
-        assert!(screen.pdp_arrow(true));
-        assert_eq!(screen.pdp_row, Some(0));
-        screen.pdp_row = None;
-        assert!(screen.pdp_arrow(true));
-        assert_eq!(screen.pdp_row, Some(pdp_entries().len() - 1));
-        // Another screen has no product page.
-        screen.subscreen = SubScreen::Main;
-        assert!(!screen.pdp_arrow(false));
-    }
-
-    /// `RealmsPdpScreen.AbstractPdpEntry.getNarration`: the title and its descriptions,
-    /// the trial's only when the service says a trial is available (`PdpList`'s header).
-    #[test]
-    fn the_pdp_rows_narrate_their_lines() {
-        let description = crate::lang::get("mco.pdp.friends.description");
-        assert!(pdp_row_lines(1, false).contains(&description));
-        let trial = crate::lang::get("mco.pdp.trial.description");
-        assert!(!pdp_row_lines(0, false).contains(&trial));
-        assert!(pdp_row_lines(0, true).contains(&trial));
-    }
-
-    /// `RealmsResetWorldScreen.init`'s grid: 60-wide tiles, 16 padding a side, the spacer row.
-    #[test]
-    fn the_reset_tiles_are_three_columns_with_vanillas_spacer() {
-        // The 154-tall grid sits at min(63, h - 187): 56 belongs to a 243-tall screen.
-        assert_eq!(reset_content_y(243.0), 56.0);
-        assert_eq!(reset_content_y(480.0), 63.0);
-        assert_eq!(reset_tile(200.0, 56.0, 0), (78.0, 56.0));
-        assert_eq!(reset_tile(200.0, 56.0, 2), (262.0, 56.0));
-        assert_eq!(reset_tile(200.0, 56.0, 3), (78.0, 141.0));
-        assert_eq!(reset_tile(200.0, 56.0, 5), (262.0, 141.0));
-    }
-
-    #[test]
-    fn the_template_groups_are_vanillas_four_in_its_order() {
-        let types: Vec<&str> = TemplateGroup::ALL.iter().map(|g| g.world_type()).collect();
-        assert_eq!(
-            types,
-            ["NORMAL", "ADVENTUREMAP", "EXPERIENCE", "INSPIRATION"]
-        );
-        let titles: Vec<&str> = TemplateGroup::ALL.iter().map(|g| g.title()).collect();
-        assert_eq!(
-            titles,
-            [
-                "mco.reset.world.template",
-                "mco.reset.world.adventure",
-                "mco.reset.world.experience",
-                "mco.reset.world.inspiration"
-            ]
-        );
-    }
-
-    /// `RealmsResetWorldScreen`'s Generate New World tile: `RealmsCreateWorldFlow` gets
-    /// the Realm, slot and reset kind to upload into.
-    #[test]
-    fn the_generate_tile_asks_for_the_create_world_screen() {
-        for (size, (tx, ty)) in [
-            ((854.0, 480.0), (305.0, 63.0)),
-            ((400.0, 243.0), (78.0, 56.0)),
-        ] {
-            for kind in [ResetKind::Reset, ResetKind::Empty, ResetKind::NewRealm] {
-                let creation = (kind == ResetKind::NewRealm)
-                    .then(|| ("Realm name".to_owned(), "Description".to_owned()));
-                let mut screen = listed(vec![server(7, None)]);
-                screen.subscreen = SubScreen::ResetWorld {
-                    server: server(7, None),
-                    slot: 2,
-                    kind,
-                    creation: creation.clone(),
-                    templates: None,
-                    job: None,
-                    reset: None,
-                    error: None,
-                };
-                for (hit, (x, y)) in [
-                    (Some(70), (0.0, 0.0)),
-                    (None, (tx, ty)),
-                    (None, (tx + 30.0, ty + 34.0)),
-                    (None, (tx + 59.5, ty + 68.5)),
-                ] {
-                    match screen.click(hit, x, y, size) {
-                        Outcome::CreateWorld(request) => {
-                            assert_eq!((request.server.id, request.slot), (7, 2));
-                            assert_eq!(request.kind, kind);
-                            assert_eq!(request.creation, creation);
-                        }
-                        _ => panic!("the Generate New World tile asks for Create World"),
-                    }
-                }
-                for (dx, dy) in [(-1.0, 0.0), (60.0, 0.0), (0.0, -1.0), (0.0, 69.0)] {
-                    assert!(matches!(
-                        screen.click(None, tx + dx, ty + dy, size),
-                        Outcome::None
-                    ));
-                }
-                let abort = Arc::new(AtomicBool::new(false));
-                if let SubScreen::ResetWorld { reset, .. } = &mut screen.subscreen {
-                    *reset = Some(RunningTask {
-                        job: Arc::new(Mutex::new(None)),
-                        title: Arc::new(Mutex::new(String::new())),
-                        abort: Arc::clone(&abort),
-                    });
-                }
-                for hit in [
-                    None,
-                    Some(70),
-                    Some(71),
-                    Some(72),
-                    Some(73),
-                    Some(74),
-                    Some(75),
-                ] {
-                    assert!(matches!(screen.click(hit, tx, ty, size), Outcome::None));
-                    assert!(matches!(
-                        screen.subscreen,
-                        SubScreen::ResetWorld { reset: Some(_), .. }
-                    ));
-                    assert!(!abort.load(Ordering::Relaxed));
-                }
-            }
-        }
-    }
-
-    /// `RealmsCreateWorldFlow.createTemporaryWorldFolder`: level.dat without
-    /// `singleplayer_uuid`, the world generation and game rules, and no player file or
-    /// weather/clocks (the Realm's server makes those on its own).
-    #[test]
-    fn a_generated_upload_world_carries_only_what_the_realm_needs() {
-        let mut level = crate::save::Level {
-            name: "New World".into(),
-            seed: 4242,
-            day_time: 0,
-            health: 20.0,
-            food: 20,
-            saturation: 5.0,
-            ..Default::default()
-        };
-        level.difficulty = "normal".into();
-        level.enabled_features = vec!["minecraft:vanilla".into()];
-        level.data_packs = Some((vec!["vanilla".into()], Vec::new()));
-        let world = CreatedWorld {
-            level,
-            world_gen: crate::save::WorldGen::default(),
-            flat_settings: None,
-            single_biome: None,
-            data_packs: (vec!["vanilla".into()], Vec::new()),
-            pack_dir: None,
-        };
-        let dir = create_temporary_world(&world).unwrap();
-        let data = crate::save::read_dat(&dir.join("level.dat")).unwrap();
-        let level = data.get("Data").expect("the level's data");
-        assert_eq!(
-            crate::save::text(level.get("LevelName")).as_deref(),
-            Some("New World")
-        );
-        assert!(level.get("singleplayer_uuid").is_none());
-        assert!(!dir.join("players").exists());
-        assert!(dir.join("data/minecraft/world_gen_settings.dat").is_file());
-        assert!(dir.join("data/minecraft/game_rules.dat").is_file());
-        assert!(!dir.join("data/minecraft/weather.dat").exists());
-        assert!(!dir.join("data/minecraft/world_clocks.dat").exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `WorldTemplatePaginatedList.isLastPage`: page*size >= total, all three set.
-    #[test]
-    fn a_template_page_knows_when_it_is_the_last() {
-        assert!(!last_template_page(1, 10, 11));
-        assert!(last_template_page(2, 10, 11));
-        assert!(last_template_page(1, 10, 10));
-        assert!(!last_template_page(1, 10, 0));
-        assert!(!last_template_page(0, 10, 10));
-    }
-
-    /// `RealmsWorldsTab.switchToMinigame`'s list returns to the Worlds tab when cancelled
-    /// (Back and Escape); a reset screen's template list still cancels back to the reset
-    /// screen.
-    #[test]
-    fn leaving_the_minigame_template_list_returns_to_the_worlds_tab() {
-        let mut screen = listed(vec![server(7, None)]);
-        let template_list = |group: Option<TemplateGroup>| SubScreen::TemplateList {
-            server: server(7, None),
-            slot: 1,
-            kind: ResetKind::Reset,
-            creation: None,
-            group,
-            templates: Vec::new(),
-            selected: None,
-            scroll: crate::ui::Scroll::default(),
-            job: None,
-            select: None,
-            icons: std::cell::RefCell::new(Vec::new()),
-            error: None,
-        };
-        screen.subscreen = template_list(None);
-        let _ = screen.click(Some(78), 0.0, 0.0, (800.0, 600.0));
-        assert!(matches!(
-            &screen.subscreen,
-            SubScreen::Configure {
-                tab: ConfigureTab::Worlds,
-                ..
-            }
-        ));
-        screen.subscreen = template_list(None);
-        assert!(!screen.escape());
-        assert!(matches!(
-            &screen.subscreen,
-            SubScreen::Configure {
-                tab: ConfigureTab::Worlds,
-                ..
-            }
-        ));
-        screen.subscreen = template_list(Some(TemplateGroup::ALL[0]));
-        let _ = screen.click(Some(78), 0.0, 0.0, (800.0, 600.0));
-        assert!(matches!(&screen.subscreen, SubScreen::ResetWorld { .. }));
-    }
-
-    fn backups_screen(server: RealmServer, list: Vec<Backup>) -> Screen {
-        let mut screen = listed(vec![server.clone()]);
-        screen.subscreen = SubScreen::Backups {
-            server,
-            slot_id: 1,
-            backups: Some(Ok(list)),
-            list_job: None,
-            restore_job: None,
-            download_task: None,
-            selected: None,
-            scroll: crate::ui::Scroll::default(),
-        };
-        screen
-    }
-
-    fn download_screen(size_job: Option<Job<u64>>) -> Screen {
-        let mut screen = listed(vec![server(7, None)]);
-        screen.subscreen = SubScreen::DownloadLatest {
-            server: server(7, None),
-            slot_id: 1,
-            download: WorldDownload::default(),
-            world_name: "Friends".into(),
-            size_job,
-            progress: Arc::new(download::DownloadProgress::default()),
-            job: None,
-            error: None,
-            done: false,
-            started: Instant::now(),
-            speed: std::cell::Cell::new((0, Instant::now(), 0)),
-        };
-        screen
-    }
-
-    /// `RealmsUtil.convertToAgePresentationFromInstant`: the backup's age is the wall
-    /// clock's distance, not the animation clock's (`just now` for every row was wrong).
-    #[test]
-    fn a_backups_age_is_wall_clock_time() {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
-        assert_eq!(
-            age_presentation(now - 2 * 3_600_000),
-            crate::lang::tr("mco.time.hoursAgo", &[&2i64 as &dyn std::fmt::Display])
-        );
-        assert_eq!(
-            age_presentation(now - 3 * 86_400_000),
-            crate::lang::tr("mco.time.daysAgo", &[&3i64 as &dyn std::fmt::Display])
-        );
-    }
-
-    /// `RealmsBackupScreen.init`: Download Latest starts disabled and turns on with a
-    /// non-empty list; its click asks first (`downloadClicked`'s `infoPopupScreen`).
-    #[test]
-    fn the_download_button_needs_a_backup_and_asks_first() {
-        let empty = backups_screen(server(7, None), Vec::new());
-        let button = |screen: &Screen| {
-            screen
-                .buttons(800.0, 600.0)
-                .into_iter()
-                .find(|b| b.5 == 192)
-                .expect("the download button")
-        };
-        assert!(!button(&empty).4);
-        let mut full = backups_screen(server(7, None), vec![Backup::default()]);
-        assert!(button(&full).4);
-        // A click opens the info question over the list.
-        full.click(Some(192), 0.0, 0.0, (800.0, 600.0));
-        assert!(matches!(
-            &full.subscreen,
-            SubScreen::Popup(Popup::DownloadLatest { .. })
-        ));
-        // Cancel returns to a freshly read list.
-        full.click(Some(51), 0.0, 0.0, (800.0, 600.0));
-        assert!(matches!(
-            &full.subscreen,
-            SubScreen::Backups { backups: None, .. }
-        ));
-    }
-
-    /// `checkDownloadSize`: a link of 5 GiB or more asks with
-    /// `warningAcknowledgePopupScreen` before any download starts.
-    #[test]
-    fn a_five_gigabyte_world_asks_before_downloading() {
-        let answered: Job<u64> = Arc::new(Mutex::new(Some(download::SIZE_LIMIT)));
-        let mut screen = download_screen(Some(answered));
-        let _ = screen.poll();
-        assert!(matches!(
-            &screen.subscreen,
-            SubScreen::Popup(Popup::DownloadOversized { .. })
-        ));
-        // OK starts the download; without a saves folder that fails at once.
-        let _ = screen.click(Some(194), 0.0, 0.0, (800.0, 600.0));
-        let SubScreen::DownloadLatest { error, done, .. } = &screen.subscreen else {
-            panic!("the download screen");
-        };
-        assert!(*done);
-        assert!(error.is_some());
-    }
-
-    /// `RealmsDownloadLatestWorldScreen`: the worker's answer turns Cancel into Done, and
-    /// Done returns to the backup list.
-    #[test]
-    fn a_finished_download_offers_done() {
-        let mut screen = download_screen(None);
-        if let SubScreen::DownloadLatest { job, .. } = &mut screen.subscreen {
-            let answered: Job<Result<(), download::DownloadError>> =
-                Arc::new(Mutex::new(Some(Ok(()))));
-            *job = Some(answered);
-        }
-        let _ = screen.poll();
-        let buttons = screen.buttons(800.0, 600.0);
-        let done = buttons
-            .iter()
-            .find(|b| b.5 == 195)
-            .expect("the footer button");
-        assert_eq!(done.3, crate::lang::get("gui.done"));
-        let _ = screen.click(Some(195), 0.0, 0.0, (800.0, 600.0));
-        assert!(matches!(
-            &screen.subscreen,
-            SubScreen::Backups { backups: None, .. }
-        ));
-    }
-
-    /// `RestoreTask.abortTask`: the task screen's Cancel stops the worker and returns to
-    /// the Worlds tab.
-    #[test]
-    fn cancelling_a_restore_aborts_its_worker() {
-        let mut screen = backups_screen(server(7, None), Vec::new());
-        let abort = Arc::new(AtomicBool::new(false));
-        let job: Job<Result<(), RealmsError>> = Arc::new(Mutex::new(None));
-        if let SubScreen::Backups { restore_job, .. } = &mut screen.subscreen {
-            *restore_job = Some(RestoreTask {
-                job,
-                abort: Arc::clone(&abort),
-            });
-        }
-        let _ = screen.click(Some(193), 0.0, 0.0, (800.0, 600.0));
-        assert!(abort.load(Ordering::Relaxed));
-        assert!(matches!(
-            &screen.subscreen,
-            SubScreen::Configure {
-                tab: ConfigureTab::Worlds,
-                ..
-            }
-        ));
-    }
-}
+mod tests;

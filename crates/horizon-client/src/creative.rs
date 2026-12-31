@@ -4,17 +4,66 @@
 use crate::{Result, enchant::Enchantments, items::ItemStack, lang, ui::EditBox};
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
+    hash::{BuildHasher, Hasher, RandomState},
     path::Path,
     sync::{Arc, Mutex, OnceLock},
 };
+
+/// Append distinct mod stacks while preserving the exported and insertion order.
+fn append_unique_stacks<'a>(
+    items: &mut Vec<ItemStack>,
+    added: impl Iterator<Item = &'a ItemStack>,
+    mut on_append: impl FnMut(&ItemStack),
+) {
+    // Indexing has an upfront cost proportional to the exported list. Budget
+    // actual comparisons so early matches do not trigger an unnecessary index.
+    let mut scan_budget = items.len().saturating_mul(64).max(8 * 1024);
+    let mut index = None;
+    let hash_builder = RandomState::new();
+    let fingerprint = |stack: &ItemStack| {
+        let mut hasher = hash_builder.build_hasher();
+        stack.hash_item_and_components(&mut hasher);
+        hasher.finish()
+    };
+    for stack in added {
+        if index.is_none() && scan_budget == 0 {
+            let mut buckets = HashMap::<u64, Vec<usize>>::with_capacity(items.len());
+            for (position, item) in items.iter().enumerate() {
+                buckets.entry(fingerprint(item)).or_default().push(position);
+            }
+            index = Some(buckets);
+        }
+
+        if let Some(buckets) = &mut index {
+            let candidates = buckets.entry(fingerprint(stack)).or_default();
+            if candidates
+                .iter()
+                .any(|&i| items[i].same_item_same_components(stack))
+            {
+                continue;
+            }
+            candidates.push(items.len());
+        } else {
+            let duplicate = items
+                .iter()
+                .position(|s| s.same_item_same_components(stack));
+            scan_budget = scan_budget.saturating_sub(duplicate.map_or(items.len(), |i| i + 1));
+            if duplicate.is_some() {
+                continue;
+            }
+        }
+        items.push(stack.clone());
+        on_append(stack);
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Tab {
     pub id: String,
     pub title: String,
-    pub icon: String,
+    pub icon: ItemStack,
     pub items: Vec<ItemStack>,
     pub top: bool,
     pub column: u32,
@@ -57,6 +106,52 @@ struct Exported {
     category: bool,
     operator: Vec<bool>,
 }
+
+/// An edit whose stacks have crossed the mod API boundary.
+pub enum CatalogEdit {
+    Append(ItemStack),
+    Before(ItemStack, ItemStack),
+    After(ItemStack, ItemStack),
+    Remove(ItemStack),
+}
+
+impl CatalogEdit {
+    fn insertion(
+        &self,
+        items: &[ItemStack],
+        allow_missing_anchor: bool,
+    ) -> Option<(usize, &ItemStack)> {
+        let find = |target: &ItemStack| items.iter().position(|item| same_components(item, target));
+        let missing = || allow_missing_anchor.then_some(items.len());
+        let (at, stack) = match self {
+            Self::Append(stack) => (items.len(), stack),
+            Self::Before(anchor, stack) => (find(anchor).or_else(missing)?, stack),
+            Self::After(anchor, stack) => (find(anchor).map(|i| i + 1).or_else(missing)?, stack),
+            Self::Remove(_) => return None,
+        };
+        find(stack).is_none().then_some((at, stack))
+    }
+
+    fn apply(&self, items: &mut Vec<ItemStack>) -> bool {
+        if let Self::Remove(target) = self {
+            let len = items.len();
+            items.retain(|item| !same_components(item, target));
+            len != items.len()
+        } else if let Some((at, stack)) = self.insertion(items, false) {
+            items.insert(at, stack.clone());
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// The tab and Search materialization, without any screen state.
+pub struct CatalogContents {
+    pub tabs: Vec<Tab>,
+    pub search_items: Vec<ItemStack>,
+    search_index: Vec<SearchEntry>,
+}
 /// What the client's creative search trees (SessionSearchTrees) index for one
 /// stack of the search tab: its creative tooltip lines and its item tags.
 #[derive(Clone, Debug, Default)]
@@ -68,6 +163,50 @@ struct SearchEntry {
     lines: Vec<String>,
     /// Item tags as (namespace, path), lower-cased.
     tags: Vec<(String, String)>,
+}
+
+impl SearchEntry {
+    fn for_stack(stack: &ItemStack) -> Self {
+        let (namespace, path) = split_id(&java_lower(&stack.item));
+        Self {
+            namespace,
+            path,
+            ..Self::default()
+        }
+    }
+}
+
+fn edit_search(
+    items: &mut Vec<ItemStack>,
+    index: &mut Vec<SearchEntry>,
+    exported_search: &[(ItemStack, SearchEntry, bool)],
+    edit: &CatalogEdit,
+    category: bool,
+) {
+    if let CatalogEdit::Remove(target) = edit {
+        let mut kept = 0;
+        for read in 0..items.len() {
+            if !same_components(&items[read], target) {
+                if read != kept {
+                    items.swap(kept, read);
+                    index.swap(kept, read);
+                }
+                kept += 1;
+            }
+        }
+        items.truncate(kept);
+        index.truncate(kept);
+    } else if let Some((at, stack)) = edit.insertion(items, category) {
+        let mut entry = SearchEntry::for_stack(stack);
+        if let Some((_, existing, _)) = exported_search
+            .iter()
+            .find(|(s, _, _)| s.item == stack.item)
+        {
+            entry.tags = existing.tags.clone();
+        }
+        items.insert(at, stack.clone());
+        index.insert(at, entry);
+    }
 }
 pub struct Creative {
     /// The tabs shown (`CreativeModeTabs.tabs()`), with the stacks the current
@@ -94,15 +233,231 @@ pub struct Creative {
     /// The `hasPermissions` the tabs were last built with
     /// (`CreativeModeTabs.tryRebuildTabContents`).
     permissions: bool,
+    /// Whether the game built the tabs since they loaded (`build`), which
+    /// asks the mods for their stacks: until then only the exported ones.
+    built: bool,
+    /// Whether both-side edits have been collected for this catalog.
+    catalog_built: bool,
+    available: bool,
+    /// Tab ID preserved across an intermediate permission-change baseline rebuild.
+    pending_selected_tab: Option<String>,
+    base: OnceLock<CatalogContents>,
+    /// The stacks mods added to item tabs in the last build
+    /// (`BuildCreativeModeTabContentsEvent`), by tab id, in the order asked.
+    added: Vec<(String, Vec<ItemStack>)>,
+    /// Edits collected for the current resource/permission generation.
+    edits: Vec<(String, Vec<CatalogEdit>)>,
+    /// Runtime layer over the Hotbar catalog, not part of the public catalog.
+    saved_hotbars: Option<Vec<ItemStack>>,
+    edited_hotbars: Option<Vec<ItemStack>>,
     /// ItemPickerMenu.items: what the grid shows, filled when the tab or the
     /// search changes (selectTab, refreshSearchResults), not on every frame.
     shown: Mutex<Option<Shown>>,
     /// SessionSearchTrees.creativeByNameSearch: the lower-cased tooltip lines
     /// of every search item, built on the first search and kept until the
-    /// translations, item list or enchantment registry change.
-    lines_cache: Mutex<Option<(u64, Arc<[Vec<String>]>)>>,
-    /// The packs' Polytone creative tab modifiers, applied by `rebuild`.
-    pack: Vec<crate::polytone_creative_tabs::TabModifier>,
+    /// translations, item list or enchantment registry change. The bool marks
+    /// lines the game supplied from its normal creative tooltip (mod edits
+    /// included), which replace the exported/localized lines outright.
+    lines_cache: Mutex<Option<(u64, bool, Arc<[Vec<String>]>)>>,
+    /// The packs' creative tab modifiers, applied by `rebuild`.
+    pack: Vec<Box<dyn crate::pack_hooks::TabModifier>>,
+    /// Suspicious stew holders and item registry order, used by `rebuild` to
+    /// regenerate `minecraft:food_and_drinks` suspicious stew variants.
+    stew_holders: Option<(horizon_items::flowers::SuspiciousStewHolders, Vec<Arc<str>>)>,
+    /// Whether `enchantments` came from a live registry (so `minecraft:ingredients`
+    /// and `minecraft:search` rebuild enchanted books from it).
+    live_enchantments: bool,
+    /// Live `minecraft:painting_variant` holders used to regenerate preset
+    /// paintings in `minecraft:functional_blocks`, `minecraft:op_blocks`, and Search.
+    painting_holders: Option<Vec<PaintingHolder>>,
+    /// Live `#minecraft:goat_horns` instrument holders used to regenerate goat
+    /// horns in `minecraft:tools_and_utilities` and Search.
+    instrument_holders: Option<Vec<InstrumentHolder>>,
+}
+
+/// `Enchantment.EnchantmentDefinition`'s codec keeps `max_level` within 1..=255,
+/// but a server's synced registry reaches the client unchecked.
+const MAX_SEARCH_BOOK_LEVEL: u32 = 255;
+/// The most enchanted books the Search tab builds, whatever the registry holds.
+const MAX_SEARCH_BOOK_STACKS: usize = 1 << 16;
+
+/// A live `minecraft:painting_variant` holder for creative tab generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaintingHolder {
+    pub id: Arc<str>,
+    pub width: i32,
+    pub height: i32,
+    pub placeable: bool,
+    pub title: Option<Value>,
+    pub author: Option<Value>,
+}
+
+/// A live `minecraft:instrument` holder in `#minecraft:goat_horns` for creative tab generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstrumentHolder {
+    pub id: String,
+    pub description: Option<Value>,
+}
+
+fn is_preset_painting(stack: &ItemStack) -> bool {
+    &*stack.item == "minecraft:painting"
+        && stack
+            .data()
+            .and_then(|d| d.other("minecraft:painting/variant"))
+            .is_some()
+}
+
+fn preset_painting_variant(stack: &ItemStack) -> Option<String> {
+    if &*stack.item != "minecraft:painting" {
+        return None;
+    }
+    crate::save::text(stack.data()?.other("minecraft:painting/variant"))
+        .map(|id| horizon_world::datafix::dynamic::namespaced(&id))
+}
+
+fn preset_painting_stack(id: &str) -> ItemStack {
+    let mut stack = ItemStack::new("minecraft:painting", 1);
+    stack.data_mut().set_other(
+        "minecraft:painting/variant",
+        Some(horizon_core::nbt::Tag::String(id.into())),
+    );
+    stack
+}
+
+fn goat_horn_stack(id: &str) -> ItemStack {
+    let mut stack = ItemStack::new("minecraft:goat_horn", 1);
+    if id != "minecraft:ponder_goat_horn" {
+        stack.data_mut().set_other(
+            "minecraft:instrument",
+            Some(horizon_core::nbt::Tag::String(id.into())),
+        );
+    }
+    stack
+}
+
+fn enchanted_book_stack(id: &Arc<str>, level: u32) -> ItemStack {
+    let mut stack = ItemStack::new("minecraft:enchanted_book", 1);
+    stack
+        .data_mut()
+        .stored_enchantments
+        .push((Arc::clone(id), level));
+    stack
+}
+
+fn splice_tab_group(
+    items: &mut Vec<ItemStack>,
+    matches_group: impl Fn(&ItemStack) -> bool,
+    fallback_pos: impl Fn(&[ItemStack]) -> Option<usize>,
+    replacement: &[ItemStack],
+) {
+    let pos = items
+        .iter()
+        .position(&matches_group)
+        .or_else(|| fallback_pos(items));
+    items.retain(|s| !matches_group(s));
+    if let Some(pos) = pos {
+        let pos = pos.min(items.len());
+        items.splice(pos..pos, replacement.iter().cloned());
+    } else {
+        items.extend(replacement.iter().cloned());
+    }
+}
+
+fn splice_search_group(
+    entries: &mut Vec<(ItemStack, SearchEntry, bool)>,
+    matches_group: impl Fn(&ItemStack, bool) -> bool,
+    fallback_pos: impl Fn(&[(ItemStack, SearchEntry, bool)]) -> Option<usize>,
+    fallback_tags_from: impl Fn(&[(ItemStack, SearchEntry, bool)]) -> Vec<(String, String)>,
+    replacement: &[ItemStack],
+    operator: bool,
+) {
+    let pos = entries
+        .iter()
+        .position(|(s, _, op)| matches_group(s, *op))
+        .or_else(|| fallback_pos(entries));
+    let fallback_tags = pos
+        .and_then(|i| {
+            entries
+                .get(i)
+                .filter(|(s, _, op)| matches_group(s, *op))
+                .map(|(_, e, _)| e.tags.clone())
+        })
+        .unwrap_or_else(|| fallback_tags_from(entries));
+    let mut existing = Vec::new();
+    let mut kept = Vec::with_capacity(entries.len());
+    for entry in entries.drain(..) {
+        if matches_group(&entry.0, entry.2) {
+            existing.push((entry.0, entry.1));
+        } else {
+            kept.push(entry);
+        }
+    }
+    let mut inserted = Vec::with_capacity(replacement.len());
+    for stack in replacement {
+        let tags = existing
+            .iter()
+            .find(|(s, _)| s.same_item_same_components(stack))
+            .map(|(_, e)| e.tags.clone())
+            .unwrap_or_else(|| fallback_tags.clone());
+        let (namespace, path) = split_id(&java_lower(&stack.item));
+        inserted.push((
+            stack.clone(),
+            SearchEntry {
+                namespace,
+                path,
+                lines: Vec::new(),
+                tags,
+            },
+            operator,
+        ));
+    }
+    if let Some(pos) = pos {
+        let pos = pos.min(kept.len());
+        kept.splice(pos..pos, inserted);
+    } else {
+        kept.extend(inserted);
+    }
+    *entries = kept;
+}
+
+fn component_plain(value: &Value, translate: &dyn Fn(&str) -> Option<String>) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Object(obj) => {
+            let mut out = if let Some(text) = obj.get("text").and_then(Value::as_str) {
+                text.to_owned()
+            } else if let Some(key) = obj.get("translate").and_then(Value::as_str) {
+                let template = translate(key)
+                    .or_else(|| {
+                        obj.get("fallback")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| key.to_owned());
+                let args: Vec<crate::text::Text> = obj
+                    .get("with")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|arg| crate::text::Text::literal(component_plain(arg, translate)))
+                    .collect();
+                crate::text::format_translation(&template, &args).plain()
+            } else {
+                String::new()
+            };
+            if let Some(extra) = obj.get("extra").and_then(Value::as_array) {
+                for part in extra {
+                    out.push_str(&component_plain(part, translate));
+                }
+            }
+            out
+        }
+        Value::Array(arr) => arr
+            .iter()
+            .map(|part| component_plain(part, translate))
+            .collect(),
+        _ => crate::component::to_text(value, &mut |_| crate::text::Text::empty()).plain(),
+    }
 }
 /// A text component's text, its colour (a name, or `#rrggbb`) and whether the
 /// text is a `translate` key, to be resolved when drawn.
@@ -135,37 +490,102 @@ struct Shown {
     language_generation: u64,
     items: Arc<[ItemStack]>,
 }
-/// Display names from the pinned en_us language file.
+mod display_window;
+pub use display_window::DisplayWindow;
+/// Display names from the pinned en_us language file, plus each item's
+/// default `minecraft:item_name` component from its prototype and the set of
+/// registered block ids so hover-name keys are chosen language-independently.
 #[derive(Default)]
 pub struct Names {
-    map: HashMap<String, String>,
+    lang: Option<Arc<lang::Language>>,
+    /// Each known item's prototype `minecraft:item_name` component (`items.json`);
+    /// `None` for a known prototype that carries none (its name then reads empty,
+    /// as `Item.getName`'s `getOrDefault(ITEM_NAME, EMPTY)` does).
+    item_names: HashMap<String, Option<Value>>,
+    /// Registered block ids (for items whose prototype carries no `minecraft:item_name`).
+    blocks: HashSet<String>,
 }
 impl Names {
-    pub fn load(root: &Path) -> Self {
-        let read = |namespace: &str| {
-            fs::read(root.join(format!("assets/{namespace}/lang/en_us.json")))
-                .ok()
-                .and_then(|b| serde_json::from_slice::<HashMap<String, String>>(&b).ok())
-                .unwrap_or_default()
+    pub fn load(root: &horizon_assets::resource_source::ResourceSource) -> Self {
+        let mut map = HashMap::new();
+        let mut load = |ns: &str| {
+            if let Ok(bytes) = root.read(&format!("assets/{ns}/lang/en_us.json")) {
+                horizon_client_core::lang::read_lang_file(&bytes, &mut map);
+            }
         };
-        let mut map = read("minecraft");
-        // Content mods' names (docs/modpacks.md); none in a vanilla root.
-        for namespace in crate::mod_content::namespaces(root) {
-            map.extend(read(&namespace));
+        load("minecraft");
+        for ns in root.namespaces("assets") {
+            if ns != "minecraft" {
+                load(&ns);
+            }
         }
-        Self { map }
+        let lang = (!map.is_empty()).then(|| Arc::new(lang::Language::of("en_us", map)));
+        Self {
+            lang,
+            item_names: HashMap::new(),
+            blocks: HashSet::new(),
+        }
+    }
+    /// Attach each item's prototype `minecraft:item_name` component and the
+    /// registered block ids, so [`Self::default_item_text`] never guesses keys
+    /// from a language file.
+    pub fn with_item_defaults<'a>(
+        mut self,
+        defaults: impl IntoIterator<Item = (&'a String, &'a Value)>,
+        blocks: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        self.item_names = defaults
+            .into_iter()
+            .map(|(id, components)| (id.clone(), components.get("minecraft:item_name").cloned()))
+            .collect();
+        self.blocks = blocks.into_iter().map(str::to_owned).collect();
+        self
+    }
+    /// An item's default `minecraft:item_name` component: its prototype's own
+    /// component (which in 26.3 is `Item.getDescriptionId` as a translatable),
+    /// empty for a known prototype that carries none, else a content mod's
+    /// declared default name, else `block.<ns>.<path>` when `id` is a registered
+    /// block, else `item.<ns>.<path>` (`Util.makeDescriptionId`). The key
+    /// fallback only serves callers with no prototype data for `id`.
+    pub fn default_item_text(&self, id: &str) -> crate::text::Text {
+        if let Some(value) = self.item_names.get(id) {
+            return match value {
+                Some(value) => horizon_client_core::scoreboard::comp_text(value),
+                None => crate::text::Text::empty(),
+            };
+        }
+        if let Some(name) = crate::item_data::default_names::of(id) {
+            return name;
+        }
+        let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", id));
+        let key_path = path.replace('/', ".");
+        let prefix = if self.blocks.contains(id) {
+            "block"
+        } else {
+            "item"
+        };
+        crate::text::Text::translate(&format!("{prefix}.{namespace}.{key_path}"), &[])
+    }
+    /// The pinned English language table when loaded from assets.
+    pub fn fallback_language(&self) -> Option<Arc<lang::Language>> {
+        self.lang.clone()
     }
     pub fn item(&self, id: &str) -> String {
+        if let Some(name) = crate::item_data::default_names::of(id) {
+            return name.plain();
+        }
         let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", id));
-        self.map
-            .get(&format!("item.{namespace}.{path}"))
-            .or_else(|| self.map.get(&format!("block.{namespace}.{path}")))
-            .cloned()
+        self.get(&format!("item.{namespace}.{path}"))
+            .or_else(|| self.get(&format!("block.{namespace}.{path}")))
+            .map(str::to_owned)
             .unwrap_or_else(|| path.replace('_', " "))
     }
     /// An item's display name in the selected language: `item.*` then
     /// `block.*`, then the pinned English map (`Names::item`).
     pub fn display_item(&self, id: &str) -> String {
+        if let Some(name) = crate::item_data::default_names::of(id) {
+            return name.plain();
+        }
         let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", id));
         if let Some(lang) = crate::lang::current() {
             for prefix in ["item", "block"] {
@@ -184,7 +604,7 @@ impl Names {
             .or_else(|| self.get(key).map(str::to_owned))
     }
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.map.get(key).map(String::as_str)
+        self.lang.as_deref().and_then(|l| l.get(key))
     }
 }
 
@@ -212,11 +632,13 @@ pub fn item_group_key(id: &str) -> Option<&'static str> {
 impl Creative {
     pub const WIDTH: f32 = 195.0;
     pub const HEIGHT: f32 = 136.0;
+    /// How far a tab row reaches outside the window, above or below it.
+    pub const TAB_ROW_DEPTH: f32 = 28.0;
     pub const TRASH_POSITION: (f32, f32) = (173.0, 112.0);
 
     /// Visible player slots in the creative inventory tab (game slot ids).
     pub fn inventory_slots() -> impl Iterator<Item = usize> {
-        (0..36).chain(500..505)
+        (0..36).chain(560..565)
     }
 
     /// CreativeModeInventoryScreen.selectTab positions its InventoryMenu wrappers.
@@ -227,37 +649,20 @@ impl Creative {
                 9.0 + ((slot - 9) % 9) as f32 * 18.0,
                 54.0 + ((slot - 9) / 9) as f32 * 18.0,
             )),
-            500..504 => {
-                let position = slot - 500;
+            560..564 => {
+                let position = slot - 560;
                 Some((
                     54.0 + (position / 2) as f32 * 54.0,
                     6.0 + (position % 2) as f32 * 27.0,
                 ))
             }
-            504 => Some((35.0, 20.0)),
+            564 => Some((35.0, 20.0)),
             _ => None,
         }
     }
     /// Game slot id of an item tab's first display slot (ItemPickerMenu's
     /// `CustomCreativeSlot`s, 9 by 5); its hotbar row keeps ids 0..9.
     pub const DISPLAY: usize = 900;
-
-    /// Visible slots of an item tab (game slot ids).
-    pub fn tab_slots() -> impl Iterator<Item = usize> {
-        (Self::DISPLAY..Self::DISPLAY + 45).chain(0..9)
-    }
-
-    /// ItemPickerMenu's slot positions.
-    pub fn tab_slot_position(slot: usize) -> Option<(f32, f32)> {
-        match slot {
-            0..9 => Some((9.0 + slot as f32 * 18.0, 112.0)),
-            _ if (Self::DISPLAY..Self::DISPLAY + 45).contains(&slot) => {
-                let i = slot - Self::DISPLAY;
-                Some((9.0 + (i % 9) as f32 * 18.0, 18.0 + (i / 9) as f32 * 18.0))
-            }
-            _ => None,
-        }
-    }
     /// The scrollbar track (insideScrollbar), relative to the screen origin.
     pub const SCROLL_X: f32 = 175.0;
     pub const SCROLL_Y: f32 = 18.0;
@@ -267,13 +672,24 @@ impl Creative {
     /// prepared before it fall back to `creative-tabs.json`'s item ids.
     pub fn load(root: &Path) -> Result<Self> {
         let path = root.join("creative-inventory.json");
-        if path.exists() {
-            Self::from_json(&serde_json::from_slice(&fs::read(path)?)?)
+        let mut creative = if path.exists() {
+            let json: Value = serde_json::from_slice(&fs::read(path)?)?;
+            if !json["tabs"].is_array() {
+                return Err("creative-inventory.json: missing tabs array".into());
+            }
+            Self::from_json(&json)?
         } else {
-            Self::from_legacy(&serde_json::from_slice(&fs::read(
-                root.join("creative-tabs.json"),
-            )?)?)
+            let json: Value = serde_json::from_slice(&fs::read(root.join("creative-tabs.json"))?)?;
+            if !json.is_array() {
+                return Err("creative-tabs.json: expected an array".into());
+            }
+            Self::from_legacy(&json)?
+        };
+        if let Some(item_order) = horizon_items::flowers::load_item_registry_order(root) {
+            let holders = horizon_items::flowers::SuspiciousStewHolders::load(root)?;
+            creative.set_stew_holders(holders, item_order);
         }
+        Ok(creative)
     }
     pub fn from_json(raw: &Value) -> Result<Self> {
         let mut tabs = Vec::new();
@@ -322,7 +738,7 @@ impl Creative {
                 tab: Tab {
                     id: t["id"].as_str().unwrap_or("").to_owned(),
                     title: t["title"].as_str().unwrap_or("").to_owned(),
-                    icon: icon.map_or_else(|| "minecraft:stone".to_owned(), |s| s.item.to_string()),
+                    icon: icon.unwrap_or_else(|| ItemStack::new("minecraft:stone", 1)),
                     items,
                     top: t["row"] == "TOP",
                     column: t["column"].as_u64().unwrap_or(0) as u32,
@@ -363,7 +779,7 @@ impl Creative {
                 tab: Tab {
                     id: t["id"].as_str().unwrap_or("").to_owned(),
                     title: t["title"].as_str().unwrap_or("").to_owned(),
-                    icon: t["icon"].as_str().unwrap_or("minecraft:stone").to_owned(),
+                    icon: ItemStack::new(t["icon"].as_str().unwrap_or("minecraft:stone"), 1),
                     items,
                     top: t["row"] == "TOP",
                     column: t["column"].as_u64().unwrap_or(0) as u32,
@@ -410,9 +826,22 @@ impl Creative {
             exported,
             exported_search,
             permissions: false,
+            built: false,
+            catalog_built: false,
+            available: true,
+            pending_selected_tab: None,
+            base: OnceLock::new(),
+            added: Vec::new(),
+            edits: Vec::new(),
+            saved_hotbars: None,
+            edited_hotbars: None,
             shown: Mutex::new(None),
             lines_cache: Mutex::new(None),
             pack: Vec::new(),
+            stew_holders: None,
+            live_enchantments: false,
+            painting_holders: None,
+            instrument_holders: None,
         };
         creative.rebuild();
         creative
@@ -420,48 +849,494 @@ impl Creative {
     /// `CreativeModeTabs.buildAllTabContents` with `permissions`: the operator
     /// tab's display items generator lists its stacks only with them
     /// (`hasPermissions`), and the search tab with it; a category tab is
-    /// shown with a stack (`CreativeModeTab.shouldDisplay`).
+    /// shown with a stack (`CreativeModeTab.shouldDisplay`). The stacks mods
+    /// added (`added`) follow each tab's own, then join the end of the search
+    /// tab; a stack already listed there (same item and components) and an
+    /// empty one are left out.
     fn rebuild(&mut self) {
-        let permissions = self.permissions;
-        let keep = |operator: bool| permissions || !operator;
-        self.tabs = self
+        let CatalogContents {
+            tabs,
+            search_items,
+            search_index,
+        } = self.collect_contents(&self.added, &self.edits);
+        self.tabs = tabs;
+        self.search_items = search_items;
+        self.search_index = search_index;
+        self.base.take();
+        self.rebuild_hotbar_grid();
+        *self.lines_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.forget_items();
+    }
+
+    /// Resource data without code hooks, under the same permissions as the current build.
+    pub fn base_contents(&self) -> Option<&CatalogContents> {
+        (!self.added.is_empty() || !self.edits.is_empty())
+            .then(|| self.base.get_or_init(|| self.collect_contents(&[], &[])))
+    }
+    /// A headless game can run without the client catalog export.
+    pub fn unavailable() -> Self {
+        let mut catalog = Self::new(Vec::new(), Vec::new());
+        catalog.available = false;
+        catalog
+    }
+
+    pub fn available(&self) -> bool {
+        self.available
+    }
+
+    pub fn catalog_built(&self) -> bool {
+        self.catalog_built
+    }
+
+    /// Publish a permission-safe baseline before invoking listeners for a different view.
+    pub fn update_catalog_permissions(&mut self, permissions: bool, names: &Names) {
+        if self.permissions != permissions {
+            let keep = self
+                .pending_selected_tab
+                .take()
+                .unwrap_or_else(|| self.tab().id.clone());
+            self.build_catalog(permissions, None, Some(Vec::new()), names);
+            self.invalidate_catalog();
+            self.pending_selected_tab = Some(keep);
+        }
+    }
+
+    pub fn needs_catalog_build(&self, permissions: bool) -> bool {
+        self.available && (!self.catalog_built || permissions != self.permissions)
+    }
+
+    pub fn invalidate_catalog(&mut self) {
+        self.catalog_built = false;
+    }
+
+    /// Publish the new export without replacing the selection, page, search box or saved toolbars.
+    pub fn replace_catalog(&mut self, export: Self, names: &Names) {
+        self.available = export.available;
+        self.exported = export.exported;
+        self.exported_search = export.exported_search;
+        self.pack = export.pack;
+        self.invalidate_build();
+        self.build_catalog(self.permissions, None, Some(Vec::new()), names);
+        self.invalidate_catalog();
+    }
+
+    fn collect_contents(
+        &self,
+        added: &[(String, Vec<ItemStack>)],
+        edits: &[(String, Vec<CatalogEdit>)],
+    ) -> CatalogContents {
+        let keep = |operator: bool| self.permissions || !operator;
+        let usable = |s: &&ItemStack| s.count > 0 && s.item.as_ref() != "minecraft:air";
+        let edits_for = |id: &str| {
+            edits
+                .iter()
+                .find(|(tab, _)| tab == id)
+                .map_or(&[][..], |(_, edits)| edits.as_slice())
+        };
+        let regenerated_stews = self
+            .stew_holders
+            .as_ref()
+            .map(|(holders, order)| holders.creative_stacks(order.iter().map(Arc::as_ref)));
+        let regenerated_placeable_paintings = self.painting_holders.as_ref().map(|holders| {
+            let mut filtered: Vec<&PaintingHolder> =
+                holders.iter().filter(|h| h.placeable).collect();
+            filtered.sort_by_key(|h| (h.width * h.height, h.width));
+            filtered
+                .into_iter()
+                .map(|h| preset_painting_stack(&h.id))
+                .collect::<Vec<_>>()
+        });
+        let regenerated_op_paintings = self.painting_holders.as_ref().map(|holders| {
+            if !self.permissions {
+                return Vec::new();
+            }
+            let mut filtered: Vec<&PaintingHolder> =
+                holders.iter().filter(|h| !h.placeable).collect();
+            filtered.sort_by_key(|h| (h.width * h.height, h.width));
+            filtered
+                .into_iter()
+                .map(|h| preset_painting_stack(&h.id))
+                .collect::<Vec<_>>()
+        });
+        let regenerated_horns = self.instrument_holders.as_ref().map(|holders| {
+            holders
+                .iter()
+                .map(|h| goat_horn_stack(&h.id))
+                .collect::<Vec<_>>()
+        });
+        let regenerated_max_books = self.live_enchantments.then(|| {
+            self.enchantments
+                .list
+                .iter()
+                .map(|e| enchanted_book_stack(&e.id, e.max_level))
+                .collect::<Vec<_>>()
+        });
+        let regenerated_all_books = self.live_enchantments.then(|| {
+            self.enchantments
+                .list
+                .iter()
+                .flat_map(|e| {
+                    (e.min_level..=e.max_level.min(MAX_SEARCH_BOOK_LEVEL))
+                        .map(|level| enchanted_book_stack(&e.id, level))
+                })
+                .take(MAX_SEARCH_BOOK_STACKS)
+                .collect::<Vec<_>>()
+        });
+        let mut tabs: Vec<_> = self
             .exported
             .iter()
-            .filter_map(|e| {
-                let items: Vec<ItemStack> = (e.tab.items.iter().zip(&e.operator))
-                    .filter(|(_, o)| keep(**o))
-                    .map(|(s, _)| s.clone())
+            .map(|e| {
+                let mut items: Vec<_> = e
+                    .tab
+                    .items
+                    .iter()
+                    .zip(&e.operator)
+                    .filter(|(_, operator)| keep(**operator))
+                    .map(|(stack, _)| stack.clone())
                     .collect();
+                if e.tab.id == "minecraft:food_and_drinks"
+                    && let Some(stews) = &regenerated_stews
+                    && let Some(pos) = items
+                        .iter()
+                        .position(|s| &*s.item == "minecraft:suspicious_stew")
+                {
+                    items.retain(|s| &*s.item != "minecraft:suspicious_stew");
+                    items.splice(pos..pos, stews.iter().cloned());
+                }
+                if e.tab.id == "minecraft:functional_blocks"
+                    && let Some(paintings) = &regenerated_placeable_paintings
+                {
+                    splice_tab_group(
+                        &mut items,
+                        is_preset_painting,
+                        |list| {
+                            list.iter()
+                                .position(|s| &*s.item == "minecraft:painting")
+                                .map(|i| i + 1)
+                        },
+                        paintings,
+                    );
+                }
+                if e.tab.id == "minecraft:op_blocks"
+                    && self.permissions
+                    && let Some(paintings) = &regenerated_op_paintings
+                {
+                    splice_tab_group(
+                        &mut items,
+                        is_preset_painting,
+                        |list| Some(list.len()),
+                        paintings,
+                    );
+                }
+                if e.tab.id == "minecraft:tools_and_utilities"
+                    && let Some(horns) = &regenerated_horns
+                {
+                    splice_tab_group(
+                        &mut items,
+                        |s| &*s.item == "minecraft:goat_horn",
+                        |list| {
+                            list.iter()
+                                .position(|s| &*s.item == "minecraft:tnt_minecart")
+                                .map(|i| i + 1)
+                        },
+                        horns,
+                    );
+                }
+                if e.tab.id == "minecraft:ingredients"
+                    && let Some(books) = &regenerated_max_books
+                {
+                    splice_tab_group(
+                        &mut items,
+                        |s| &*s.item == "minecraft:enchanted_book",
+                        |list| {
+                            list.iter()
+                                .position(|s| &*s.item == "minecraft:ominous_trial_key")
+                                .map(|i| i + 1)
+                                .or(Some(list.len()))
+                        },
+                        books,
+                    );
+                }
+                let stacks = added
+                    .iter()
+                    .filter(|(tab, _)| *tab == e.tab.id)
+                    .flat_map(|(_, stacks)| stacks)
+                    .filter(usable);
+                append_unique_stacks(&mut items, stacks, |_| {});
                 let mut tab = Tab {
                     items,
                     ..e.tab.header()
                 };
                 self.apply_pack(&mut tab);
-                (!e.category || !tab.items.is_empty()).then_some(tab)
+                tab
             })
             .collect();
-        *self.lines_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        (self.search_items, self.search_index) = self
+        let mut search_entries: Vec<(ItemStack, SearchEntry, bool)> = self
             .exported_search
             .iter()
-            .filter(|(_, _, o)| keep(*o))
-            .map(|(s, e, _)| (s.clone(), e.clone()))
+            .filter(|(_, _, operator)| keep(*operator))
+            .cloned()
+            .collect();
+        if let Some(paintings) = &regenerated_placeable_paintings {
+            splice_search_group(
+                &mut search_entries,
+                |s, op| is_preset_painting(s) && !op,
+                |list| {
+                    list.iter()
+                        .position(|(s, _, _)| &*s.item == "minecraft:painting")
+                        .map(|i| i + 1)
+                },
+                |list| {
+                    list.iter()
+                        .find(|(s, _, _)| &*s.item == "minecraft:painting")
+                        .map(|(_, e, _)| e.tags.clone())
+                        .unwrap_or_default()
+                },
+                paintings,
+                false,
+            );
+        }
+        if let Some(paintings) = &regenerated_op_paintings {
+            splice_search_group(
+                &mut search_entries,
+                |s, op| is_preset_painting(s) && op,
+                |list| Some(list.len()),
+                |list| {
+                    list.iter()
+                        .find(|(s, _, _)| &*s.item == "minecraft:painting")
+                        .map(|(_, e, _)| e.tags.clone())
+                        .unwrap_or_default()
+                },
+                paintings,
+                true,
+            );
+        }
+        if let Some(horns) = &regenerated_horns {
+            splice_search_group(
+                &mut search_entries,
+                |s, _| &*s.item == "minecraft:goat_horn",
+                |list| {
+                    list.iter()
+                        .position(|(s, _, _)| &*s.item == "minecraft:tnt_minecart")
+                        .map(|i| i + 1)
+                },
+                |_| Vec::new(),
+                horns,
+                false,
+            );
+        }
+        if let Some(books) = &regenerated_all_books {
+            splice_search_group(
+                &mut search_entries,
+                |s, _| &*s.item == "minecraft:enchanted_book",
+                |list| {
+                    list.iter()
+                        .position(|(s, _, _)| &*s.item == "minecraft:ominous_trial_key")
+                        .map(|i| i + 1)
+                },
+                |_| Vec::new(),
+                books,
+                false,
+            );
+        }
+        let (mut search_items, mut search_index): (Vec<_>, Vec<_>) = search_entries
+            .into_iter()
+            .map(|(stack, entry, _)| (stack, entry))
             .unzip();
-        self.forget_items();
+        if let Some(stews) = &regenerated_stews {
+            if let Some(pos) = search_items
+                .iter()
+                .position(|s| &*s.item == "minecraft:suspicious_stew")
+            {
+                let fallback_tags = search_index[pos].tags.clone();
+                let mut existing_entries = Vec::new();
+                let mut kept_items = Vec::with_capacity(search_items.len());
+                let mut kept_index = Vec::with_capacity(search_index.len());
+                for (stack, entry) in search_items.drain(..).zip(search_index.drain(..)) {
+                    if &*stack.item == "minecraft:suspicious_stew" {
+                        existing_entries.push((stack, entry));
+                    } else {
+                        kept_items.push(stack);
+                        kept_index.push(entry);
+                    }
+                }
+                let mut new_items = Vec::with_capacity(stews.len());
+                let mut new_index = Vec::with_capacity(stews.len());
+                for stew in stews {
+                    let entry = existing_entries
+                        .iter()
+                        .find(|(s, _)| s.same_item_same_components(stew))
+                        .map(|(_, e)| e.clone())
+                        .unwrap_or_else(|| {
+                            let (namespace, path) = split_id(&java_lower(&stew.item));
+                            SearchEntry {
+                                namespace,
+                                path,
+                                lines: Vec::new(),
+                                tags: fallback_tags.clone(),
+                            }
+                        });
+                    new_items.push(stew.clone());
+                    new_index.push(entry);
+                }
+                kept_items.splice(pos..pos, new_items);
+                kept_index.splice(pos..pos, new_index);
+                search_items = kept_items;
+                search_index = kept_index;
+            } else {
+                append_unique_stacks(&mut search_items, stews.iter(), |stack| {
+                    let (namespace, path) = split_id(&java_lower(&stack.item));
+                    search_index.push(SearchEntry {
+                        namespace,
+                        path,
+                        ..Default::default()
+                    });
+                });
+            }
+        }
+        let stacks = added.iter().flat_map(|(_, stacks)| stacks).filter(usable);
+        append_unique_stacks(&mut search_items, stacks, |stack| {
+            search_index.push(SearchEntry::for_stack(stack));
+        });
+        if !edits.is_empty() {
+            let mut search_edits = &[][..];
+            for i in 0..tabs.len() {
+                let tab = &tabs[i];
+                let tab_edits = edits_for(&tab.id);
+                if tab.search {
+                    search_edits = tab_edits;
+                    continue;
+                }
+                let category = !tab.hotbar && !tab.inventory;
+                for edit in tab_edits {
+                    if !edit.apply(&mut tabs[i].items) || !category {
+                        continue;
+                    }
+                    // The same variant can appear in several category tabs. Removing a
+                    // display entry removes it from Search only after the last such entry.
+                    if let CatalogEdit::Remove(target) = edit
+                        && tabs.iter().any(|tab| {
+                            !tab.search
+                                && !tab.hotbar
+                                && !tab.inventory
+                                && tab.items.iter().any(|s| same_components(s, target))
+                        })
+                    {
+                        continue;
+                    }
+                    edit_search(
+                        &mut search_items,
+                        &mut search_index,
+                        &self.exported_search,
+                        edit,
+                        true,
+                    );
+                }
+            }
+            for edit in search_edits {
+                edit_search(
+                    &mut search_items,
+                    &mut search_index,
+                    &self.exported_search,
+                    edit,
+                    false,
+                );
+            }
+        }
+        let mut exported = self.exported.iter();
+        tabs.retain(|tab| !exported.next().unwrap().category || !tab.items.is_empty());
+        CatalogContents {
+            tabs,
+            search_items,
+            search_index,
+        }
     }
-    /// The packs' Polytone creative tab modifiers (wiki "Creative Tab Modifiers"): the tabs are
-    /// built again with them.
-    pub fn set_pack_modifiers(&mut self, pack: Vec<crate::polytone_creative_tabs::TabModifier>) {
+    /// Rebuild the tabs with the loaded pack modifiers.
+    pub fn set_pack_modifiers(&mut self, pack: Vec<Box<dyn crate::pack_hooks::TabModifier>>) {
+        if pack.is_empty() && self.pack.is_empty() {
+            return;
+        }
         self.pack = pack;
         self.rebuild();
         self.selected = self.selected.min(self.tabs.len().saturating_sub(1));
     }
+    /// Attach the resolved suspicious stew holders and item registry order, and
+    /// rebuild the Food & Drinks and Search tabs' suspicious stew stacks.
+    pub fn set_stew_holders(
+        &mut self,
+        holders: horizon_items::flowers::SuspiciousStewHolders,
+        item_order: Vec<Arc<str>>,
+    ) {
+        self.stew_holders = Some((holders, item_order));
+        self.rebuild();
+        self.selected = self.selected.min(self.tabs.len().saturating_sub(1));
+    }
+    /// Whether the currently attached live painting holders match `holders`.
+    pub fn matches_painting_holders<'a>(
+        &self,
+        holders: impl ExactSizeIterator<
+            Item = (
+                &'a str,
+                i32,
+                i32,
+                bool,
+                Option<&'a Value>,
+                Option<&'a Value>,
+            ),
+        >,
+    ) -> bool {
+        let Some(current) = &self.painting_holders else {
+            return false;
+        };
+        current.len() == holders.len()
+            && current.iter().zip(holders).all(|(a, b)| {
+                a.id.as_ref() == b.0
+                    && a.width == b.1
+                    && a.height == b.2
+                    && a.placeable == b.3
+                    && a.title.as_ref() == b.4
+                    && a.author.as_ref() == b.5
+            })
+    }
+    /// Attach live `minecraft:painting_variant` holders and rebuild preset
+    /// paintings in Functional Blocks, Operator Utilities, and Search.
+    pub fn set_painting_holders(&mut self, holders: Option<Vec<PaintingHolder>>) {
+        if self.painting_holders == holders {
+            return;
+        }
+        self.painting_holders = holders;
+        self.rebuild();
+        self.selected = self.selected.min(self.tabs.len().saturating_sub(1));
+        self.invalidate_catalog();
+    }
+    /// Whether the currently attached live `#minecraft:goat_horns` holders match `holders`.
+    pub fn matches_instrument_holders<'a>(
+        &self,
+        holders: impl ExactSizeIterator<Item = (&'a str, Option<&'a Value>)>,
+    ) -> bool {
+        let Some(current) = &self.instrument_holders else {
+            return false;
+        };
+        current.len() == holders.len()
+            && current
+                .iter()
+                .zip(holders)
+                .all(|(a, b)| a.id == b.0 && a.description.as_ref() == b.1)
+    }
+    /// Attach live `#minecraft:goat_horns` instrument holders and rebuild goat
+    /// horns in Tools & Utilities and Search.
+    pub fn set_instrument_holders(&mut self, holders: Option<Vec<InstrumentHolder>>) {
+        if self.instrument_holders == holders {
+            return;
+        }
+        self.instrument_holders = holders;
+        self.rebuild();
+        self.selected = self.selected.min(self.tabs.len().saturating_sub(1));
+        self.invalidate_catalog();
+    }
     /// A tab after the modifiers aimed at it: its items, icon and name.
     fn apply_pack(&self, tab: &mut Tab) {
-        let aimed = self
-            .pack
-            .iter()
-            .filter(|m| m.targets.matches(&tab.id, |_| false));
+        let aimed = self.pack.iter().filter(|m| m.aims_at(&tab.id));
         for m in aimed {
             let in_tag = |item: &str, tag: &str| {
                 let (namespace, path) = split_id(tag);
@@ -479,10 +1354,10 @@ impl Creative {
                     None => ItemStack::new(&id, 1),
                 })
                 .collect();
-            if let Some(icon) = &m.icon {
-                tab.icon = icon.clone();
+            if let Some(icon) = m.icon() {
+                tab.icon = ItemStack::new(icon, 1);
             }
-            if let Some(name) = &m.name {
+            if let Some(name) = m.name() {
                 tab.name = Some(component_text(name));
             }
         }
@@ -490,27 +1365,132 @@ impl Creative {
     /// `CreativeModeInventoryScreen.tryRefreshInvalidatedTabs`, which its
     /// constructor and `containerTick` run with `hasPermissions`
     /// (`Player.canUseGameMasterBlocks` and the Operator Items Tab option):
-    /// when that changed, the tabs are built again. A selected tab left
-    /// without stacks (the operator tab) gives way to the default tab; any
-    /// other keeps its first row (`refreshCurrentTabContents`). True when the
-    /// tabs were rebuilt.
-    pub fn set_permissions(&mut self, permissions: bool, names: &Names) -> bool {
-        if permissions == self.permissions {
-            return false;
+    /// the item tabs to build, by id, when the tabs need building, the first
+    /// time since they loaded and whenever `permissions` changed; None when
+    /// they are current. The game asks the mods for each tab's stacks
+    /// (`BuildCreativeModeTabContentsEvent`) and hands them to `build`.
+    pub fn tabs_to_build(&self, permissions: bool) -> Option<Vec<String>> {
+        if self.built && permissions == self.permissions {
+            return None;
         }
-        let selected = self.tab().id.clone();
-        let row = self.first_row(names);
+        Some(
+            self.exported
+                .iter()
+                .filter(|e| !e.tab.search && !e.tab.inventory && !e.tab.hotbar)
+                .map(|e| e.tab.id.clone())
+                .collect(),
+        )
+    }
+    /// Every tab in build order, including the three special tabs.
+    pub fn catalog_tab_ids(&self) -> impl Iterator<Item = &str> {
+        self.exported.iter().map(|export| export.tab.id.as_str())
+    }
+
+    /// Operator-only items cannot be reintroduced through the new edit lane.
+    /// `CreativeModeTabs.bootstrap` (OP_BLOCKS): match the fixed utility items
+    /// by ID even with a different patch, and match permission-only variants
+    /// (such as preset paintings) by exact stack. Older exports contain no OP
+    /// contents, so their `permissions_only` metadata cannot answer the first case.
+    pub fn operator_only(&self, stack: &ItemStack) -> bool {
+        if matches!(
+            stack.item.as_ref(),
+            "minecraft:command_block"
+                | "minecraft:chain_command_block"
+                | "minecraft:repeating_command_block"
+                | "minecraft:command_block_minecart"
+                | "minecraft:jigsaw"
+                | "minecraft:structure_block"
+                | "minecraft:structure_void"
+                | "minecraft:barrier"
+                | "minecraft:debug_stick"
+                | "minecraft:test_instance_block"
+                | "minecraft:test_block"
+                | "minecraft:light"
+        ) {
+            return true;
+        }
+        if let Some(holders) = &self.painting_holders
+            && let Some(variant) = preset_painting_variant(stack)
+            && let Some(holder) = holders.iter().find(|h| h.id.as_ref() == variant)
+        {
+            return !holder.placeable;
+        }
+        self.exported_search
+            .iter()
+            .any(|(item, _, op)| *op && same_components(item, stack))
+    }
+    /// Invalidate collected contents after client resources are published, even
+    /// when permissions have not changed. The next refresh recollects mod stacks.
+    pub fn invalidate_build(&mut self) {
+        self.built = false;
+        self.invalidate_catalog();
+        *self
+            .lines_cache
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.forget_items();
+    }
+    /// `CreativeModeTabs.buildAllTabContents` with `permissions` and the
+    /// stacks mods add (`added`, by tab id, for the tabs `tabs_to_build`
+    /// named). A selected tab left without stacks (the operator tab) gives
+    /// way to the default tab; any other keeps its first row
+    /// (`refreshCurrentTabContents`).
+    pub fn build(
+        &mut self,
+        permissions: bool,
+        added: Vec<(String, Vec<ItemStack>)>,
+        names: &Names,
+    ) {
+        self.build_catalog(permissions, Some(added), Some(Vec::new()), names);
+    }
+
+    /// Assemble the shared catalog, retaining the legacy contributions when
+    /// the client refreshes only the new, both-side edit lane.
+    pub fn build_catalog(
+        &mut self,
+        permissions: bool,
+        added: Option<Vec<(String, Vec<ItemStack>)>>,
+        edits: Option<Vec<(String, Vec<CatalogEdit>)>>,
+        names: &Names,
+    ) {
+        let selected = self
+            .pending_selected_tab
+            .take()
+            .unwrap_or_else(|| self.tab().id.clone());
+        let row = if self.scroll == 0.0 {
+            0
+        } else {
+            self.first_row(names)
+        };
+        if let Some(added) = added {
+            self.built = true;
+            self.added = added;
+        } else if !self.built || self.permissions != permissions {
+            self.built = false;
+            self.added.clear();
+        }
         self.permissions = permissions;
+        if let Some(edits) = edits {
+            self.edits = edits;
+            self.catalog_built = true;
+        }
         self.rebuild();
         match self.tabs.iter().position(|t| t.id == selected) {
             Some(tab) => {
                 self.selected = tab;
+                if !Self::on_every_page(&self.tabs[tab]) {
+                    self.page = self.tabs[tab].page;
+                }
                 // ItemPickerMenu.getScrollForRowIndex.
-                let hidden = self.hidden_rows(names);
-                self.scroll = if hidden > 0 {
-                    (row as f32 / hidden as f32).clamp(0.0, 1.0)
-                } else {
+                self.scroll = if row == 0 {
                     0.0
+                } else {
+                    let hidden = self.hidden_rows(names);
+                    if hidden > 0 {
+                        (row as f32 / hidden as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
                 };
             }
             None => {
@@ -522,7 +1502,7 @@ impl Creative {
                 self.select(default.unwrap_or(0));
             }
         }
-        true
+        self.page = self.page.min(self.pages() - 1);
     }
     /// Where a stack comes in the creative tabs (the search tab lists them
     /// all, in tab order): the same stack's place, else its item's first.
@@ -548,7 +1528,7 @@ impl Creative {
             return EMPTY_TAB.get_or_init(|| Tab {
                 id: String::new(),
                 title: String::new(),
-                icon: "minecraft:stone".to_owned(),
+                icon: ItemStack::new("minecraft:stone", 1),
                 items: Vec::new(),
                 top: true,
                 column: 0,
@@ -622,16 +1602,39 @@ impl Creative {
     pub fn search_items(&self) -> &[ItemStack] {
         &self.search_items
     }
-    /// Use the active session's registry to resolve enchantments in search tooltips.
+    /// Use the active session's registry to resolve enchantments in tabs and search tooltips.
     pub fn set_enchantments(&mut self, enchantments: Arc<Enchantments>) {
         if !Arc::ptr_eq(&self.enchantments, &enchantments) {
             self.enchantments = enchantments;
-            *self
-                .lines_cache
-                .get_mut()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-            self.forget_items();
+            self.live_enchantments = !self.enchantments.list.is_empty();
+            self.rebuild();
+            self.selected = self.selected.min(self.tabs.len().saturating_sub(1));
+            self.invalidate_catalog();
         }
+    }
+    /// The game's normal creative tooltip lines for the search items (mod
+    /// edits included), lower-cased here; they stand in for the exported and
+    /// localized lines until the language, catalog or registry changes.
+    pub fn set_search_tooltip_lines(&mut self, lines: Vec<Vec<String>>) {
+        let lines: Arc<[Vec<String>]> = lines
+            .into_iter()
+            .map(|ls| ls.into_iter().map(|l| java_lower(&l)).collect())
+            .collect();
+        *self
+            .lines_cache
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner()) = Some((lang::generation(), true, lines));
+        self.forget_items();
+    }
+    /// Whether the game still owes the search its tooltip lines: none
+    /// supplied for the current language and catalog.
+    pub fn search_tooltip_lines_stale(&self) -> bool {
+        let cache = self.lines_cache.lock().unwrap_or_else(|e| e.into_inner());
+        !matches!(
+            cache.as_ref(),
+            Some((built, true, lines))
+                if *built == lang::generation() && lines.len() == self.search_items.len()
+        )
     }
     /// Opening the screen: vanilla rebuilds CreativeModeInventoryScreen, whose
     /// init() makes a fresh search box and a zeroed scrollbar; only the tab
@@ -651,34 +1654,114 @@ impl Creative {
     pub fn search_results(&self, term: &str, names: &Names) -> Vec<usize> {
         let english = lang::code() == lang::DEFAULT
             && names.display_get("itemGroup.search").as_deref() == names.get("itemGroup.search");
+        let mut provided = false;
         let local = if term.is_empty() || term.starts_with('#') {
-            Arc::from([])
-        } else if english && self.search_index.iter().all(|e| !e.lines.is_empty()) {
-            // The exported English lines are the whole index.
             Arc::from([])
         } else {
             let generation = lang::generation();
             let mut cache = self.lines_cache.lock().unwrap_or_else(|e| e.into_inner());
-            match cache.as_ref().filter(|(built, _)| *built == generation) {
-                Some((_, lines)) => lines.clone(),
+            match cache.as_ref().filter(|(built, _, lines)| {
+                *built == generation && lines.len() == self.search_items.len()
+            }) {
+                Some((_, is_provided, lines)) => {
+                    provided = *is_provided;
+                    lines.clone()
+                }
+                None if english && self.search_index.iter().all(|e| !e.lines.is_empty()) => {
+                    // The exported English lines are the whole index.
+                    Arc::from([])
+                }
                 None => {
-                    let lines = self.localized_lines(&|k| names.display_get(k));
-                    *cache = Some((generation, lines.clone()));
+                    let lines = self.localized_lines(&|k| names.display_get(k), english);
+                    *cache = Some((generation, false, lines.clone()));
                     lines
                 }
             }
         };
-        self.search_results_in(term, names, &local, english)
+        self.search_results_in(term, names, &local, english && !provided, provided)
     }
     /// `SessionSearchTrees.getTooltipLines`: the translated tooltip lines for the name search.
-    fn localized_lines(&self, translate: &dyn Fn(&str) -> Option<String>) -> Arc<[Vec<String>]> {
+    fn localized_lines(
+        &self,
+        translate: &dyn Fn(&str) -> Option<String>,
+        english: bool,
+    ) -> Arc<[Vec<String>]> {
         self.search_items
             .iter()
-            .map(|s| {
-                crate::item_tooltip::lines(s, None, &self.enchantments, translate)
-                    .iter()
-                    .map(|l| java_lower(l))
-                    .collect()
+            .zip(&self.search_index)
+            .map(|(s, entry)| {
+                // In English only fill gaps in the export, including regenerated stews.
+                if english && !entry.lines.is_empty() {
+                    return Vec::new();
+                }
+                let mut lines = crate::item_tooltip::lines(
+                    s,
+                    None,
+                    &crate::item_tooltip::NoAttributeListener,
+                    &self.enchantments,
+                    translate,
+                    // The search cache has no attribute catalog: vanilla's look.
+                    &|_| None,
+                );
+                // SuspiciousStewEffects.addToTooltip requires the creative flag.
+                // Keep these out of the recipe book's shared tooltip builder.
+                if &*s.item == "minecraft:suspicious_stew"
+                    || s.data().is_some_and(|d| !d.stew_effects.is_empty())
+                {
+                    lines.extend(
+                        crate::item_tooltip::stew_lines(
+                            s,
+                            true,
+                            &crate::item_tooltip::tooltip_display(s),
+                            20.0,
+                            translate,
+                        )
+                        .into_iter()
+                        .map(|(line, _)| line),
+                    );
+                }
+                if &*s.item == "minecraft:painting"
+                    && let Some(holders) = &self.painting_holders
+                    && let Some(variant) = preset_painting_variant(s)
+                    && let Some(holder) = holders.iter().find(|h| h.id.as_ref() == variant)
+                {
+                    for part in [&holder.title, &holder.author].into_iter().flatten() {
+                        let text = component_plain(part, translate);
+                        if !text.is_empty() {
+                            lines.push(text);
+                        }
+                    }
+                    let dim = translate("painting.dimensions")
+                        .map(|t| {
+                            t.replacen("%s", &holder.width.to_string(), 1).replacen(
+                                "%s",
+                                &holder.height.to_string(),
+                                1,
+                            )
+                        })
+                        .unwrap_or_else(|| format!("{}x{}", holder.width, holder.height));
+                    lines.push(dim);
+                }
+                if &*s.item == "minecraft:goat_horn"
+                    && let Some(holders) = &self.instrument_holders
+                    && let Some(id) = horizon_items::items::instrument_id(s)
+                    && let Some(desc) = holders
+                        .iter()
+                        .find(|h| h.id == id)
+                        .and_then(|h| h.description.as_ref())
+                {
+                    let text = component_plain(desc, translate);
+                    if !text.is_empty() {
+                        let fallback_key = format!("instrument.{}", id.replacen(':', ".", 1));
+                        if text != fallback_key {
+                            lines.retain(|l| l != &fallback_key);
+                        }
+                        if !lines.iter().any(|l| l == &text) {
+                            lines.push(text);
+                        }
+                    }
+                }
+                lines.iter().map(|l| java_lower(l)).collect()
             })
             .collect()
     }
@@ -688,6 +1771,7 @@ impl Creative {
         names: &Names,
         local: &[Vec<String>],
         english: bool,
+        provided: bool,
     ) -> Vec<usize> {
         let all = 0..self.search_index.len();
         if term.is_empty() {
@@ -726,7 +1810,7 @@ impl Creative {
             } else {
                 &e.lines
             };
-            let exported = english || e.lines.is_empty();
+            let exported = !provided && (english || e.lines.is_empty());
             let local = local.get(i).map_or(&[][..], Vec::as_slice);
             let hit = |t: &str| {
                 (exported && any(lines.iter().map(String::as_str), t))
@@ -769,7 +1853,7 @@ impl Creative {
                 .map(|i| self.search_items[i].clone())
                 .collect()
         } else {
-            self.tab().items.as_slice().into()
+            self.grid_items(self.tab()).into()
         };
         *shown = Some(Shown {
             tab,
@@ -779,22 +1863,36 @@ impl Creative {
         });
         items
     }
-    /// The stack in grid cell `index` (row-major from the tab's top), None
-    /// for an empty cell: a saved toolbar's empty slot, or past the end.
-    pub fn shown(&self, names: &Names, index: usize) -> Option<ItemStack> {
-        self.items(names)
-            .get(index)
-            .filter(|s| s.count > 0)
-            .cloned()
-    }
     /// `CreativeModeInventoryScreen.selectTab` for the HOTBAR tab: the nine
     /// saved rows of `HotbarManager` as the tab's items, an empty stack (count
     /// 0) for an empty slot.
     pub fn set_saved_hotbars(&mut self, items: Vec<ItemStack>) {
-        if let Some(tab) = self.tabs.iter_mut().find(|t| t.hotbar) {
-            tab.items = items;
-        }
+        self.saved_hotbars = Some(items);
+        self.rebuild_hotbar_grid();
         self.forget_items();
+    }
+
+    fn rebuild_hotbar_grid(&mut self) {
+        self.edited_hotbars = self.saved_hotbars.as_ref().and_then(|saved| {
+            let tab = self.tabs.iter().find(|tab| tab.hotbar)?;
+            let (_, edits) = self.edits.iter().find(|(id, _)| *id == tab.id)?;
+            let mut items = saved.clone();
+            for edit in edits {
+                edit.apply(&mut items);
+            }
+            Some(items)
+        });
+    }
+
+    fn grid_items<'a>(&'a self, tab: &'a Tab) -> &'a [ItemStack] {
+        if tab.hotbar {
+            self.edited_hotbars
+                .as_deref()
+                .or(self.saved_hotbars.as_deref())
+                .unwrap_or(&tab.items)
+        } else {
+            &tab.items
+        }
     }
     /// Drop the shown items, so the next `items` works them out again: a
     /// reload can rename items without changing the Search label.
@@ -808,9 +1906,13 @@ impl Creative {
     fn hidden_rows(&self, names: &Names) -> i32 {
         self.rows(names) as i32 - 5
     }
+    fn first_row_for(scroll: f32, len: usize) -> usize {
+        let hidden = len.div_ceil(9) as i32 - 5;
+        ((scroll * hidden as f32 + 0.5) as i32).max(0) as usize
+    }
     /// First visible grid row for the scroll position (getRowIndexForScroll).
     pub fn first_row(&self, names: &Names) -> usize {
-        ((self.scroll * self.hidden_rows(names) as f32 + 0.5) as i32).max(0) as usize
+        Self::first_row_for(self.scroll, self.items(names).len())
     }
     /// CreativeModeInventoryScreen.canScroll: more than five rows, on a tab with a scrollbar.
     pub fn can_scroll(&self, names: &Names) -> bool {
@@ -832,6 +1934,27 @@ impl Creative {
         }
         self.scrolling = self.can_scroll(names);
         true
+    }
+    /// `CreativeModeInventoryScreen.extractRenderState`: over the scrollbar the
+    /// cursor is the pointing hand, the vertical resize while it is held, and
+    /// not-allowed when there is nothing to scroll. `mouse` is relative to the
+    /// screen origin, like [`Self::inside_scrollbar`]; None away from the bar.
+    pub fn scrollbar_cursor(
+        &self,
+        mouse: (f32, f32),
+        names: &Names,
+    ) -> Option<crate::widgets::Cursor> {
+        use crate::widgets::Cursor;
+        if !self.inside_scrollbar(mouse.0, mouse.1) {
+            return None;
+        }
+        Some(if !self.can_scroll(names) {
+            Cursor::NotAllowed
+        } else if self.scrolling {
+            Cursor::ResizeNs
+        } else {
+            Cursor::PointingHand
+        })
     }
     /// mouseDragged while the scrollbar is held, at a cursor height relative to
     /// the screen origin, wherever the cursor is (even off the track or the window).
@@ -869,7 +1992,10 @@ impl Creative {
         let category = |t: &Tab| !t.search && !t.inventory;
         let tabs_where = |shows: &dyn Fn(&ItemStack) -> bool| -> Vec<usize> {
             (0..self.tabs.len())
-                .filter(|&i| category(&self.tabs[i]) && self.tabs[i].items.iter().any(shows))
+                .filter(|&i| {
+                    let tab = &self.tabs[i];
+                    category(tab) && self.grid_items(tab).iter().any(shows)
+                })
                 .collect()
         };
         let found = tabs_where(&|s| same_components(s, stack));
@@ -913,14 +2039,28 @@ impl Creative {
             // Right-aligned tabs (search, operator, inventory).
             x = Self::WIDTH - 27.0 * (7 - tab.column) as f32 + 1.0;
         }
-        let y = if tab.top { -28.0 } else { Self::HEIGHT - 4.0 };
+        let y = if tab.top {
+            -Self::TAB_ROW_DEPTH
+        } else {
+            Self::HEIGHT - 4.0
+        };
         (x, y)
     }
     /// `CreativeModeInventoryScreen.checkTabHovering`: the tab whose icon
     /// rectangle, 3 pixels in from its 26x32 slot (`isHovering(x + 3, y + 3,
     /// 21, 27)`), holds the cursor. The screen draws its display name.
-    pub fn hovered_tab(tabs: &[Tab], origin: (f32, f32), cursor: (f32, f32)) -> Option<usize> {
+    /// Tabs on another page share those slots, so only a tab on `page` (or
+    /// one every page shows) can be hovered, as a click already does.
+    pub fn hovered_tab(
+        tabs: &[Tab],
+        page: u32,
+        origin: (f32, f32),
+        cursor: (f32, f32),
+    ) -> Option<usize> {
         tabs.iter().position(|tab| {
+            if tab.page != page && !Self::on_every_page(tab) {
+                return false;
+            }
             let (x, y) = Self::tab_position(tab);
             let (x, y) = (origin.0 + x + 3.0, origin.1 + y + 3.0);
             cursor.0 >= x && cursor.0 < x + 21.0 && cursor.1 >= y && cursor.1 < y + 27.0
@@ -1013,6 +2153,19 @@ pub fn slot_locked(stack: &ItemStack) -> bool {
         .is_some_and(|d| d.other("minecraft:creative_slot_lock").is_some())
 }
 
+/// `ItemStack.getMaxStackSize` for a copy taken from the creative screen: the
+/// stack's `minecraft:max_stack_size` component, clamped to the codec's
+/// 1..=99, otherwise the item's own size.
+pub fn creative_stack_limit(stack: &ItemStack, item_max: u32) -> u32 {
+    match stack
+        .data()
+        .and_then(|data| data.other("minecraft:max_stack_size"))
+    {
+        Some(horizon_core::nbt::Tag::Int(n)) => (*n).clamp(1, 99) as u32,
+        _ => item_max,
+    }
+}
+
 /// `CreativeModeInventoryScreen.slotClicked` on a display slot
 /// (`slot.container == CONTAINER`): `shown` is the slot's item (None past
 /// the tab's end) and `max` gives an item's max stack size. The tab's items
@@ -1092,15 +2245,79 @@ pub fn click_display(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use horizon_world::nbt::Tag;
+    use horizon_core::nbt::Tag;
 
     fn stack(item: &str, count: u32) -> ItemStack {
-        ItemStack {
-            item: format!("minecraft:{item}").into(),
-            count,
-            damage: 0,
-            extra: None,
-        }
+        ItemStack::new_arc(format!("minecraft:{item}").into(), count)
+    }
+
+    #[test]
+    fn rebuild_deduplicates_nested_variants_in_category_and_search_order() {
+        let mut creative = tooltip_tabs();
+        let tab_id = "minecraft:building_blocks";
+        let mut added = vec![stack("oak_log", 64), stack("air", 1), stack("stone", 0)];
+        let variants: Vec<_> = (0..256)
+            .map(|variant| {
+                let mut inner = stack("stone", 1 + variant % 2);
+                inner.data_mut().set_other(
+                    "minecraft:custom_data",
+                    Some(Tag::compound([(
+                        "marker",
+                        Tag::List(vec![Tag::Int((variant / 2) as i32)]),
+                    )])),
+                );
+                let mut outer = stack("shulker_box", 1);
+                outer.data_mut().container.push((0, inner));
+                outer
+            })
+            .collect();
+        added.extend(variants.iter().cloned());
+        let mut duplicate = variants[0].clone();
+        duplicate.count = 2;
+        duplicate.data_mut().bundle_selected.0 = 1;
+        added.push(duplicate.clone());
+        let mut expected_search = creative.search_items.clone();
+        expected_search.extend(variants.iter().cloned());
+        let mut expected_category = vec![stack("oak_log", 1)];
+        expected_category.extend(variants);
+        creative.build(
+            false,
+            vec![
+                (tab_id.to_owned(), added),
+                (
+                    "minecraft:natural_blocks".to_owned(),
+                    vec![duplicate.clone()],
+                ),
+            ],
+            &Names::default(),
+        );
+        let category = |id: &str| &creative.tabs.iter().find(|tab| tab.id == id).unwrap().items;
+        assert_eq!(category(tab_id), &expected_category);
+        assert_eq!(
+            category("minecraft:natural_blocks").last(),
+            Some(&duplicate)
+        );
+        assert_eq!(creative.search_items, expected_search);
+        assert_eq!(creative.search_index.len(), creative.search_items.len());
+    }
+
+    /// A middle-click on a display item copies `getMaxStackSize`. The component
+    /// wins over the item's 64; a stack without one still copies the item's size.
+    #[test]
+    fn a_display_click_copies_the_stacks_own_max_stack_size() {
+        use crate::menu::Input;
+        let limit = |s: &ItemStack| creative_stack_limit(s, 64);
+        let mut plain = None;
+        click_display(&mut plain, Some(&stack("stone", 1)), limit, 0, Input::Clone);
+        assert_eq!(plain.unwrap().count, 64);
+
+        let mut shown = stack("stone", 1);
+        shown
+            .data_mut()
+            .set_other("minecraft:max_stack_size", Some(Tag::Int(16)));
+        let mut carried = None;
+        click_display(&mut carried, Some(&shown), limit, 0, Input::Clone);
+        assert_eq!(carried.unwrap().count, 16);
     }
 
     /// One click on a display slot showing one stone (max 64; pearls 16).
@@ -1341,11 +2558,11 @@ mod tests {
             (8, (153.0, 112.0)),
             (9, (9.0, 54.0)),
             (35, (153.0, 90.0)),
-            (500, (54.0, 6.0)),
-            (501, (54.0, 33.0)),
-            (502, (108.0, 6.0)),
-            (503, (108.0, 33.0)),
-            (504, (35.0, 20.0)),
+            (560, (54.0, 6.0)),
+            (561, (54.0, 33.0)),
+            (562, (108.0, 6.0)),
+            (563, (108.0, 33.0)),
+            (564, (35.0, 20.0)),
         ] {
             assert_eq!(Creative::inventory_slot_position(slot), Some(expected));
         }
@@ -1354,9 +2571,7 @@ mod tests {
         let mut c = creative(90);
         c.select(2);
         assert!(c.tab().inventory);
-        assert!(!c.can_scroll(&Names {
-            map: HashMap::new()
-        }));
+        assert!(!c.can_scroll(&Names::default()));
     }
 
     #[test]
@@ -1462,6 +2677,36 @@ mod tests {
         c.tabs.iter().map(|t| t.id.as_str()).collect()
     }
 
+    /// The game's `refresh_creative_tabs`, with `mods` answering each tab
+    /// (`BuildCreativeModeTabContentsEvent`): true when the tabs were built.
+    fn refresh_with(
+        c: &mut Creative,
+        permissions: bool,
+        names: &Names,
+        mods: &dyn Fn(&str, bool) -> Vec<ItemStack>,
+    ) -> bool {
+        let Some(tabs) = c.tabs_to_build(permissions) else {
+            return false;
+        };
+        let added = tabs
+            .into_iter()
+            .map(|tab| {
+                let items = mods(&tab, permissions);
+                (tab, items)
+            })
+            .collect();
+        c.build(permissions, added, names);
+        true
+    }
+
+    fn refresh(c: &mut Creative, permissions: bool, names: &Names) -> bool {
+        refresh_with(c, permissions, names, &|_, _| Vec::new())
+    }
+
+    fn ids(items: &[ItemStack]) -> Vec<&str> {
+        items.iter().map(|s| s.item.as_ref()).collect()
+    }
+
     #[test]
     fn operator_stacks_stay_out_without_permissions() {
         let c = with_operator_tab();
@@ -1483,9 +2728,11 @@ mod tests {
     fn operator_tab_comes_and_goes_with_permissions() {
         let mut c = with_operator_tab();
         let names = Names::default();
-        assert!(!c.set_permissions(false, &names));
-        assert!(c.set_permissions(true, &names));
-        assert!(!c.set_permissions(true, &names));
+        // The first build after loading, then only when permissions change.
+        assert!(refresh(&mut c, false, &names));
+        assert!(!refresh(&mut c, false, &names));
+        assert!(refresh(&mut c, true, &names));
+        assert!(!refresh(&mut c, true, &names));
         assert_eq!(
             tab_ids(&c),
             [
@@ -1502,17 +2749,149 @@ mod tests {
         // The search tab keeps its place across the rebuild.
         c.select(2);
         c.search.set_value("block");
-        assert!(c.set_permissions(false, &names));
+        assert!(refresh(&mut c, false, &names));
         assert!(c.tab().search);
         assert_eq!(c.search.value, "block");
         assert!(c.items(&names).is_empty());
         // The selected operator tab is left empty: the default tab instead.
-        c.set_permissions(true, &names);
+        refresh(&mut c, true, &names);
         c.select(1);
         assert_eq!(c.items(&names).len(), 2);
-        c.set_permissions(false, &names);
+        refresh(&mut c, false, &names);
         assert_eq!(c.tab().id, "minecraft:building_blocks");
         assert_eq!(c.items(&names)[0].item.as_ref(), "minecraft:stone");
+    }
+
+    #[test]
+    fn mods_are_asked_for_each_item_tab_only() {
+        let mut c = with_operator_tab();
+        let names = Names::default();
+        let asked = std::cell::RefCell::new(Vec::new());
+        refresh_with(&mut c, false, &names, &|tab, permissions| {
+            asked.borrow_mut().push((tab.to_owned(), permissions));
+            Vec::new()
+        });
+        // Not the search or survival inventory tabs; the operator tab even
+        // without permissions, as vanilla builds it (and leaves it empty).
+        assert_eq!(
+            *asked.borrow(),
+            [
+                ("minecraft:building_blocks".to_owned(), false),
+                ("minecraft:op_blocks".to_owned(), false)
+            ]
+        );
+    }
+
+    #[test]
+    fn mods_stacks_follow_the_tabs_own_and_join_the_search_tab() {
+        let mut c = with_operator_tab();
+        let names = Names::default();
+        let mods = |tab: &str, _: bool| match tab {
+            "minecraft:building_blocks" => vec![
+                ItemStack::new("ae2:sky_stone_block", 1),
+                // Already in the tab and the search tab: not listed twice.
+                ItemStack::new("minecraft:stone", 1),
+                // Empty stacks are left out.
+                ItemStack::new("ae2:quartz_block", 0),
+                ItemStack::new("minecraft:air", 1),
+                // Listed once, though accepted twice.
+                ItemStack::new("ae2:sky_stone_block", 1),
+            ],
+            _ => Vec::new(),
+        };
+        assert!(refresh_with(&mut c, false, &names, &mods));
+        assert_eq!(
+            ids(&c.tabs[0].items),
+            ["minecraft:stone", "ae2:sky_stone_block"]
+        );
+        assert_eq!(
+            ids(c.search_items()),
+            ["minecraft:stone", "ae2:sky_stone_block"]
+        );
+        // Searched by its name, which it has no exported line for.
+        assert_eq!(c.search_results("sky", &names), [1]);
+        assert_eq!(c.search_results("ae2:", &names), [1]);
+        c.select(0);
+        assert_eq!(
+            ids(&c.items(&names)),
+            ["minecraft:stone", "ae2:sky_stone_block"]
+        );
+    }
+
+    #[test]
+    fn resource_reload_recollects_with_unchanged_permissions() {
+        let mut c = with_operator_tab();
+        let names = Names::default();
+        refresh_with(&mut c, false, &names, &|_, _| {
+            vec![ItemStack::new("example:old", 1)]
+        });
+        assert!(c.tabs_to_build(false).is_none());
+        c.invalidate_build();
+        refresh_with(&mut c, false, &names, &|_, _| {
+            vec![ItemStack::new("example:new", 1)]
+        });
+        assert_eq!(ids(c.search_items()), ["minecraft:stone", "example:new"]);
+        assert!(c.tabs_to_build(false).is_none());
+    }
+
+    #[test]
+    fn a_rebuild_asks_the_mods_again() {
+        let mut c = with_operator_tab();
+        let names = Names::default();
+        // An operator-only stack a mod lists with permissions alone.
+        let mods = |tab: &str, permissions: bool| {
+            if tab == "minecraft:op_blocks" && permissions {
+                vec![ItemStack::new("ae2:debug_card", 1)]
+            } else {
+                Vec::new()
+            }
+        };
+        refresh_with(&mut c, false, &names, &mods);
+        assert_eq!(
+            tab_ids(&c),
+            [
+                "minecraft:building_blocks",
+                "minecraft:search",
+                "minecraft:inventory"
+            ]
+        );
+        refresh_with(&mut c, true, &names, &mods);
+        assert_eq!(
+            ids(&c.tabs[1].items),
+            [
+                "minecraft:command_block",
+                "minecraft:barrier",
+                "ae2:debug_card"
+            ]
+        );
+        assert_eq!(
+            ids(c.search_items()),
+            [
+                "minecraft:stone",
+                "minecraft:command_block",
+                "minecraft:barrier",
+                "ae2:debug_card"
+            ]
+        );
+        // Without permissions the mod's stack goes with the tab.
+        refresh_with(&mut c, false, &names, &mods);
+        assert_eq!(ids(c.search_items()), ["minecraft:stone"]);
+    }
+
+    #[test]
+    fn a_mods_stack_brings_back_an_empty_category_tab() {
+        let mut c = with_operator_tab();
+        let names = Names::default();
+        // `shouldDisplay`: a category tab with a stack is shown, whoever added it.
+        refresh_with(&mut c, false, &names, &|tab, _| {
+            if tab == "minecraft:op_blocks" {
+                vec![ItemStack::new("ae2:creative_energy_cell", 1)]
+            } else {
+                Vec::new()
+            }
+        });
+        assert_eq!(tab_ids(&c)[1], "minecraft:op_blocks");
+        assert_eq!(ids(&c.tabs[1].items), ["ae2:creative_energy_cell"]);
     }
 
     #[test]
@@ -1533,13 +2912,15 @@ mod tests {
         );
         // A saved sword in slot 0, an empty slot, then the hint.
         c.set_saved_hotbars(vec![stack("diamond_sword", 1), stack("air", 0), hint]);
-        let names = Names {
-            map: HashMap::new(),
-        };
-        assert_eq!(c.shown(&names, 0), Some(stack("diamond_sword", 1)));
-        assert_eq!(c.shown(&names, 1), None);
-        assert_eq!(c.shown(&names, 3), None);
-        let hint = c.shown(&names, 2).unwrap();
+        let names = Names::default();
+        let window = c.display_window(&names);
+        assert_eq!(
+            window.stack(Creative::DISPLAY).cloned(),
+            Some(stack("diamond_sword", 1))
+        );
+        assert_eq!(window.stack(Creative::DISPLAY + 1), None);
+        assert_eq!(window.stack(Creative::DISPLAY + 3), None);
+        let hint = window.stack(Creative::DISPLAY + 2).unwrap().clone();
         assert!(slot_locked(&hint));
         assert!(!slot_locked(&stack("diamond_sword", 1)));
         // CustomCreativeSlot.mayPickup: the hint is never taken, and a carried
@@ -1581,9 +2962,7 @@ mod tests {
     #[test]
     fn search_matches_vanilla_trees() {
         let c = creative(0);
-        let names = Names {
-            map: HashMap::new(),
-        };
+        let names = Names::default();
         let q = |s: &str| c.search_results(s, &names);
         assert_eq!(q(""), [0, 1, 2]);
         assert_eq!(q("ANVIL"), [0]);
@@ -1609,21 +2988,43 @@ mod tests {
     fn search_matches_the_display_name_in_the_selected_language() {
         let c = creative(0);
         let names = Names {
-            map: HashMap::from([
-                ("item.minecraft.anvil".to_owned(), "铁砧".to_owned()),
-                ("item.minecraft.wooden_hoe".to_owned(), "木锄".to_owned()),
-            ]),
+            lang: Some(Arc::new(lang::Language::of(
+                "en_us",
+                [
+                    ("item.minecraft.anvil".to_owned(), "铁砧".to_owned()),
+                    ("item.minecraft.wooden_hoe".to_owned(), "木锄".to_owned()),
+                ],
+            ))),
+            ..Default::default()
         };
         let tr = |k: &str| names.get(k).map(str::to_owned);
-        let local = c.localized_lines(&tr);
-        let q = |s: &str| c.search_results_in(s, &names, &local, false);
+        let local = c.localized_lines(&tr, false);
+        let q = |s: &str| c.search_results_in(s, &names, &local, false, false);
         assert_eq!(q("铁砧"), [0]);
         assert_eq!(q("木锄"), [2]);
         // Only the selected language's lines count outside English.
         assert!(q("anvil").is_empty());
-        assert_eq!(c.search_results_in("anvil", &names, &local, true), [0]);
+        assert_eq!(
+            c.search_results_in("anvil", &names, &local, true, false),
+            [0]
+        );
         // A colon's path searches the display name too.
         assert_eq!(q("minecraft:铁砧"), [0]);
+    }
+
+    #[test]
+    fn a_stew_without_an_exported_anchor_is_searchable_by_localized_effect() {
+        let mut c = creative(0);
+        c.set_stew_holders(
+            horizon_items::flowers::SuspiciousStewHolders::vanilla(),
+            vec!["minecraft:poppy".into()],
+        );
+        let local = c.localized_lines(
+            &|key| (key == "effect.minecraft.night_vision").then(|| "Vision nocturne".into()),
+            false,
+        );
+        let results = c.search_results_in("nocturne", &Names::default(), &local, false, false);
+        assert_eq!(results, [c.search_items().len() - 1]);
     }
 
     #[test]
@@ -1634,19 +3035,42 @@ mod tests {
         let names = Names::default();
         let ru: HashMap<&str, &str> = HashMap::from([("item.minecraft.anvil", "Наковальня")]);
         let tr = |k: &str| ru.get(k).map(|v| (*v).to_owned());
-        let local = c.localized_lines(&tr);
-        let q = |s: &str, english| c.search_results_in(s, &names, &local, english);
+        let local = c.localized_lines(&tr, false);
+        let q = |s: &str, english| c.search_results_in(s, &names, &local, english, false);
         assert_eq!(q("наков", false), [0]);
         assert!(q("anvil", false).is_empty());
         assert_eq!(q("anvil", true), [0]);
     }
 
     #[test]
+    fn search_uses_the_games_tooltip_lines_when_provided() {
+        // The game hands over its normal creative tooltip lines (mod edits
+        // included): they replace the exported lines outright, while ids
+        // and tags still search as before.
+        let mut c = creative(0);
+        let names = Names::default();
+        assert!(c.search_tooltip_lines_stale());
+        c.set_search_tooltip_lines(vec![
+            vec!["replacement words".to_owned()],
+            vec!["Crafting Table".to_owned()],
+            vec!["Wooden Hoe".to_owned()],
+        ]);
+        assert!(!c.search_tooltip_lines_stale());
+        let q = |s: &str| c.search_results(s, &names);
+        assert_eq!(q("replacement"), [0]);
+        // Stale exported text - the old name and the hoe's lines - is gone.
+        assert!(q("anvil").is_empty());
+        assert!(q("attack speed").is_empty());
+        assert_eq!(q("table"), [1]);
+        // Id and tag searches are unaffected.
+        assert_eq!(q("minecraft:anvil"), [0]);
+        assert_eq!(q("#hoe"), [2]);
+    }
+
+    #[test]
     fn scrollbar_drag_follows_the_mouse_while_held() {
         let mut c = creative(90);
-        let names = Names {
-            map: HashMap::new(),
-        };
+        let names = Names::default();
         c.selected = 1;
         // Pressing the track holds the scrollbar without moving it.
         assert!(c.press_scrollbar(180.0, 60.0, &names));
@@ -1674,6 +3098,37 @@ mod tests {
         c.selected = 0;
         assert!(c.press_scrollbar(180.0, 60.0, &names));
         assert!(!c.scrolling);
+    }
+
+    #[test]
+    fn scrollbar_asks_for_the_cursor_its_state_calls_for() {
+        use crate::widgets::Cursor;
+        let names = Names::default();
+        let mut c = creative(90);
+        c.selected = 1;
+        // Over the track: the hand. Beside it: no request at all.
+        assert_eq!(
+            c.scrollbar_cursor((180.0, 60.0), &names),
+            Some(Cursor::PointingHand)
+        );
+        assert_eq!(c.scrollbar_cursor((170.0, 60.0), &names), None);
+        // Held: the vertical resize, until it is released.
+        assert!(c.press_scrollbar(180.0, 60.0, &names));
+        assert_eq!(
+            c.scrollbar_cursor((180.0, 60.0), &names),
+            Some(Cursor::ResizeNs)
+        );
+        c.release();
+        assert_eq!(
+            c.scrollbar_cursor((180.0, 60.0), &names),
+            Some(Cursor::PointingHand)
+        );
+        // The inventory tab has nothing to scroll, so the bar is not allowed.
+        c.selected = 0;
+        assert_eq!(
+            c.scrollbar_cursor((180.0, 60.0), &names),
+            Some(Cursor::NotAllowed)
+        );
     }
 
     /// `CreativeModeInventoryScreen.selectTab`: the search box is focused on
@@ -1713,9 +3168,7 @@ mod tests {
     #[test]
     fn wheel_moves_one_row_per_notch() {
         let mut c = creative(90);
-        let names = Names {
-            map: HashMap::new(),
-        };
+        let names = Names::default();
         c.selected = 1;
         let rows = (93usize.div_ceil(9) - 5) as f32;
         c.wheel(-1.0, &names);
@@ -1754,7 +3207,7 @@ mod tests {
         let tab = |top, column| Tab {
             id: String::new(),
             title: String::new(),
-            icon: String::new(),
+            icon: ItemStack::new("minecraft:stone", 1),
             items: Vec::new(),
             top,
             column,
@@ -1796,9 +3249,7 @@ mod tests {
         // Fallback tab: no panic, empty id, not search.
         assert_eq!(c.tab().id, "");
         assert!(!c.tab().search);
-        let names = Names {
-            map: HashMap::new(),
-        };
+        let names = Names::default();
         assert!(c.items(&names).is_empty());
         assert!(c.tab_headers().is_empty());
         assert_eq!(c.search_tab(), None);
@@ -1812,7 +3263,7 @@ mod tests {
         let tab = &screen.tabs[0];
         let (x, y) = Creative::tab_position(tab);
         let at =
-            |dx: f32, dy: f32| Creative::hovered_tab(&screen.tabs, (0.0, 0.0), (x + dx, y + dy));
+            |dx: f32, dy: f32| Creative::hovered_tab(&screen.tabs, 0, (0.0, 0.0), (x + dx, y + dy));
         assert_eq!(at(4.0, 4.0), Some(0));
         assert_eq!(at(23.5, 4.0), Some(0));
         assert_eq!(at(2.0, 4.0), None);
@@ -1820,4 +3271,347 @@ mod tests {
         assert_eq!(at(4.0, 2.0), None);
         assert_eq!(at(4.0, 30.0), None);
     }
+
+    /// Off-page tabs sit in the same slot as the tab drawn there, so hover
+    /// must ignore them and name the tab on the page shown.
+    #[test]
+    fn hovered_tab_follows_the_page_shown() {
+        let stack = |id: &str| format!("{{count:1,id:\"minecraft:{id}\"}}");
+        let tab = |id: &str, column: u32, page: u32| {
+            serde_json::json!({"id": format!("minecraft:{id}"), "type": "CATEGORY", "row": "TOP",
+                "column": column, "page": page, "title": id, "icon": stack("stone"),
+                "visible": true, "items": [stack("stone")]})
+        };
+        let screen = Creative::from_json(&serde_json::json!({"schema": 3, "tabs": [
+            tab("building_blocks", 0, 0),
+            tab("modded", 0, 1),
+            tab("search", 6, 0),
+        ]}))
+        .unwrap();
+        let at = |page: u32, tab: usize| {
+            let (x, y) = Creative::tab_position(&screen.tabs[tab]);
+            Creative::hovered_tab(&screen.tabs, page, (0.0, 0.0), (x + 4.0, y + 4.0))
+        };
+        // Page 0: the vanilla tab in column 0, not the mod tab that shares it.
+        assert_eq!(at(0, 0), Some(0));
+        // Page 1: the same slot is the mod tab; the vanilla tab is not hovered.
+        assert_eq!(at(1, 0), Some(1));
+        assert_eq!(at(1, 1), Some(1));
+        // A right-hand tab (column >= 5) still hovers on every page.
+        assert_eq!(at(0, 2), Some(2));
+        assert_eq!(at(1, 2), Some(2));
+    }
+
+    #[test]
+    fn live_painting_holders_rebuild_functional_op_and_search_tabs() {
+        let export = serde_json::json!({"schema": 3, "tabs": [
+            {
+                "id": "minecraft:functional_blocks", "type": "CATEGORY", "row": "TOP",
+                "column": 0, "title": "Functional Blocks", "icon": "{count:1,id:\"minecraft:oak_sign\"}",
+                "items": [
+                    "{count:1,id:\"minecraft:painting\"}",
+                    "{components:{\"minecraft:painting/variant\":\"minecraft:alban\"},count:1,id:\"minecraft:painting\"}",
+                    "{count:1,id:\"minecraft:bookshelf\"}"
+                ]
+            },
+            {
+                "id": "minecraft:op_blocks", "type": "CATEGORY", "row": "BOTTOM",
+                "column": 5, "title": "Operator Utilities", "icon": "{count:1,id:\"minecraft:command_block\"}",
+                "permissions_only": [0, 1],
+                "items": [
+                    "{count:1,id:\"minecraft:command_block\"}",
+                    "{components:{\"minecraft:painting/variant\":\"minecraft:earth\"},count:1,id:\"minecraft:painting\"}"
+                ]
+            },
+            {
+                "id": "minecraft:search", "type": "SEARCH", "row": "TOP",
+                "column": 5, "title": "Search", "icon": "{count:1,id:\"minecraft:compass\"}",
+                "permissions_only": [3, 4],
+                "items": [
+                    "{count:1,id:\"minecraft:painting\"}",
+                    "{components:{\"minecraft:painting/variant\":\"minecraft:alban\"},count:1,id:\"minecraft:painting\"}",
+                    "{count:1,id:\"minecraft:bookshelf\"}",
+                    "{count:1,id:\"minecraft:command_block\"}",
+                    "{components:{\"minecraft:painting/variant\":\"minecraft:earth\"},count:1,id:\"minecraft:painting\"}"
+                ],
+                "lines": [
+                    ["Painting"],
+                    ["Painting", "Albanian", "Kristoffer Zetterstrand", "1x1"],
+                    ["Bookshelf"],
+                    ["Command Block"],
+                    ["Painting", "Earth", "2x2"]
+                ],
+                "tags": [[], [], [], [], []]
+            }
+        ]});
+        let mut c = Creative::from_json(&export).unwrap();
+        c.set_painting_holders(Some(vec![
+            PaintingHolder {
+                id: "test:wide".into(),
+                width: 2,
+                height: 1,
+                placeable: true,
+                title: Some(serde_json::json!({"text": "Grand Mural"})),
+                author: Some(serde_json::json!({"text": "Pack Artist"})),
+            },
+            PaintingHolder {
+                id: "minecraft:earth".into(),
+                width: 2,
+                height: 2,
+                placeable: true,
+                title: Some(serde_json::json!({"text": "Earth"})),
+                author: None,
+            },
+            PaintingHolder {
+                id: "test:tall".into(),
+                width: 1,
+                height: 2,
+                placeable: true,
+                title: Some(serde_json::json!({"text": "Tall Banner"})),
+                author: None,
+            },
+            PaintingHolder {
+                id: "test:secret".into(),
+                width: 1,
+                height: 1,
+                placeable: false,
+                title: Some(serde_json::json!({"text": "Hidden Art"})),
+                author: None,
+            },
+        ]));
+
+        // Without operator permissions: Functional Blocks lists placeable paintings
+        // sorted by (area, width) after plain painting, and Search excludes non-placeable.
+        let func = c
+            .tabs
+            .iter()
+            .find(|t| t.id == "minecraft:functional_blocks")
+            .unwrap();
+        let func_variants: Vec<Option<String>> =
+            func.items.iter().map(preset_painting_variant).collect();
+        assert_eq!(
+            func_variants,
+            vec![
+                None,
+                Some("test:tall".into()),
+                Some("test:wide".into()),
+                Some("minecraft:earth".into()),
+                None,
+            ]
+        );
+        assert!(
+            !c.tabs.iter().any(|t| t.id == "minecraft:op_blocks"),
+            "op_blocks stays hidden without permissions"
+        );
+        assert!(
+            !c.operator_only(&preset_painting_stack("minecraft:earth")),
+            "a painting made placeable by live holders is no longer operator-only"
+        );
+        assert!(
+            c.operator_only(&preset_painting_stack("test:secret")),
+            "a live non-placeable painting is operator-only"
+        );
+
+        let names = Names::default();
+        assert_eq!(
+            c.search_results("Grand Mural", &names)
+                .into_iter()
+                .map(|i| preset_painting_variant(&c.search_items()[i]))
+                .collect::<Vec<_>>(),
+            vec![Some("test:wide".into())]
+        );
+        assert_eq!(
+            c.search_results("Pack Artist", &names)
+                .into_iter()
+                .map(|i| preset_painting_variant(&c.search_items()[i]))
+                .collect::<Vec<_>>(),
+            vec![Some("test:wide".into())]
+        );
+        assert!(c.search_results("Hidden Art", &names).is_empty());
+
+        // With operator permissions: op_blocks and Search include the non-placeable painting.
+        c.build(true, Vec::new(), &names);
+        let op = c
+            .tabs
+            .iter()
+            .find(|t| t.id == "minecraft:op_blocks")
+            .unwrap();
+        assert_eq!(
+            op.items
+                .iter()
+                .filter_map(preset_painting_variant)
+                .collect::<Vec<_>>(),
+            vec!["test:secret".to_owned()]
+        );
+        assert_eq!(
+            c.search_results("Hidden Art", &names)
+                .into_iter()
+                .map(|i| preset_painting_variant(&c.search_items()[i]))
+                .collect::<Vec<_>>(),
+            vec![Some("test:secret".into())]
+        );
+    }
+
+    #[test]
+    fn live_instrument_holders_rebuild_tools_and_search_tabs() {
+        let export = serde_json::json!({"schema": 3, "tabs": [
+            {
+                "id": "minecraft:tools_and_utilities", "type": "CATEGORY", "row": "TOP",
+                "column": 0, "title": "Tools & Utilities", "icon": "{count:1,id:\"minecraft:diamond_pickaxe\"}",
+                "items": [
+                    "{count:1,id:\"minecraft:tnt_minecart\"}",
+                    "{count:1,id:\"minecraft:goat_horn\"}",
+                    "{components:{\"minecraft:instrument\":\"minecraft:sing_goat_horn\"},count:1,id:\"minecraft:goat_horn\"}",
+                    "{count:1,id:\"minecraft:music_disc_13\"}"
+                ]
+            },
+            {
+                "id": "minecraft:search", "type": "SEARCH", "row": "TOP",
+                "column": 5, "title": "Search", "icon": "{count:1,id:\"minecraft:compass\"}",
+                "items": [
+                    "{count:1,id:\"minecraft:tnt_minecart\"}",
+                    "{count:1,id:\"minecraft:goat_horn\"}",
+                    "{components:{\"minecraft:instrument\":\"minecraft:sing_goat_horn\"},count:1,id:\"minecraft:goat_horn\"}",
+                    "{count:1,id:\"minecraft:music_disc_13\"}"
+                ],
+                "lines": [
+                    ["Minecart with TNT"],
+                    ["Goat Horn", "Ponder"],
+                    ["Goat Horn", "Sing"],
+                    ["Music Disc"]
+                ],
+                "tags": [[], [], [], []]
+            }
+        ]});
+        let mut c = Creative::from_json(&export).unwrap();
+        c.set_instrument_holders(Some(vec![
+            InstrumentHolder {
+                id: "minecraft:ponder_goat_horn".into(),
+                description: Some(serde_json::json!({"text": "Ponder"})),
+            },
+            InstrumentHolder {
+                id: "test:war_horn".into(),
+                description: Some(serde_json::json!({"text": "War Horn"})),
+            },
+        ]));
+
+        let tools = c
+            .tabs
+            .iter()
+            .find(|t| t.id == "minecraft:tools_and_utilities")
+            .unwrap();
+        let horns: Vec<(&str, Option<String>)> = tools
+            .items
+            .iter()
+            .map(|s| {
+                (
+                    s.item.as_ref(),
+                    s.data()
+                        .and_then(|d| d.other("minecraft:instrument"))
+                        .and_then(|t| crate::save::text(Some(t))),
+                )
+            })
+            .collect();
+        assert_eq!(
+            horns,
+            vec![
+                ("minecraft:tnt_minecart", None),
+                ("minecraft:goat_horn", None),
+                ("minecraft:goat_horn", Some("test:war_horn".into())),
+                ("minecraft:music_disc_13", None),
+            ]
+        );
+        let names = Names::default();
+        let hits: Vec<Option<String>> = c
+            .search_results("War Horn", &names)
+            .into_iter()
+            .map(|i| horizon_items::items::instrument_id(&c.search_items()[i]))
+            .collect();
+        assert_eq!(hits, vec![Some("test:war_horn".into())]);
+    }
+
+    #[test]
+    fn numbered_translation_arguments_are_rendered() {
+        let title = serde_json::json!({
+            "translate": "pack.title", "fallback": "%2$s %1$s 100%%", "with": ["Moon", "Full"]
+        });
+        assert_eq!(component_plain(&title, &|_| None), "Full Moon 100%");
+    }
+
+    #[test]
+    fn live_enchantments_rebuild_ingredients_and_search_tabs() {
+        let export = serde_json::json!({"schema": 3, "tabs": [
+            {
+                "id": "minecraft:ingredients", "type": "CATEGORY", "row": "BOTTOM",
+                "column": 3, "title": "Ingredients", "icon": "{count:1,id:\"minecraft:iron_ingot\"}",
+                "items": [
+                    "{count:1,id:\"minecraft:ominous_trial_key\"}",
+                    "{components:{\"minecraft:stored_enchantments\":{\"minecraft:aqua_affinity\":1}},count:1,id:\"minecraft:enchanted_book\"}"
+                ]
+            },
+            {
+                "id": "minecraft:search", "type": "SEARCH", "row": "TOP",
+                "column": 5, "title": "Search", "icon": "{count:1,id:\"minecraft:compass\"}",
+                "items": [
+                    "{count:1,id:\"minecraft:ominous_trial_key\"}",
+                    "{components:{\"minecraft:stored_enchantments\":{\"minecraft:aqua_affinity\":1}},count:1,id:\"minecraft:enchanted_book\"}"
+                ],
+                "lines": [
+                    ["Ominous Trial Key"],
+                    ["Enchanted Book", "Aqua Affinity"]
+                ],
+                "tags": [[], ["minecraft:bookshelf_books"]]
+            }
+        ]});
+        let vorpal = serde_json::json!({
+            "description": {"text": "Vorpal"},
+            "supported_items": "minecraft:diamond_sword",
+            "weight": 2,
+            "max_level": 3,
+            "min_cost": {"base": 1, "per_level_above_first": 10},
+            "max_cost": {"base": 15, "per_level_above_first": 10},
+            "anvil_cost": 4,
+            "slots": ["mainhand"]
+        });
+        let enchantments = Enchantments::default()
+            .with_entries([("test:vorpal", &vorpal)])
+            .unwrap()
+            .unwrap();
+        let mut c = Creative::from_json(&export).unwrap();
+        c.set_enchantments(Arc::new(enchantments));
+
+        let ingredients = c
+            .tabs
+            .iter()
+            .find(|t| t.id == "minecraft:ingredients")
+            .unwrap();
+        assert_eq!(ingredients.items.len(), 2);
+        assert_eq!(
+            ingredients.items[1].stored_enchantments(),
+            &[(Arc::from("test:vorpal"), 3)]
+        );
+
+        let search_books: Vec<&[(Arc<str>, u32)]> = c
+            .search_items()
+            .iter()
+            .filter(|s| &*s.item == "minecraft:enchanted_book")
+            .map(ItemStack::stored_enchantments)
+            .collect();
+        assert_eq!(
+            search_books,
+            vec![
+                &[(Arc::from("test:vorpal"), 1)][..],
+                &[(Arc::from("test:vorpal"), 2)][..],
+                &[(Arc::from("test:vorpal"), 3)][..],
+            ]
+        );
+        let names = Names::default();
+        assert_eq!(c.search_results("Vorpal", &names).len(), 3);
+        assert_eq!(c.search_results("Vorpal III", &names).len(), 1);
+        assert_eq!(c.search_results("#bookshelf_books", &names).len(), 3);
+    }
 }
+
+#[cfg(test)]
+#[path = "creative_name_tests.rs"]
+mod source_name_tests;

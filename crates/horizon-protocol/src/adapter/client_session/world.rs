@@ -6,21 +6,37 @@ use super::{Sent, state_down};
 use crate::{
     Result,
     adapter::ids::{self, Ids, Way, down_or_substitute},
-    buf::{Codec, Reader, Writer},
+    buf::{Codec, Opt, Reader, Vec3d, Writer},
     chunk::{self, Paletted, Section, Strategy},
     entity_data::{Particle, ParticleData},
     ids as packet_ids,
     packets::play,
 };
+use horizon_core::nbt::{JavaString, Tag};
 
 /// `SoundEvents.EMPTY`: what a 26.2 client is told to play for a blast 26.3 keeps silent.
 const SILENT: &str = "minecraft:intentionally_empty";
+
+/// The pinned play packet `id` for a 26.3 client, which reads 26.4's layout but for its moves and position
+/// syncs, and takes its own block states and particles; `None` when it goes as it is.
+pub(super) fn down_for_26_3(ids: &'static Ids, id: i32, payload: &[u8]) -> Result<Option<Sent>> {
+    use packet_ids::play::clientbound as cb;
+    Ok(Some(match id {
+        cb::LEVEL_CHUNK_WITH_LIGHT => Sent::Rewritten(level_chunk(ids, payload, false)?),
+        cb::LEVEL_PARTICLES => particles_26_3(ids, payload)?,
+        cb::MOVE_ENTITY_POS | cb::MOVE_ENTITY_POS_ROT => {
+            Sent::Rewritten(stepped_move_26_3(payload)?)
+        }
+        cb::ENTITY_POSITION_SYNC => Sent::Rewritten(position_sync_26_3(payload)?),
+        _ => return Ok(None),
+    }))
+}
 
 /// The pinned play packet `id` in 26.2's layout; `None` when 26.2 lays it out as the pinned version does.
 pub(super) fn down(ids: &'static Ids, id: i32, payload: &[u8]) -> Result<Option<Sent>> {
     use packet_ids::play::clientbound as cb;
     Ok(Some(match id {
-        cb::LEVEL_CHUNK_WITH_LIGHT => Sent::Rewritten(level_chunk(ids, payload)?),
+        cb::LEVEL_CHUNK_WITH_LIGHT => Sent::Rewritten(level_chunk(ids, payload, true)?),
         cb::LIGHT_UPDATE => Sent::Rewritten(light_update(payload)?),
         cb::LEVEL_PARTICLES => particles(ids, payload)?,
         cb::EXPLODE => explode(ids, payload)?,
@@ -34,9 +50,9 @@ pub(super) fn down(ids: &'static Ids, id: i32, payload: &[u8]) -> Result<Option<
 }
 
 /// The column with its block states renumbered (stand-ins for states 26.2 lacks) and packed for 26.2's
-/// narrower global palette, the block entities 26.2 has, and the light masks as 26.2 sends them. Biomes are
-/// the server's own registry and stay as they are.
-fn level_chunk(ids: &'static Ids, payload: &[u8]) -> Result<Vec<u8>> {
+/// narrower global palette, the block entities 26.2 has, and the light masks as 26.2 sends them (`light_26_2`;
+/// a 26.3 client reads 26.4's). Biomes are the server's own registry and stay as they are.
+fn level_chunk(ids: &'static Ids, payload: &[u8], light_26_2: bool) -> Result<Vec<u8>> {
     let mut p = play::LevelChunkWithLight::read(&mut Reader::new(payload))?;
     let (old_bits, new_bits) = ids.state_bits();
     let mut r = Reader::new(&p.chunk.buffer);
@@ -49,6 +65,7 @@ fn level_chunk(ids: &'static Ids, payload: &[u8]) -> Result<Vec<u8>> {
     p.chunk.buffer = chunk::ChunkData::from_sections(&sections);
     // A block entity type 26.2 lacks goes; its block still draws.
     p.chunk.block_entities.retain_mut(|b| {
+        pot_sherds_down(ids, &mut b.tag);
         ids.block_entity_type
             .down(b.kind)
             .map(|kind| b.kind = kind)
@@ -58,8 +75,38 @@ fn level_chunk(ids: &'static Ids, payload: &[u8]) -> Result<Vec<u8>> {
     w.i32(p.x);
     w.i32(p.z);
     chunk::ChunkData::write(&p.chunk, &mut w);
-    light_down(&p.light, &mut w);
+    if light_26_2 {
+        light_down(&p.light, &mut w);
+    } else {
+        chunk::LightData::write(&p.light, &mut w);
+    }
     Ok(w.data)
+}
+
+/// 26.3 saves a decorated pot's `sherds` as a compound of item stack templates by side (`back`, `left`, `right`,
+/// `front`); 26.2 and every older release read a list of the four item ids in that order, a brick for a side
+/// with no sherd (`PotDecorations.CODEC` in the 26.1 and 26.2 client jars: `ITEM.byNameCodec().sizeLimitedListOf(4)`).
+/// A real 26.1 client logged "Failed to decode value ... from field 'sherds': Not a list".
+pub(super) fn pot_sherds_down(ids: &Ids, tag: &mut Tag) {
+    if !ids.quirks.pot_decorations_are_items {
+        return;
+    }
+    let Tag::Compound(root) = tag else {
+        return;
+    };
+    let sherds = JavaString::from("sherds");
+    let Some(Tag::Compound(sides)) = root.get(&sherds) else {
+        return;
+    };
+    let list =
+        ["back", "left", "right", "front"].map(|side| match sides.get(&JavaString::from(side)) {
+            Some(Tag::Compound(stack)) => match stack.get(&JavaString::from("id")) {
+                Some(id @ Tag::String(_)) => id.clone(),
+                _ => Tag::String(JavaString::from("minecraft:brick")),
+            },
+            _ => Tag::String(JavaString::from("minecraft:brick")),
+        });
+    root.insert(sherds, Tag::List(list.to_vec()));
 }
 
 /// A section's states in 26.2's numbering: a palette's entries renumbered, or the global palette repacked
@@ -121,8 +168,11 @@ fn light_update(payload: &[u8]) -> Result<Vec<u8>> {
 /// A particle in 26.2's numbering, its block state too, or its stand-in; `None` when 26.2 has neither (a
 /// native mod's particle). The options stay: the stand-ins in the 26.2 tables (pinned 43..=45 as 41)
 /// carry none, as the particles they stand for; a stand-in with other options would need them rebuilt.
-fn particle_down(ids: &Ids, p: &Particle) -> Option<Particle> {
+pub(super) fn particle_down(ids: &Ids, p: &Particle) -> Option<Particle> {
     let mut p = p.clone();
+    if ids.quirks.simple_spell_particles {
+        p.without_plain_options();
+    }
     p.id = down_or_substitute(ids.particle_type, ids.substitutes.particle_type, p.id)?;
     if let Some(ParticleData::State(s)) = &mut p.data {
         *s = state_down(ids, *s);
@@ -159,38 +209,77 @@ fn particles(ids: &'static Ids, payload: &[u8]) -> Result<Sent> {
     Ok(Sent::Rewritten(w.data))
 }
 
-/// 26.2's explode is 26.3's without the trailing "sound plays" flag: 26.2 always plays the sound, so a
-/// silent blast names `SoundEvents.EMPTY`. Its particles and sound take 26.2's ids; a scattered particle
-/// 26.2 has nothing for is left out.
-fn explode(ids: &'static Ids, payload: &[u8]) -> Result<Sent> {
-    let mut e = play::Explode::read(&mut Reader::new(payload))?;
-    let Some(particle) = particle_down(ids, &e.particle) else {
+/// 26.4's particles for a 26.3 client: the same layout, the particle in 26.3's numbering.
+fn particles_26_3(ids: &'static Ids, payload: &[u8]) -> Result<Sent> {
+    let mut p = play::LevelParticles::read(&mut Reader::new(payload))?;
+    let Some(particle) = particle_down(ids, &p.particle) else {
         return Ok(Sent::Dropped);
     };
-    e.particle = particle;
-    e.block_particles = std::mem::take(&mut e.block_particles)
-        .into_iter()
-        .filter_map(|mut b| {
-            b.particle = particle_down(ids, &b.particle)?;
-            Some(b)
+    p.particle = particle;
+    let _down = ids::renumbering(ids, Way::Down);
+    let mut w = Writer::new();
+    play::LevelParticles::write(&p, &mut w);
+    Ok(Sent::Rewritten(w.data))
+}
+
+/// 26.2's explode is 26.3's without the trailing "sound plays" flag: 26.2 always plays the sound, so a
+/// silent blast names `SoundEvents.EMPTY`. The knockback is empty here, as 26.4 sends the push as
+/// its own packet. Its particles and sound take 26.2's ids; a scattered particle 26.2 has nothing
+/// for is left out.
+fn explode(ids: &'static Ids, payload: &[u8]) -> Result<Sent> {
+    let e = play::Explode::read(&mut Reader::new(payload))?;
+    // A blast whose own particle 26.2 lacks (a native mod's) still pushes the player and plays its
+    // sound: shown with vanilla's explosion particle rather than dropped whole.
+    let explosion = Particle {
+        id: crate::adapter::pinned_ids::particle_type::EXPLOSION,
+        data: None,
+    };
+    let Some(particle) = e
+        .particle
+        .as_ref()
+        .and_then(|p| particle_down(ids, p).or_else(|| particle_down(ids, &explosion)))
+    else {
+        return Ok(Sent::Dropped);
+    };
+    let block_particles = e
+        .block_particles
+        .iter()
+        .filter_map(|b| {
+            Some(play::ExplosionParticle {
+                particle: particle_down(ids, &b.particle)?,
+                scaling: b.scaling,
+                speed: b.speed,
+                weight: b.weight,
+            })
         })
-        .collect();
+        .collect::<Vec<_>>();
     let silent = || (-1, Some((SILENT.to_string(), None)));
-    if !e.play_sound {
-        e.sound = silent();
-    } else if e.sound.1.is_none() {
+    let sound = match &e.sound {
+        None => silent(),
         // An inline sound is named, not numbered.
-        match down_or_substitute(ids.sound_event, ids.substitutes.sound_event, e.sound.0) {
-            Some(id) => e.sound.0 = id,
-            None => e.sound = silent(),
-        }
-    }
+        Some(s) if s.1.is_some() => s.clone(),
+        Some(s) => match down_or_substitute(ids.sound_event, ids.substitutes.sound_event, s.0) {
+            Some(id) => (id, None),
+            None => silent(),
+        },
+    };
     let mut w = Writer::new();
     {
         let _down = ids::renumbering(ids, Way::Down);
-        play::Explode::write(&e, &mut w);
+        Vec3d::write(&e.center, &mut w);
+        w.f32(e.radius);
+        w.i32(e.block_count);
+        <Opt<Vec3d>>::write(&None, &mut w);
+        particle.write(&mut w);
+        play::SoundHolder::write(&sound, &mut w);
+        w.varint(block_particles.len() as i32);
+        for b in &block_particles {
+            b.particle.write(&mut w);
+            w.f32(b.scaling);
+            w.f32(b.speed);
+            w.varint(b.weight);
+        }
     }
-    w.data.pop();
     Ok(Sent::Rewritten(w.data))
 }
 
@@ -224,7 +313,7 @@ fn delta_sum(delta: Option<&play::VecDelta>) -> [i16; 3] {
     match delta {
         None => [0; 3],
         Some(play::VecDelta::Linear(d)) => *d,
-        Some(play::VecDelta::Stepped(steps)) => {
+        Some(play::VecDelta::Stepped(steps, _)) => {
             let mut sum = [0i32; 3];
             for (d, _) in steps {
                 for (s, v) in sum.iter_mut().zip(d) {
@@ -244,6 +333,46 @@ fn position_sync(payload: &[u8]) -> Result<Vec<u8>> {
     w.varint(p.id);
     p.path.end().iter().for_each(|v| w.f64(*v));
     (0..3).for_each(|_| w.f64(0.0));
+    w.f32(p.yaw);
+    w.f32(p.pitch);
+    w.bool(p.on_ground);
+    Ok(w.data)
+}
+
+/// 26.3's stepped VecDelta has no `startImmediately`, which 26.4's starts with: 26.3 always queues the steps
+/// after the interpolation under way.
+fn stepped_move_26_3(payload: &[u8]) -> Result<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    r.varint()?;
+    let steps = r.varint()? as u32 >> 1;
+    let mut w = Writer::new();
+    w.bytes(&payload[..r.position()]);
+    if steps > 0 {
+        r.bool()?;
+    }
+    w.bytes(&payload[r.position()..]);
+    Ok(w.data)
+}
+
+/// 26.3's position sync: the path's steps without 26.4's trailing `startImmediately`, and no head yaw.
+fn position_sync_26_3(payload: &[u8]) -> Result<Vec<u8>> {
+    let p = play::EntityPositionSync::read(&mut Reader::new(payload))?;
+    let mut w = Writer::new();
+    w.varint(p.id);
+    match &p.path {
+        play::PositionPath::Linear(end) => {
+            w.varint(0);
+            Vec3d::write(end, &mut w);
+        }
+        play::PositionPath::Stepped(steps, _) => {
+            w.varint(1);
+            w.varint(steps.len() as i32);
+            for (at, ticks) in steps {
+                Vec3d::write(at, &mut w);
+                w.varint(*ticks);
+            }
+        }
+    }
     w.f32(p.yaw);
     w.f32(p.pitch);
     w.bool(p.on_ground);
@@ -280,10 +409,10 @@ pub(super) fn swing(payload: &[u8]) -> Result<Vec<u8>> {
 mod tests {
     //! Each packet written in 26.2's layout here is read back with `translate`'s 26.2 reader, which brings
     //! it to the pinned layout again.
-    use super::super::super::{ServerVersion, translate};
+    use super::super::super::{ServerVersion, Session, translate};
     use super::*;
     use crate::State;
-    use horizon_world::nbt::Tag;
+    use horizon_core::nbt::Tag;
 
     fn ids() -> &'static Ids {
         ServerVersion::V26_2.ids().unwrap()
@@ -409,6 +538,86 @@ mod tests {
         }
     }
 
+    /// A decorated pot's sherds are a list of four item ids, bricks for the bare sides, in 26.2 (and older):
+    /// in a chunk's block entities as in block_entity_data.
+    #[test]
+    fn a_decorated_pots_sherds_are_a_list_of_items_for_26_2() {
+        let ids = ids();
+        let stack = |id: &str| {
+            let mut c = horizon_core::nbt::Compound::new();
+            c.insert(JavaString::from("id"), Tag::String(JavaString::from(id)));
+            Tag::Compound(c)
+        };
+        let mut sides = horizon_core::nbt::Compound::new();
+        sides.insert(JavaString::from("back"), stack("minecraft:brick"));
+        sides.insert(
+            JavaString::from("front"),
+            stack("minecraft:angler_pottery_sherd"),
+        );
+        sides.insert(
+            JavaString::from("right"),
+            stack("minecraft:arms_up_pottery_sherd"),
+        );
+        let mut root = horizon_core::nbt::Compound::new();
+        root.insert(JavaString::from("sherds"), Tag::Compound(sides));
+        let list = |names: [&str; 4]| {
+            let items = names.map(|n| Tag::String(JavaString::from(n))).to_vec();
+            let mut c = horizon_core::nbt::Compound::new();
+            c.insert(JavaString::from("sherds"), Tag::List(items));
+            Tag::Compound(c)
+        };
+        let expected = list([
+            "minecraft:brick",
+            "minecraft:brick",
+            "minecraft:arms_up_pottery_sherd",
+            "minecraft:angler_pottery_sherd",
+        ]);
+        // block_entity_data
+        let mut data = Tag::Compound(root.clone());
+        pot_sherds_down(ids, &mut data);
+        assert_eq!(data, expected);
+        // a block entity with no sherds, or one a 26.3 client reads, is left as it is
+        let mut other = Tag::Compound(Default::default());
+        pot_sherds_down(ids, &mut other);
+        assert_eq!(other, Tag::Compound(Default::default()));
+        // a chunk's block entities
+        let plains = Paletted::from_values(&[1; chunk::BIOMES], Strategy::Biomes, 0);
+        let section = Section {
+            non_empty: 4096,
+            fluids: 0,
+            states: Paletted::from_values(&[8; chunk::BLOCKS], Strategy::Blocks, 16),
+            biomes: plains,
+        };
+        let p = play::LevelChunkWithLight {
+            x: 0,
+            z: 0,
+            chunk: chunk::ChunkData {
+                heightmaps: vec![(1, vec![0x0101; 37])],
+                buffer: chunk::ChunkData::from_sections(&[section]),
+                block_entities: vec![chunk::BlockEntityInfo {
+                    packed_xz: 0,
+                    y: 64,
+                    kind: ids.block_entity_type.up(0).unwrap(),
+                    tag: Tag::Compound(root),
+                }],
+            },
+            light: light(),
+        };
+        let old = rewritten(
+            down(
+                ids,
+                packet_ids::play::clientbound::LEVEL_CHUNK_WITH_LIGHT,
+                &encode(&p),
+            )
+            .unwrap(),
+        );
+        let mut r = Reader::new(&old);
+        r.i32().unwrap();
+        r.i32().unwrap();
+        let c = chunk::ChunkData::read(&mut r).unwrap();
+        assert_eq!(c.block_entities[0].tag, expected);
+    }
+
     #[test]
     fn a_state_26_2_lacks_goes_down_as_its_stand_in() {
         let ids = ids();
@@ -433,7 +642,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let back = translate::light_update(&old).unwrap();
+        let back = translate::light_update(&Session::new(ServerVersion::V26_2), &old).unwrap();
         assert_eq!(play::LightUpdate::read(&mut Reader::new(&back)).unwrap(), p);
     }
 
@@ -493,10 +702,10 @@ mod tests {
             data: Some(ParticleData::State(5543)),
         };
         assert_eq!(send(block.clone()), block);
-        // 44 is new in 26.3: it shows as its stand-in, 41.
+        // 45 is new in 26.3: it shows as its stand-in, cherry_leaves (42).
         assert_eq!(
-            send(Particle { id: 44, data: None }),
-            Particle { id: 41, data: None }
+            send(Particle { id: 45, data: None }),
+            Particle { id: 42, data: None }
         );
     }
 
@@ -530,17 +739,16 @@ mod tests {
         assert_eq!(r.i32().unwrap(), 0);
     }
 
-    fn blast(play_sound: bool, sound: i32) -> play::Explode {
+    fn blast(silent: bool, sound: i32) -> play::Explode {
         play::Explode {
             center: [10.0, 70.0, -4.0],
             radius: 4.0,
             block_count: 17,
-            knockback: Some([0.1, 0.2, 0.3]),
-            particle: Particle {
+            particle: Some(Particle {
                 id: 28,
                 data: Some(ParticleData::Color(-1)),
-            },
-            sound: (sound, None),
+            }),
+            sound: (!silent).then_some((sound, None)),
             block_particles: vec![
                 play::ExplosionParticle {
                     particle: Particle {
@@ -562,15 +770,16 @@ mod tests {
                     weight: 1,
                 },
             ],
-            play_sound,
         }
     }
 
-    /// 26.2's explode read back as `translate` reads it: the flag 26.2 lacks appended, ids renumbered up.
+    /// 26.2's explode read back as `translate` reads it: the flag 26.2 lacks appended, then
+    /// 26.3's layout converted to 26.4's.
     fn explode_up(old: &[u8]) -> play::Explode {
         let mut body = old.to_vec();
         body.push(1);
-        let _up = ids::renumbering(ids(), Way::Up);
+        let session = Session::new(ServerVersion::V26_2);
+        let body = translate::explode_from_26_3(&session, &body).unwrap();
         play::Explode::read(&mut Reader::new(&body)).unwrap()
     }
 
@@ -581,7 +790,7 @@ mod tests {
         let sound = (0..400)
             .find(|&s| ids.sound_event.down(s) == Some(s))
             .unwrap();
-        let e = blast(true, sound);
+        let e = blast(false, sound);
         let old =
             rewritten(down(ids, packet_ids::play::clientbound::EXPLODE, &encode(&e)).unwrap());
         assert_eq!(
@@ -606,13 +815,13 @@ mod tests {
             down(
                 ids,
                 packet_ids::play::clientbound::EXPLODE,
-                &encode(&blast(false, 0)),
+                &encode(&blast(true, 0)),
             )
             .unwrap(),
         );
         assert_eq!(
             explode_up(&old).sound,
-            (-1, Some((SILENT.to_string(), None)))
+            Some((-1, Some((SILENT.to_string(), None))))
         );
     }
 
@@ -656,11 +865,10 @@ mod tests {
 
     #[test]
     fn a_stepped_move_goes_down_as_its_sum() {
-        let stepped = play::VecDelta::Stepped(vec![
-            ([100, 0, -5], 1),
-            ([200, 30000, -5], 2),
-            ([0, 30000, 0], 3),
-        ]);
+        let stepped = play::VecDelta::Stepped(
+            vec![([100, 0, -5], 1), ([200, 30000, -5], 2), ([0, 30000, 0], 3)],
+            true,
+        );
         assert_eq!(delta_sum(Some(&stepped)), [300, i16::MAX, -10]);
     }
 
@@ -672,6 +880,7 @@ mod tests {
             path: play::PositionPath::Linear([100.5, 64.0, -20.25]),
             yaw: 90.0,
             pitch: -10.0,
+            head_yaw: 90.0,
             on_ground: false,
         };
         let old = rewritten(
@@ -690,7 +899,10 @@ mod tests {
         );
         // A stepped path goes as where it ends.
         let stepped = play::EntityPositionSync {
-            path: play::PositionPath::Stepped(vec![([1.0, 2.0, 3.0], 1), ([4.0, 5.0, 6.0], 2)]),
+            path: play::PositionPath::Stepped(
+                vec![([1.0, 2.0, 3.0], 1), ([4.0, 5.0, 6.0], 2)],
+                true,
+            ),
             ..p
         };
         let old = rewritten(
@@ -753,7 +965,7 @@ mod tests {
         let sent = s.clientbound(&p.encode()).unwrap().unwrap();
         let mut r = Reader::new(&sent);
         r.varint().unwrap();
-        let back = translate::light_update(r.rest()).unwrap();
+        let back = translate::light_update(&Session::new(s.version), r.rest()).unwrap();
         assert_eq!(
             play::Clientbound::decode(packet_ids::play::clientbound::LIGHT_UPDATE, &back).unwrap(),
             p

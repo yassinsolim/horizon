@@ -15,10 +15,30 @@ use std::collections::BTreeSet;
 use crate::config::{self, Config};
 use crate::custom::Custom;
 use crate::{
-    ComputeProgram, eval_condition, preprocess, translate_composite, translate_compute,
-    translate_gbuffers, translate_shadow,
+    ComputeProgram, eval_condition, preprocess, translate_composite, translate_gbuffers,
+    translate_shadow,
 };
 use crate::{GbuffersInputs, Macros, Pack, Preprocessed, Program, Properties, Target};
+
+/// `indirect.<pass>`: three unsigned work-group counts in a storage buffer (3.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndirectDispatch {
+    pub buffer: u32,
+    pub offset: u64,
+}
+
+impl IndirectDispatch {
+    fn parse(value: &str) -> Option<Self> {
+        let mut words = value.split_whitespace();
+        let buffer = words.next()?.parse().ok()?;
+        let offset: u64 = words.next()?.parse().ok()?;
+        if buffer > 8 || !offset.is_multiple_of(4) || words.next().is_some() {
+            return None;
+        }
+        offset.checked_add(12)?;
+        Some(Self { buffer, offset })
+    }
+}
 
 /// Which group of 2.1 a program belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,6 +163,12 @@ const TERRAIN_CUTOUT: [&str; 5] = [
     "gbuffers_basic",
 ];
 
+/// `shadow_solid` and its fallback (spec 2.4): solid terrain in the shadow pass.
+const SHADOW_SOLID: [&str; 2] = ["shadow_solid", "shadow"];
+
+/// `shadow_cutout` and its fallback (spec 2.4): cutout terrain in the shadow pass.
+const SHADOW_CUTOUT: [&str; 2] = ["shadow_cutout", "shadow"];
+
 /// `gbuffers_line` and its fallback, as in Iris: lines such as the block outline.
 const LINES: [&str; 2] = ["gbuffers_line", "gbuffers_basic"];
 
@@ -260,6 +286,10 @@ pub struct PostProgram {
     /// vanilla draws it, the disc and the void without blending (`RenderPipelines.SKY`), the stars
     /// with [`STARS_BLEND`] and the sunset fan with `blend`.
     pub vanilla_sky_blends: bool,
+    /// `gbuffers_block` (or its fallback) without a `blend.*` of its own: banner patterns blend
+    /// with [`TRANSLUCENT_BLEND`] (`RenderPipelines.BANNER_PATTERN`), as Iris keeps a render
+    /// type's own blend where a pack doesn't override it. They write no depth either way.
+    pub vanilla_translucent_parts: bool,
     /// Per-buffer blend overrides, keyed by colortex index (not output location).
     pub buffer_blends: Vec<(u32, Option<Blend>)>,
     /// Bit n: `colortex<n>MipmapEnabled` in its fragment stage, so buffer n's mip chain is
@@ -458,6 +488,9 @@ pub enum ShadowCulling {
     Reversed,
 }
 
+mod mod_bindings;
+pub use mod_bindings::{ModPassSlot, ModPostProgram, ModProgramRequest};
+
 #[derive(Clone)]
 pub struct Post {
     /// The folder the programs came from: `""` for `shaders` itself, else `world0`...
@@ -488,6 +521,8 @@ pub struct Post {
     pub sky: Option<PostProgram>,
     /// What draws the sun and moon, between the sunset and the stars.
     pub sky_textured: Option<PostProgram>,
+    /// Independent requests for the sky disc, stars, sun and moon geometry.
+    pub sky_visibility: crate::SkyVisibility,
     /// What draws entities, after terrain.
     pub entities: Option<PostProgram>,
     /// What draws block entities, after terrain.
@@ -518,9 +553,14 @@ pub struct Post {
     pub clouds_off: bool,
     /// Some program reads a shadow buffer, or `shadow.enabled=true`: the shadow pass runs (2.5).
     pub shadow_pass: bool,
-    /// When it runs: what draws solid and cutout terrain from the light (`shadow`), and
+    /// When it runs: what draws solid and cutout terrain from the light (`shadow`, or
+    /// `shadow_solid` when split), cutout terrain (`shadow_cutout`, when split), and
     /// translucent terrain (`shadow_water` or `shadow`), into the shadow buffers (2.4).
     pub shadow: Option<PostProgram>,
+    /// Combined `shadow` without the per-part `hz_cutout` varying, for a GPU whose output limit
+    /// refuses `shadow` when the pack already uses every inter-stage output.
+    pub shadow_plain: Option<PostProgram>,
+    pub shadow_cutout: Option<PostProgram>,
     pub shadow_water: Option<PostProgram>,
     /// `shadow_water` without the boats' water patches (`GbuffersInputs::water_patches`), for a
     /// GPU that refuses it with them: their vertex output is one more than a pack writing as
@@ -551,6 +591,8 @@ pub struct Post {
     /// The shadowcolor buffers the shadow programs have: 2, or all 8 when the pack names the
     /// `HIGHER_SHADOWCOLOR` feature (`iris.features.required` or `.optional`).
     pub shadow_colors: usize,
+    /// Required independent attachment blending (spec 3.2); the renderer checks its adapter.
+    pub per_buffer_blending_required: bool,
     /// `bufferObject.*`, by binding.
     pub buffer_objects: std::collections::BTreeMap<u32, BufferObject>,
     /// `image.*`.
@@ -561,12 +603,18 @@ pub struct Post {
     pub config: Config,
     /// Programs skipped and why, as `program: message` or `file:line: message`.
     pub notes: Vec<String>,
+    /// Resolved pack programs for mod-registered `RenderPipeline`s with `PackBinding`.
+    pub mod_programs: Vec<ModPostProgram>,
+    /// Auxiliary depth samplers declared by mods: `(sampler_name, depth_target_id)`.
+    pub mod_depth_samplers: Vec<(String, String)>,
+    /// Previous-frame uniform mappings declared by mods: `(previous_name, current_name)`.
+    pub mod_uniform_previous: Vec<(String, String)>,
 }
 
 impl Post {
     /// Every program that loaded: the passes', what draws the game's geometry, the shadow
-    /// pass's and its composites.
-    fn every_program(&self) -> impl Iterator<Item = &PostProgram> {
+    /// pass's and its composites, and any mod-bound pack programs.
+    pub fn every_program(&self) -> impl Iterator<Item = &PostProgram> {
         let draws = [
             &self.terrain,
             &self.terrain_cutout,
@@ -579,12 +627,18 @@ impl Post {
             &self.entities_translucent,
             &self.particles,
             &self.particles_translucent,
+            &self.beacon_beam,
             &self.damaged_block,
             &self.clouds,
+            &self.lines,
             &self.weather,
             &self.hand,
+            &self.hand_water,
             &self.shadow,
+            &self.shadow_plain,
+            &self.shadow_cutout,
             &self.shadow_water,
+            &self.shadow_water_plain,
             &self.shadow_entities,
             &self.shadow_block,
         ];
@@ -592,6 +646,7 @@ impl Post {
             .iter()
             .chain(draws.into_iter().flatten())
             .chain(&self.shadow_comp)
+            .chain(self.mod_programs.iter().map(|m| &m.program))
     }
 
     /// The fewest bytes each storage buffer (`bufferObject.<n>`, set 4) needs for every stage
@@ -688,10 +743,16 @@ pub struct GameInputs {
     /// `terrain` with both parts in one draw (`GbuffersInputs::parts`): given, a pack drawing
     /// both with one program draws them in one pass.
     pub terrain_one_pass: Option<GbuffersInputs>,
+    /// Split a one-pass terrain program (`gbuffers_terrain` without `_solid` or `_cutout`) into
+    /// `terrain_parts` whenever solid and cutout terrain have different alpha tests, so solid
+    /// terrain's fragment shader carries no cutout `discard` (Apple's tiled GPUs).
+    pub split_terrain_parts: bool,
     /// Terrain read vertex by vertex, for a shadow program with a geometry stage.
     pub terrain_geometry: Option<crate::GeometryInputs>,
     /// Entities and block entities read vertex by vertex, for the same.
     pub entity_geometry: Option<crate::GeometryInputs>,
+    /// Declarative shader-pack bindings from mod-registered `RenderPipeline`s.
+    pub mod_programs: Vec<ModProgramRequest>,
 }
 
 /// Loads the post-processing programs of `folder` and, for the geometry `inputs` describes, the
@@ -736,6 +797,7 @@ pub fn load_post(
         water_undrawn: false,
         sky: None,
         sky_textured: None,
+        sky_visibility: crate::SkyVisibility::parse(properties),
         entities: None,
         block: None,
         block_translucent: None,
@@ -752,6 +814,8 @@ pub fn load_post(
         clouds_off: false,
         shadow_pass: false,
         shadow: None,
+        shadow_plain: None,
+        shadow_cutout: None,
         shadow_water: None,
         shadow_water_plain: None,
         shadow_entities: None,
@@ -770,6 +834,11 @@ pub fn load_post(
             2
         },
         buffer_objects: Default::default(),
+        per_buffer_blending_required: properties
+            .get("iris.features.required")
+            .unwrap_or_default()
+            .split_whitespace()
+            .any(|name| name.eq_ignore_ascii_case("PER_BUFFER_BLENDING")),
         images: Vec::new(),
         shadow_culling: match properties.get("shadow.culling").map(str::trim) {
             Some("false") => ShadowCulling::Off,
@@ -778,7 +847,90 @@ pub fn load_post(
         },
         config: Config::default(),
         notes: Vec::new(),
+        mod_programs: Vec::new(),
+        mod_depth_samplers: Vec::new(),
+        mod_uniform_previous: Vec::new(),
     };
+    let mut macros_with_mods = macros.clone();
+    // Mod defines, previous-uniform names, and depth samplers whose declarations disagree
+    // are dropped entirely (with a note) rather than silently keeping the first or last
+    // value: a shared name bound to the wrong value/source breaks the other pipeline.
+    // Registration validation refuses such pipelines outright; this guards unvalidated
+    // requests.
+    let mut mod_defines: Vec<(String, String)> = Vec::new();
+    let mut conflicted_defines: Vec<String> = Vec::new();
+    let mut conflicted_previous: Vec<String> = Vec::new();
+    let mut conflicted_samplers: Vec<String> = Vec::new();
+    for req in &inputs.mod_programs {
+        for (name, value) in &req.defines {
+            if conflicted_defines.contains(name) {
+                continue;
+            }
+            match mod_defines.iter().position(|(d, _)| d == name) {
+                Some(pos) if mod_defines[pos].1 != *value => {
+                    let first = mod_defines[pos].1.clone();
+                    mod_defines.remove(pos);
+                    conflicted_defines.push(name.clone());
+                    post.notes.push(format!(
+                        "mod define `{name}` declared with both `{first}` and `{value}`; \
+                         it is left undefined"
+                    ));
+                }
+                Some(_) => {}
+                None => mod_defines.push((name.clone(), value.clone())),
+            }
+        }
+        if let (Some(sampler), Some(id)) = (&req.depth_sampler, &req.depth_target_id)
+            && !conflicted_samplers.contains(sampler)
+        {
+            match post
+                .mod_depth_samplers
+                .iter()
+                .position(|(s, _)| s == sampler)
+            {
+                Some(pos) if post.mod_depth_samplers[pos].1 != *id => {
+                    let first = post.mod_depth_samplers[pos].1.clone();
+                    post.mod_depth_samplers.remove(pos);
+                    conflicted_samplers.push(sampler.clone());
+                    post.notes.push(format!(
+                        "mod depth sampler `{sampler}` declared for both `{first}` and \
+                         `{id}`; its depth target is left unbound"
+                    ));
+                }
+                Some(_) => {}
+                None => post.mod_depth_samplers.push((sampler.clone(), id.clone())),
+            }
+        }
+        for (current, prev) in &req.uniforms {
+            let Some(prev) = prev else { continue };
+            if conflicted_previous.contains(prev) {
+                continue;
+            }
+            match post
+                .mod_uniform_previous
+                .iter()
+                .position(|(p, _)| p == prev)
+            {
+                Some(pos) if post.mod_uniform_previous[pos].1 != *current => {
+                    let first = post.mod_uniform_previous[pos].1.clone();
+                    post.mod_uniform_previous.remove(pos);
+                    conflicted_previous.push(prev.clone());
+                    post.notes.push(format!(
+                        "mod previous uniform `{prev}` declared for both `{first}` and \
+                         `{current}`; it is left untracked"
+                    ));
+                }
+                Some(_) => {}
+                None => post
+                    .mod_uniform_previous
+                    .push((prev.clone(), current.clone())),
+            }
+        }
+    }
+    for (name, value) in &mod_defines {
+        macros_with_mods.define(name, value);
+    }
+    let macros = &macros_with_mods;
     let options = crate::with_options(pack, macros);
     for e in &properties.entries {
         if let Some(n) = e.key.strip_prefix("bufferObject.") {
@@ -792,7 +944,7 @@ pub fn load_post(
             continue;
         }
         if let Some(name) = e.key.strip_prefix("image.") {
-            match CustomImage::parse(name, &options.expand(&e.value)) {
+            match CustomImage::parse(name, &e.value) {
                 Some(i) => post.images.push(i),
                 None => post.notes.push(format!("`{}`: not an image", e.key)),
             }
@@ -819,6 +971,7 @@ pub fn load_post(
         switches: crate::switches_on(pack),
         options,
         geometry: None,
+        skip_shadow_config: false,
         post: &mut post,
     };
     for (group, base) in GROUPS {
@@ -852,24 +1005,6 @@ pub fn load_post(
     // Whether the pack has a program for each part, loaded or not.
     let [has_solid, has_cutout] =
         [&TERRAIN_SOLID, &TERRAIN_CUTOUT].map(|chain| chain.iter().any(|n| loader.has(n)));
-    let mut gbuffers = |names: &[&str], group, inputs: &GbuffersInputs| {
-        names.iter().find_map(|name| {
-            // `alphaTest.<program>` replaces the geometry's default test (OQ-23).
-            let key = properties.get(&format!("alphaTest.{name}"));
-            let test = key.and_then(|v| crate::AlphaTest::parse(v.trim()));
-            let mut inputs = inputs.clone();
-            if let Some(test) = test {
-                inputs.alpha_test = test;
-                // One program's solid and cutout parts in one pass: both, as in two.
-                if let Some(parts) = &mut inputs.parts {
-                    parts.cutout_alpha_test = test;
-                }
-            }
-            loader.load(name.to_string(), group, |v, f| {
-                translate_gbuffers(v, f, Target::Buffers, &inputs)
-            })
-        })
-    };
     // The sky's parts blend as vanilla draws them (the sunset fan translucent, the stars
     // [`STARS_BLEND`], the disc and the void not at all), unless `blend.*` says otherwise. Iris 1.11.7 left exactly what
     // `gbuffers_skybasic` wrote on the sky disc, alpha 0.25 included, with a probe pack of ours
@@ -877,7 +1012,7 @@ pub fn load_post(
     let sky = inputs
         .sky
         .as_ref()
-        .and_then(|i| gbuffers(&SKY, Group::Gbuffers, i));
+        .and_then(|i| loader.load_gbuffers(&SKY, Group::Gbuffers, i));
     let sky = sky.map(|mut p| {
         let own = blend(properties, &p.name);
         p.vanilla_sky_blends = own.is_none();
@@ -885,7 +1020,8 @@ pub fn load_post(
         p
     });
     let celestial = inputs.celestial.as_ref();
-    let sky_textured = celestial.and_then(|i| gbuffers(&SKY_TEXTURED, Group::Gbuffers, i));
+    let sky_textured =
+        celestial.and_then(|i| loader.load_gbuffers(&SKY_TEXTURED, Group::Gbuffers, i));
     let sky_textured = sky_textured.map(|mut p| {
         p.blend = blend(properties, &p.name).unwrap_or(Some(CELESTIAL_BLEND));
         p
@@ -900,15 +1036,18 @@ pub fn load_post(
     };
     let (entities, block) = match &inputs.entities {
         Some(i) => (
-            entity_blend(gbuffers(&ENTITIES, Group::Gbuffers, i)),
-            entity_blend(gbuffers(&BLOCK, Group::Gbuffers, i)),
+            entity_blend(loader.load_gbuffers(&ENTITIES, Group::Gbuffers, i)),
+            entity_blend(loader.load_gbuffers(&BLOCK, Group::Gbuffers, i)).map(|mut p| {
+                p.vanilla_translucent_parts = blend(properties, &p.name).is_none();
+                p
+            }),
         ),
         None => (None, None),
     };
     let damaged_block = inputs
         .entities
         .as_ref()
-        .and_then(|i| gbuffers(&["gbuffers_damagedblock"], Group::Gbuffers, i))
+        .and_then(|i| loader.load_gbuffers(&["gbuffers_damagedblock"], Group::Gbuffers, i))
         .map(|mut p| {
             p.blend = blend(properties, &p.name).unwrap_or(Some([
                 Factor::DstColor,
@@ -935,7 +1074,8 @@ pub fn load_post(
                 p
             })
         };
-    let mut gbuffers_dyn = |names: &[&str], i: &GbuffersInputs| gbuffers(names, Group::Gbuffers, i);
+    let mut gbuffers_dyn =
+        |names: &[&str], i: &GbuffersInputs| loader.load_gbuffers(names, Group::Gbuffers, i);
     let entities_translucent = translucent(&ENTITIES_TRANSLUCENT, 0.0, &mut gbuffers_dyn);
     let particles = translucent(&PARTICLES, 0.1, &mut gbuffers_dyn);
     // Optional slots deliberately have no fallback chain: an absent, disabled or rejected
@@ -968,7 +1108,7 @@ pub fn load_post(
     let weather = inputs
         .weather
         .as_ref()
-        .and_then(|i| gbuffers(&WEATHER, Group::Translucent, i));
+        .and_then(|i| loader.load_gbuffers(&WEATHER, Group::Translucent, i));
     let weather = weather.map(|mut p| {
         p.blend = blend(properties, &p.name).unwrap_or(Some(TRANSLUCENT_BLEND));
         p
@@ -977,7 +1117,7 @@ pub fn load_post(
     let hand = inputs
         .hand
         .as_ref()
-        .and_then(|i| gbuffers(&HAND, Group::Gbuffers, i))
+        .and_then(|i| loader.load_gbuffers(&HAND, Group::Gbuffers, i))
         .map(|mut p| {
             p.blend = blend(properties, &p.name).flatten();
             p
@@ -986,12 +1126,19 @@ pub fn load_post(
     let hand_water = inputs
         .hand
         .as_ref()
-        .and_then(|i| gbuffers(&HAND_WATER, Group::Translucent, i))
+        .and_then(|i| loader.load_gbuffers(&HAND_WATER, Group::Translucent, i))
         .map(|mut p| {
             p.blend = blend(properties, &p.name).unwrap_or(Some(TRANSLUCENT_BLEND));
             p
         });
     if let Some(terrain) = &inputs.terrain {
+        let solid_stage = Some(crate::render_stage("TERRAIN_SOLID") as i32);
+        let water_stage = Some(crate::render_stage("TERRAIN_TRANSLUCENT") as i32);
+        let with_stage = |inputs: &GbuffersInputs, stage: Option<i32>| {
+            let mut inputs = inputs.clone();
+            inputs.const_draw_stage = inputs.const_draw_stage.or(stage);
+            inputs
+        };
         // Cutout terrain's alpha test, unless `alphaTest.*` says otherwise (3.2): alpha above
         // 0.5, which `alphaTestRef` reads. Iris 1.11.7 with probe packs of ours (#9307), through
         // gbuffers_terrain alone or gbuffers_terrain_cutout: cutout fragments written with alpha
@@ -1002,7 +1149,7 @@ pub fn load_post(
             reference: 0.5,
         });
         let cutout = |inputs: &GbuffersInputs| {
-            let mut cutout = inputs.clone();
+            let mut cutout = with_stage(inputs, solid_stage);
             cutout.alpha_test = cutout.alpha_test.or(cut);
             cutout
         };
@@ -1010,16 +1157,90 @@ pub fn load_post(
         // cutout terrain apart, each with its own program, falling back to gbuffers_terrain's
         // chain (Iris 1.11.7 with probe packs having both, or one of them); any other pack draws
         // both parts with gbuffers_terrain's chain, each quad with its part's alpha test (#9307),
-        // in one pass: two passes would run every vertex of solid terrain twice. Solid
-        // terrain gets no default alpha test, and alphaTestRef 0: in those probes Iris kept
-        // solid fragments written with alpha 0.05, through either program, and also 0.0
-        // through gbuffers_terrain alone or gbuffers_terrain_solid (#9307).
-        let parts = inputs.terrain_parts.as_ref().filter(|_| split_terrain);
+        // in one combined program unless `split_terrain_parts` splits safe programs so solid
+        // terrain carries no cutout `discard` (each part then receives only its own quads, so
+        // regular sections' vertices still run once). Solid terrain gets no default alpha test, and alphaTestRef 0:
+        // in those probes Iris kept solid fragments written with alpha 0.05, through either
+        // program, and also 0.0 through gbuffers_terrain alone or gbuffers_terrain_solid (#9307).
+        let one_pass_inputs = || {
+            inputs.terrain_one_pass.as_ref().map(|both| {
+                let mut both = with_stage(both, solid_stage);
+                if let Some(parts) = &mut both.parts {
+                    parts.cutout_alpha_test = parts.cutout_alpha_test.or(cut);
+                }
+                both
+            })
+        };
+        let parts = inputs
+            .terrain_parts
+            .as_ref()
+            .filter(|_| split_terrain || inputs.split_terrain_parts);
         let mut lone = None;
         let (solid, terrain_cutout) = match parts {
+            Some([solid_in, cut_in]) if !split_terrain => {
+                // On Apple's tiled GPUs (`split_terrain_parts`), try splitting a one-pass terrain
+                // program so solid terrain carries no cutout `discard`. Fall back to the combined
+                // pass if the resolved program overrides `alphaTest`, enables blending (order
+                // sensitive), writes `gl_FragDepth` (already disables early-Z and can flip
+                // equal-depth winners), or uses storage images/buffers (whose snapshot timing or
+                // distant-tile vertex writes differ when split).
+                let notes_before = loader.post.notes.len();
+                let config_before = loader.post.config.clone();
+                let solid = loader.load_gbuffers(
+                    &TERRAIN,
+                    Group::Gbuffers,
+                    &with_stage(solid_in, solid_stage),
+                );
+                match solid {
+                    Some(s) if can_synthetically_split(&s, properties) => {
+                        let notes_after_solid = loader.post.notes.len();
+                        let config_after_solid = loader.post.config.clone();
+                        let cut = loader.load_gbuffers(
+                            &[s.name.as_str()],
+                            Group::Gbuffers,
+                            &cutout(cut_in),
+                        );
+                        // Both parts preprocess the same source files; keep `config` (including
+                        // its notes and `seen` map) from the first pass so warnings don't repeat.
+                        loader.post.config = config_after_solid;
+                        match cut {
+                            Some(c) => {
+                                // Drop duplicate preprocessing/translator warnings from the
+                                // second pass of the identical files (shadowless loads return
+                                // before the end-of-load deduplication pass).
+                                loader.post.notes.truncate(notes_after_solid);
+                                (Some(s), Some(c))
+                            }
+                            None => {
+                                lone = Some(format!(
+                                    "{}: cutout terrain's program didn't load; the game draws all terrain",
+                                    s.name
+                                ));
+                                (None, None)
+                            }
+                        }
+                    }
+                    Some(_) => {
+                        loader.post.notes.truncate(notes_before);
+                        loader.post.config = config_before;
+                        let combined = match one_pass_inputs() {
+                            Some(both) => loader.load_gbuffers(&TERRAIN, Group::Gbuffers, &both),
+                            None => {
+                                loader.load_gbuffers(&TERRAIN, Group::Gbuffers, &cutout(terrain))
+                            }
+                        };
+                        (combined, None)
+                    }
+                    None => (None, None),
+                }
+            }
             Some([solid, cut]) => {
-                let solid = gbuffers(&TERRAIN_SOLID, Group::Gbuffers, solid);
-                let cut = gbuffers(&TERRAIN_CUTOUT, Group::Gbuffers, &cutout(cut));
+                let solid = loader.load_gbuffers(
+                    &TERRAIN_SOLID,
+                    Group::Gbuffers,
+                    &with_stage(solid, solid_stage),
+                );
+                let cut = loader.load_gbuffers(&TERRAIN_CUTOUT, Group::Gbuffers, &cutout(cut));
                 // One part loaded: its name, the other part, and whether the pack has a
                 // program for that one.
                 let one = match (&solid, &cut) {
@@ -1049,26 +1270,23 @@ pub fn load_post(
                     None => (solid, cut),
                 }
             }
-            None => match &inputs.terrain_one_pass {
-                Some(both) => {
-                    let mut both = both.clone();
-                    if let Some(parts) = &mut both.parts {
-                        parts.cutout_alpha_test = parts.cutout_alpha_test.or(cut);
-                    }
-                    (gbuffers(&TERRAIN, Group::Gbuffers, &both), None)
-                }
+            None => match one_pass_inputs() {
+                Some(both) => (loader.load_gbuffers(&TERRAIN, Group::Gbuffers, &both), None),
                 // A game that draws terrain in one part: all of it with the cutout test.
-                None => (gbuffers(&TERRAIN, Group::Gbuffers, &cutout(terrain)), None),
+                None => (
+                    loader.load_gbuffers(&TERRAIN, Group::Gbuffers, &cutout(terrain)),
+                    None,
+                ),
             },
         };
         // gbuffers_water falls back to gbuffers_terrain's chain (2.3).
         // Water discards what lies behind the boats' water patches (`GbuffersInputs::water_mask`).
-        let water = gbuffers(
+        let water = loader.load_gbuffers(
             &WATER,
             Group::Translucent,
             &GbuffersInputs {
                 water_mask: true,
-                ..terrain.clone()
+                ..with_stage(terrain, water_stage)
             },
         );
         loader.post.notes.extend(lone);
@@ -1112,6 +1330,8 @@ pub fn load_post(
     loader.post.weather = weather;
     loader.post.hand = hand;
     loader.post.hand_water = hand_water;
+    loader.post.mod_programs =
+        mod_bindings::load_mod_programs(&mut loader, properties, &inputs.mod_programs);
     let flag = |key: &str| properties.get(key).map(|v| v.trim() == "true");
     loader.post.translucent_late = flag("separateEntityDraws").unwrap_or(false);
     // Keep the legacy timing here. The renderer moves ordinary mixed particles earlier
@@ -1121,26 +1341,19 @@ pub fn load_post(
         Some(_) => true,
         None => !flag("particles.before.deferred").unwrap_or(false),
     };
-    load_shadow(
-        &mut loader,
-        inputs.terrain.as_ref(),
-        inputs.entities.as_ref(),
-        [&inputs.terrain_geometry, &inputs.entity_geometry].map(Option::as_ref),
-    );
+    load_shadow(&mut loader, inputs);
     post
 }
 
 /// Whether the shadow pass runs (2.5) and, when it does, its programs: `shadow_solid` and
-/// `shadow_cutout` are not used (2.4, Legacy); the game's solid and cutout terrain is one draw.
-/// `shadow_entities` and `shadow_block` read the entities' vertices (`entities`). A program
-/// with a geometry stage reads its vertices itself: `geometry` holds how, for terrain and for
-/// entities.
-fn load_shadow(
-    loader: &mut Loader<'_>,
-    terrain: Option<&GbuffersInputs>,
-    entities: Option<&GbuffersInputs>,
-    geometry: [Option<&crate::GeometryInputs>; 2],
-) {
+/// `shadow_cutout` (spec 2.4, falling back to `shadow`), `shadow_water`, `shadow_entities`, and
+/// `shadow_block`. On Apple's tiled GPUs (`split_terrain_parts`), a safe one-pass `shadow`
+/// terrain program is also split when solid terrain becomes discard-free while cutout keeps
+/// its alpha test, restoring hidden-surface removal on opaque shadow casters.
+fn load_shadow(loader: &mut Loader<'_>, inputs: &GameInputs) {
+    let terrain = inputs.terrain.as_ref();
+    let entities = inputs.entities.as_ref();
+    let geometry = [&inputs.terrain_geometry, &inputs.entity_geometry].map(Option::as_ref);
     let post = &*loader.post;
     let gbuffers = [
         &post.terrain,
@@ -1163,16 +1376,39 @@ fn load_shadow(
     ];
     // A program's compute stages count as its other stages do: Iris 1.11.7 drew the shadow map
     // for a probe pack of ours whose only reader of it was `prepare.csh` (#10490).
-    let reads = (post.programs.iter())
-        .chain(gbuffers.into_iter().flatten())
-        .flat_map(|p| {
-            let stages = p.program.iter().map(|q| &q.interface);
-            stages.chain(p.compute.iter().map(|(_, c)| &c.interface))
+    let image_reads = |interface: &crate::Interface| {
+        interface.images.iter().any(|image| {
+            matches!(
+                image.before.as_deref().unwrap_or(&image.name),
+                "shadowcolorimg0" | "shadowcolorimg1"
+            )
         })
-        .flat_map(|i| &i.samplers)
-        .any(|s| {
-            SHADOW_SAMPLERS.contains(&s.name.as_str())
-                || config::shadow_color(&s.name).is_some_and(|n| n < loader.post.shadow_colors)
+    };
+    let reads = post
+        .mod_programs
+        .iter()
+        .any(|m| m.slot == ModPassSlot::Shadow)
+        || (post.programs.iter())
+            .chain(gbuffers.into_iter().flatten())
+            .chain(post.mod_programs.iter().map(|m| &m.program))
+            .flat_map(|p| {
+                let stages = p.program.iter().map(|q| &q.interface);
+                stages.chain(p.compute.iter().map(|(_, c)| &c.interface))
+            })
+            .any(|i| {
+                i.samplers.iter().any(|s| {
+                    SHADOW_SAMPLERS.contains(&s.name.as_str())
+                        || config::shadow_color(&s.name)
+                            .is_some_and(|n| n < loader.post.shadow_colors)
+                }) || image_reads(i)
+            })
+        || post.lines.iter().any(|program| {
+            program
+                .program
+                .iter()
+                .map(|stage| &stage.interface)
+                .chain(program.compute.iter().map(|(_, stage)| &stage.interface))
+                .any(image_reads)
         });
     let forced = match loader.properties.get("shadow.enabled").map(str::trim) {
         Some("true") => Some(true),
@@ -1189,11 +1425,18 @@ fn load_shadow(
         // (`shadowDistance` and `sunPathRotation` probed, #10490), and nothing else of them
         // (nothing else was probed). The other shadow programs' files were not probed; they are
         // read as `shadow`, formats only.
-        let names = ["shadow", "shadow_water", "shadow_entities", "shadow_block"]
-            .map(str::to_owned)
-            .into_iter()
-            .chain(std::iter::once("shadowcomp".to_owned()))
-            .chain((1..=99).map(|n| format!("shadowcomp{n}")));
+        let names = [
+            "shadow",
+            "shadow_solid",
+            "shadow_cutout",
+            "shadow_water",
+            "shadow_entities",
+            "shadow_block",
+        ]
+        .map(str::to_owned)
+        .into_iter()
+        .chain(std::iter::once("shadowcomp".to_owned()))
+        .chain((1..=99).map(|n| format!("shadowcomp{n}")));
         for name in names {
             // `shadow.fsh`'s shadow settings count too (`Config::read_formats_and_shadow`).
             let shadow = name == "shadow";
@@ -1210,37 +1453,13 @@ fn load_shadow(
         loader.post.shadow_comp.extend(program);
     }
     let properties = loader.properties;
-    let mut load =
-        |names: &[&str], inputs: Option<&GbuffersInputs>, terrain: bool, cutout: bool| {
-            let inputs = inputs?;
-            names.iter().find_map(|name| {
-                // Cutout geometry (leaves) casts the shadow of its texels only: the cutout test,
-                // unless `alphaTest.<program>` says otherwise, as for the gbuffers programs.
-                // Translucent terrain keeps no test, as gbuffers_water does.
-                let test = match properties.get(&format!("alphaTest.{name}")) {
-                    Some(v) => crate::AlphaTest::parse(v.trim()).flatten(),
-                    None if !cutout => inputs.alpha_test,
-                    None => inputs.alpha_test.or(Some(crate::AlphaTest {
-                        op: ">",
-                        reference: 0.1,
-                    })),
-                };
-                let mut inputs = inputs.clone();
-                inputs.alpha_test = test;
-                let geometry = if terrain { geometry[0] } else { geometry[1] };
-                loader.geometry = geometry.cloned().map(|mut g| {
-                    g.inputs.alpha_test = test;
-                    g
-                });
-                let p = loader.load(name.to_string(), Group::Shadow, |v, f| {
-                    translate_shadow(v, f, &inputs)
-                });
-                p.map(|mut p| {
-                    p.blend = blend(properties, &p.name).flatten();
-                    p
-                })
-            })
-        };
+    let solid_stage = Some(crate::render_stage("TERRAIN_SOLID") as i32);
+    let water_stage = Some(crate::render_stage("TERRAIN_TRANSLUCENT") as i32);
+    let with_stage = |inputs: &GbuffersInputs, stage: Option<i32>| {
+        let mut inputs = inputs.clone();
+        inputs.const_draw_stage = inputs.const_draw_stage.or(stage);
+        inputs
+    };
     // `shadowTerrain`, `shadowTranslucent`, `shadowEntities` and `shadowBlockEntities` (3.2)
     // leave their part out of the shadow pass; all are on by default (OQ-19). `shadowPlayer`
     // and `shadowLightBlockEntities` (E, off by default) keep the player, and block entities
@@ -1249,44 +1468,201 @@ fn load_shadow(
     let set = |key: &str| properties.get(key).is_some_and(|v| v.trim() == "true");
     let only_player = !keep("shadowEntities") && set("shadowPlayer");
     let only_lit = !keep("shadowBlockEntities") && set("shadowLightBlockEntities");
-    let shadow = keep("shadowTerrain")
-        .then(|| load(&["shadow"], terrain, true, true))
-        .flatten();
+    let split_shadow = loader.has("shadow_solid") || loader.has("shadow_cutout");
+    if split_shadow && loader.has("shadow") {
+        // Read generic `shadow`'s full vertex and fragment configuration once up front, then skip
+        // re-applying `"shadow"` when later shadow roles fall back to it so specialized
+        // `shadow_solid`/`shadow_cutout` settings keep precedence and no `shadow.fsh`/`shadow.vsh`
+        // setting (such as `colortex4Clear=false` or half-lives) is lost.
+        loader.read_program_config("shadow");
+        loader.skip_shadow_config = true;
+    }
+    let [has_shadow_solid, has_shadow_cutout] =
+        [&SHADOW_SOLID, &SHADOW_CUTOUT].map(|chain| chain.iter().any(|n| loader.has(n)));
+    let one_pass_shadow = inputs
+        .terrain_one_pass
+        .as_ref()
+        .map(|both| with_stage(both, solid_stage));
+    let shadow_terrain_fallback = terrain.map(|t| with_stage(t, solid_stage));
+    let mut lone = None;
+    let (shadow, shadow_cutout) = if !keep("shadowTerrain") {
+        (None, None)
+    } else {
+        let parts = inputs
+            .terrain_parts
+            .as_ref()
+            .filter(|_| split_shadow || inputs.split_terrain_parts);
+        match parts {
+            Some([solid_in, cut_in]) if !split_shadow => {
+                // On Apple's tiled GPUs (`split_terrain_parts`), try splitting a one-pass `shadow`
+                // program only when solid terrain becomes discard-free while cutout retains a
+                // discard (restoring HSR/early-Z for opaque casters without extra work for
+                // shaders whose explicit discards remain in solid). Any failure or ineligibility
+                // (for example constant-folding `alphaTestRef = 0.0` in a dead branch) falls back
+                // cleanly to the combined program.
+                let notes_before = loader.post.notes.len();
+                let config_before = loader.post.config.clone();
+                let solid_in = with_stage(solid_in, solid_stage);
+                let cut_in = with_stage(cut_in, solid_stage);
+                let solid =
+                    loader.load_shadow_program(&["shadow"], Some(&solid_in), geometry[0], false);
+                let split_ok = if let Some(s) = solid
+                    && can_synthetically_split(&s, properties)
+                    && !fragment_may_kill(&s)
+                {
+                    let notes_after_solid = loader.post.notes.len();
+                    let config_after_solid = loader.post.config.clone();
+                    let cut = loader.load_shadow_program(
+                        &[s.name.as_str()],
+                        Some(&cut_in),
+                        geometry[0],
+                        true,
+                    );
+                    loader.post.config = config_after_solid;
+                    match cut {
+                        Some(c) if fragment_may_kill(&c) => {
+                            loader.post.notes.truncate(notes_after_solid);
+                            Some((s, c))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some((s, c)) = split_ok {
+                    (Some(s), Some(c))
+                } else {
+                    loader.post.notes.truncate(notes_before);
+                    loader.post.config = config_before;
+                    let combined = match &one_pass_shadow {
+                        Some(both) => {
+                            loader.load_shadow_program(&["shadow"], Some(both), geometry[0], true)
+                        }
+                        None => loader.load_shadow_program(
+                            &["shadow"],
+                            shadow_terrain_fallback.as_ref(),
+                            geometry[0],
+                            true,
+                        ),
+                    };
+                    (combined, None)
+                }
+            }
+            Some([solid_in, cut_in]) => {
+                let solid_in = with_stage(solid_in, solid_stage);
+                let cut_in = with_stage(cut_in, solid_stage);
+                let solid =
+                    loader.load_shadow_program(&SHADOW_SOLID, Some(&solid_in), geometry[0], false);
+                let cut =
+                    loader.load_shadow_program(&SHADOW_CUTOUT, Some(&cut_in), geometry[0], true);
+                let one = match (&solid, &cut) {
+                    (Some(p), None) => Some((p.name.clone(), "cutout", has_shadow_cutout)),
+                    (None, Some(p)) => Some((p.name.clone(), "solid", has_shadow_solid)),
+                    _ => None,
+                };
+                match one {
+                    Some((name, other, false)) => {
+                        lone = Some(format!(
+                            "{name}: no program for {other} shadow terrain; nothing casts it"
+                        ));
+                        (solid, cut)
+                    }
+                    Some((name, other, true)) => {
+                        lone = Some(format!(
+                            "{name}: {other} shadow terrain's program didn't load; the shadow map stays clear"
+                        ));
+                        (None, None)
+                    }
+                    None => (solid, cut),
+                }
+            }
+            None => match &one_pass_shadow {
+                Some(both) => (
+                    loader.load_shadow_program(&["shadow"], Some(both), geometry[0], true),
+                    None,
+                ),
+                None => (
+                    loader.load_shadow_program(
+                        &["shadow"],
+                        shadow_terrain_fallback.as_ref(),
+                        geometry[0],
+                        true,
+                    ),
+                    None,
+                ),
+            },
+        }
+    };
+    loader.post.notes.extend(lone);
     // Its water keeps out of the boats' water patches (`GbuffersInputs::water_patches`).
     let water_inputs = terrain.map(|t| GbuffersInputs {
         water_patches: true,
-        ..t.clone()
+        ..with_stage(t, water_stage)
     });
+    let water_plain_inputs = terrain.map(|t| with_stage(t, water_stage));
     let water = keep("shadowTranslucent")
         .then(|| {
-            load(
+            loader.load_shadow_program(
                 &["shadow_water", "shadow"],
                 water_inputs.as_ref(),
-                true,
+                geometry[0],
                 false,
             )
         })
         .flatten();
     let shadow_entities = (keep("shadowEntities") || only_player)
-        .then(|| load(&["shadow_entities", "shadow"], entities, false, true))
+        .then(|| {
+            loader.load_shadow_program(&["shadow_entities", "shadow"], entities, geometry[1], true)
+        })
         .flatten();
     let shadow_block = (keep("shadowBlockEntities") || only_lit)
-        .then(|| load(&["shadow_block", "shadow"], entities, false, true))
+        .then(|| {
+            loader.load_shadow_program(&["shadow_block", "shadow"], entities, geometry[1], true)
+        })
         .flatten();
-    let water_plain = water
-        .as_ref()
-        .and_then(|_| load(&["shadow_water", "shadow"], terrain, true, false));
+    let water_plain = water.as_ref().and_then(|_| {
+        loader.load_shadow_program(
+            &["shadow_water", "shadow"],
+            water_plain_inputs.as_ref(),
+            geometry[0],
+            false,
+        )
+    });
+    // A GPU whose inter-stage output limit refuses combined `shadow` with `hz_cutout` falls
+    // back to the plain uniform-alpha-test `shadow` variant without the extra varying.
+    // Restore both notes and config after this speculative build so a plain-only error cannot
+    // pollute diagnostics when combined `shadow` succeeded.
+    let shadow_plain = (shadow.as_ref().is_some_and(|p| p.name == "shadow")
+        && shadow_cutout.is_none()
+        && one_pass_shadow.is_some())
+    .then(|| {
+        let notes_before = loader.post.notes.len();
+        let config_before = loader.post.config.clone();
+        let plain = loader.load_shadow_program(
+            &["shadow"],
+            shadow_terrain_fallback.as_ref(),
+            geometry[0],
+            true,
+        );
+        loader.post.notes.truncate(notes_before);
+        loader.post.config = config_before;
+        plain
+    })
+    .flatten();
     // The plain one's notes are the patched one's again: each once.
     let mut seen = std::collections::HashSet::new();
     loader.post.notes.retain(|n| seen.insert(n.clone()));
-    if shadow.is_none() && terrain.is_some() {
+    if shadow.is_none() && shadow_cutout.is_none() && terrain.is_some() {
         loader
             .post
             .notes
             .push("shadow: no program; the shadow map stays clear".to_owned());
     }
     loader.geometry = None;
+    loader.skip_shadow_config = false;
     loader.post.shadow = shadow;
+    loader.post.shadow_plain = shadow_plain;
+    loader.post.shadow_cutout = shadow_cutout;
     loader.post.shadow_water = water;
     loader.post.shadow_water_plain = water_plain;
     loader.post.shadow_entities = shadow_entities;
@@ -1305,10 +1681,178 @@ struct Loader<'a> {
     options: Macros,
     /// The game's geometry read vertex by vertex, while loading shadow programs.
     geometry: Option<crate::GeometryInputs>,
+    /// Generic `shadow`'s configuration was already applied up front for an authored split; skip
+    /// re-applying it when later shadow roles fall back to `"shadow"`.
+    skip_shadow_config: bool,
     post: &'a mut Post,
 }
 
+/// Whether a translated fragment stage writes `gl_FragDepth`.
+fn writes_frag_depth(module: &naga::Module) -> bool {
+    let is_frag_depth = |binding: Option<&naga::Binding>| {
+        matches!(
+            binding,
+            Some(naga::Binding::BuiltIn(naga::BuiltIn::FragDepth))
+        )
+    };
+    module.entry_points.iter().any(|ep| {
+        ep.stage == naga::ShaderStage::Fragment
+            && ep.function.result.as_ref().is_some_and(|res| {
+                is_frag_depth(res.binding.as_ref())
+                    || matches!(
+                        &module.types[res.ty].inner,
+                        naga::TypeInner::Struct { members, .. }
+                            if members.iter().any(|m| is_frag_depth(m.binding.as_ref()))
+                    )
+            })
+    })
+}
+
+/// Whether a program's fragment stage contains any `Statement::Kill` (`discard`).
+fn fragment_may_kill(program: &PostProgram) -> bool {
+    fn block_has_kill(block: &naga::Block) -> bool {
+        block.iter().any(|stmt| match stmt {
+            naga::Statement::Kill => true,
+            naga::Statement::Block(b) => block_has_kill(b),
+            naga::Statement::If { accept, reject, .. } => {
+                block_has_kill(accept) || block_has_kill(reject)
+            }
+            naga::Statement::Switch { cases, .. } => cases.iter().any(|c| block_has_kill(&c.body)),
+            naga::Statement::Loop {
+                body, continuing, ..
+            } => block_has_kill(body) || block_has_kill(continuing),
+            _ => false,
+        })
+    }
+    let Some(compiled) = &program.program else {
+        return false;
+    };
+    compiled
+        .fragment
+        .entry_points
+        .iter()
+        .any(|ep| ep.stage == naga::ShaderStage::Fragment && block_has_kill(&ep.function.body))
+        || compiled
+            .fragment
+            .functions
+            .iter()
+            .any(|(_, f)| block_has_kill(&f.body))
+}
+
+/// Whether a resolved one-pass terrain or shadow program can be synthetically split into solid
+/// (drawn first) and cutout (drawn second) passes — matching Iris's solid-before-cutout layer
+/// order: no explicit `alphaTest.<name>` override (so solid and cutout actually differ), no
+/// program or per-buffer blending (reordering opaque before cutout is order-sensitive), no
+/// `gl_FragDepth` output (writing depth disables early-Z anyway and can change equal-depth
+/// `LessEqual` winners across reordered parts), no geometry stage, and no storage images or
+/// storage buffers (which would change snapshot boundaries or run vertex storage writes twice on
+/// distant tiles). Opaque `Group::Gbuffers` and `Group::Shadow` passes cannot sample their own
+/// `DRAWBUFFERS` attachments (the renderer binds them to the blank stand-in), so declaring a
+/// shared `uniforms.glsl` sampler such as `colortex6` does not block splitting.
+fn can_synthetically_split(program: &PostProgram, properties: &Properties) -> bool {
+    if program.geometry_triangles > 0 {
+        return false;
+    }
+    if properties
+        .get(&format!("alphaTest.{}", program.name))
+        .and_then(|v| crate::AlphaTest::parse(v.trim()))
+        .is_some()
+    {
+        return false;
+    }
+    if blend(properties, &program.name).flatten().is_some()
+        || program.buffer_blends.iter().any(|(_, b)| b.is_some())
+    {
+        return false;
+    }
+    let Some(compiled) = &program.program else {
+        return false;
+    };
+    compiled.interface.images.is_empty()
+        && compiled.interface.buffers.is_empty()
+        && !writes_frag_depth(&compiled.fragment)
+}
+
 impl Loader<'_> {
+    fn load_shadow_program(
+        &mut self,
+        names: &[&str],
+        inputs: Option<&GbuffersInputs>,
+        geometry: Option<&crate::GeometryInputs>,
+        cutout: bool,
+    ) -> Option<PostProgram> {
+        let inputs = inputs?;
+        let shadow_cut = Some(crate::AlphaTest {
+            op: ">",
+            reference: 0.1,
+        });
+        names.iter().find_map(|name| {
+            // Cutout geometry (leaves) casts the shadow of its texels only: the cutout test,
+            // unless `alphaTest.<program>` says otherwise, as for the gbuffers programs.
+            // Translucent and solid-only terrain keep no default test.
+            let explicit = self
+                .properties
+                .get(&format!("alphaTest.{name}"))
+                .and_then(|v| crate::AlphaTest::parse(v.trim()));
+            let mut inputs = inputs.clone();
+            match explicit {
+                Some(test) => {
+                    inputs.alpha_test = test;
+                    if let Some(parts) = &mut inputs.parts {
+                        parts.cutout_alpha_test = test;
+                    }
+                }
+                None if inputs.parts.is_some() => {
+                    if let Some(parts) = &mut inputs.parts {
+                        parts.cutout_alpha_test = parts.cutout_alpha_test.or(shadow_cut);
+                    }
+                }
+                None if !cutout => {}
+                None => {
+                    inputs.alpha_test = inputs.alpha_test.or(shadow_cut);
+                }
+            }
+            self.geometry = geometry.cloned().map(|mut g| {
+                g.inputs.alpha_test = inputs.alpha_test;
+                g.inputs.parts = inputs.parts.clone();
+                g.inputs.part_clip = inputs.part_clip.clone();
+                g.inputs.const_draw_stage = g.inputs.const_draw_stage.or(inputs.const_draw_stage);
+                g
+            });
+            let p = self.load(name.to_string(), Group::Shadow, |v, f| {
+                translate_shadow(v, f, &inputs)
+            });
+            p.map(|mut p| {
+                p.blend = blend(self.properties, &p.name).flatten();
+                p
+            })
+        })
+    }
+
+    fn load_gbuffers(
+        &mut self,
+        names: &[&str],
+        group: Group,
+        inputs: &GbuffersInputs,
+    ) -> Option<PostProgram> {
+        names.iter().find_map(|name| {
+            // `alphaTest.<program>` replaces the geometry's default test (OQ-23).
+            let key = self.properties.get(&format!("alphaTest.{name}"));
+            let test = key.and_then(|v| crate::AlphaTest::parse(v.trim()));
+            let mut inputs = inputs.clone();
+            if let Some(test) = test {
+                inputs.alpha_test = test;
+                // One program's solid and cutout parts in one pass: both, as in two.
+                if let Some(parts) = &mut inputs.parts {
+                    parts.cutout_alpha_test = test;
+                }
+            }
+            self.load(name.to_string(), group, |v, f| {
+                translate_gbuffers(v, f, Target::Buffers, &inputs)
+            })
+        })
+    }
+
     /// The pack has both stages of the program `name` in this folder, and doesn't turn it off
     /// (`program.<name>.enabled`), as `load` reads them.
     fn has(&self, name: &str) -> bool {
@@ -1368,6 +1912,7 @@ impl Loader<'_> {
                 buffers: Vec::new(),
                 blend: None,
                 vanilla_sky_blends: false,
+                vanilla_translucent_parts: false,
                 mipmaps: 0,
                 compute,
                 geometry_triangles: 0,
@@ -1430,8 +1975,10 @@ impl Loader<'_> {
                 .iter()
                 .map(|e| format!("{}:{}: {}", e.file, e.line, e.message)),
         );
-        self.post.config.read_vertex(&vertex);
-        self.post.config.read(&fragment);
+        if !(self.skip_shadow_config && group == Group::Shadow && name == "shadow") {
+            self.post.config.read_vertex(&vertex);
+            self.post.config.read(&fragment);
+        }
         let mut buffers =
             config::draw_buffers(&fragment).unwrap_or_else(|| default_draw_buffers(group.shadow()));
         if group.shadow() {
@@ -1472,10 +2019,35 @@ impl Loader<'_> {
             buffers,
             blend: None,
             vanilla_sky_blends: false,
+            vanilla_translucent_parts: false,
             mipmaps,
             compute,
             geometry_triangles: 0,
         })
+    }
+
+    /// Reads the full vertex and fragment configuration of program `name` without compiling it,
+    /// matching [`Self::load`]'s configuration reads when `name` is present and enabled.
+    fn read_program_config(&mut self, name: &str) {
+        let path = |ext: &str| match self.folder {
+            "" => format!("{name}.{ext}"),
+            f => format!("{f}/{name}.{ext}"),
+        };
+        let (vsh, fsh) = (path("vsh"), path("fsh"));
+        let on = enabled(
+            self.properties,
+            self.folder,
+            name,
+            &self.options,
+            &self.switches,
+        );
+        if !on || !self.pack.exists(&fsh) || !self.pack.exists(&vsh) {
+            return;
+        }
+        let vertex = self.preprocess(&vsh);
+        let fragment = self.preprocess(&fsh);
+        self.post.config.read_vertex(&vertex);
+        self.post.config.read(&fragment);
     }
 
     /// Reads the colortex formats of program `name` without loading it, when it is there and
@@ -1590,8 +2162,10 @@ impl Loader<'_> {
                 .iter()
                 .map(|e| format!("{}:{}: {}", e.file, e.line, e.message)),
         );
-        self.post.config.read_vertex(vertex);
-        self.post.config.read(fragment);
+        if !(self.skip_shadow_config && group == Group::Shadow && name == "shadow") {
+            self.post.config.read_vertex(vertex);
+            self.post.config.read(fragment);
+        }
         let mut buffers =
             config::draw_buffers(fragment).unwrap_or_else(|| default_draw_buffers(true));
         let kept = buffers
@@ -1609,6 +2183,7 @@ impl Loader<'_> {
             buffers,
             blend: None,
             vanilla_sky_blends: false,
+            vanilla_translucent_parts: false,
             mipmaps: 0,
             compute: Vec::new(),
             geometry_triangles: triangles,
@@ -1647,6 +2222,19 @@ impl Loader<'_> {
             {
                 continue;
             }
+            let indirect = match self.properties.get(&format!("indirect.{name}")) {
+                Some(value) => match IndirectDispatch::parse(&self.options.expand(value)) {
+                    Some(request) => Some(request),
+                    None => {
+                        self.post.notes.push(format!(
+                            "{name}: skipped: invalid indirect request; expected SSBO index 0–8 \
+                             and a four-byte-aligned byte offset"
+                        ));
+                        continue;
+                    }
+                },
+                None => None,
+            };
             let pp = self.preprocess(&path);
             let problems = diagnostics(&pp);
             let notes = &mut self.post.notes;
@@ -1655,7 +2243,7 @@ impl Loader<'_> {
                 notes.push(format!("{name}: skipped"));
                 continue;
             }
-            match translate_compute(&pp) {
+            match crate::translate::translate_compute_dispatch(&pp, indirect) {
                 Ok(program) => {
                     notes.extend(
                         program
@@ -1827,6 +2415,46 @@ fn flips(properties: &Properties, program: &str) -> Vec<(u32, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_indirect_requests_skip_the_compute_instead_of_dispatching_directly() {
+        let pack = Pack::from_zip_bytes(
+            "original-indirect-property",
+            crate::pack::tests::zip(&[(
+                "shaders/composite.csh",
+                "#version 430\nlayout(local_size_x=1) in; void main() {}",
+            )]),
+        )
+        .unwrap();
+        for value in [
+            "",
+            "2",
+            "2 0 extra",
+            "-1 0",
+            "9 0",
+            "2 -4",
+            "2 2",
+            "2 18446744073709551612",
+        ] {
+            let properties =
+                Properties::parse(&format!("indirect.composite={value}"), &Macros::standard());
+            let post = load_post(
+                &pack,
+                "",
+                &properties,
+                &Macros::standard(),
+                &GameInputs::default(),
+            );
+            assert!(post.programs.is_empty(), "{value}: silently became direct");
+            assert!(
+                post.notes
+                    .iter()
+                    .any(|n| n.contains("invalid indirect request")),
+                "{value}: {:?}",
+                post.notes
+            );
+        }
+    }
 
     #[test]
     fn unsupported_defaults_are_notes_without_skipping_render_or_compute() {
@@ -2025,8 +2653,13 @@ mod tests {
 
     #[test]
     fn image_dimensions_expand_default_and_chosen_options() {
-        let bytes =
-            crate::pack::tests::zip(&[("shaders/options.glsl", "#define SIZE 16 // [8 16]\n")]);
+        let bytes = crate::pack::tests::zip(&[
+            ("shaders/options.glsl", "#define SIZE 16 // [8 16]\n"),
+            (
+                "shaders/shaders.properties",
+                "image.grid = none RGBA RGBA8 BYTE false false SIZE SIZE",
+            ),
+        ]);
         for (choice, expected) in [(None, [16, 16]), (Some("8"), [8, 8])] {
             let mut pack = Pack::from_zip_bytes("image.zip", bytes.clone()).unwrap();
             if let Some(value) = choice {
@@ -2035,16 +2668,96 @@ mod tests {
                     value.into(),
                 )]));
             }
-            let macros = Macros::standard();
-            let properties = Properties::parse(
-                "image.grid = none RGBA RGBA8 BYTE false false SIZE SIZE",
-                &macros,
-            );
+            let mut macros = Macros::standard();
+            let (properties, _) = crate::read_properties(&pack, &mut macros);
             let post = load_post(&pack, "", &properties, &macros, &GameInputs::default());
             assert!(post.notes.is_empty(), "{:?}", post.notes);
             assert_eq!(post.images.len(), 1);
             assert_eq!(post.images[0].size, ImageSize::Absolute(expected));
         }
+    }
+
+    #[test]
+    fn image_dimensions_keep_the_macros_of_their_own_line() {
+        let pack = Pack::from_zip_bytes(
+            "image.zip",
+            crate::pack::tests::zip(&[("shaders/placeholder.glsl", "")]),
+        )
+        .unwrap();
+        let macros = Macros::standard();
+        let properties = Properties::parse(
+            "#define SIZE 16\n\
+             image.first = none RGBA RGBA8 BYTE false false SIZE SIZE\n\
+             #undef SIZE\n\
+             #define SIZE 32\n\
+             image.second = none RGBA RGBA8 BYTE false false SIZE SIZE",
+            &macros,
+        );
+        let post = load_post(&pack, "", &properties, &macros, &GameInputs::default());
+        assert!(post.notes.is_empty(), "{:?}", post.notes);
+        let sizes: Vec<ImageSize> = post.images.iter().map(|i| i.size).collect();
+        assert_eq!(
+            sizes,
+            [ImageSize::Absolute([16, 16]), ImageSize::Absolute([32, 32])]
+        );
+    }
+
+    #[test]
+    fn an_image_does_not_see_an_option_undefined_before_it() {
+        let pack = Pack::from_zip_bytes(
+            "image.zip",
+            crate::pack::tests::zip(&[
+                ("shaders/options.glsl", "#define SIZE 16 // [16 32]\n"),
+                (
+                    "shaders/shaders.properties",
+                    "#undef SIZE\nimage.grid = none RGBA RGBA8 BYTE false false SIZE SIZE",
+                ),
+                ("shaders/placeholder.glsl", ""),
+            ]),
+        )
+        .unwrap();
+        let mut macros = Macros::standard();
+        let (properties, _) = crate::read_properties(&pack, &mut macros);
+        let post = load_post(&pack, "", &properties, &macros, &GameInputs::default());
+        assert!(post.images.is_empty(), "{:?}", post.images);
+        assert!(
+            post.notes.iter().any(|n| n.contains("not an image")),
+            "{:?}",
+            post.notes
+        );
+    }
+
+    #[test]
+    fn image_dimensions_expand_macros_the_properties_file_defines() {
+        let pack = Pack::from_zip_bytes(
+            "image.zip",
+            crate::pack::tests::zip(&[
+                (
+                    "shaders/options.glsl",
+                    "#define SKYBOX_RESOLUTION 128 // [128 256]\n",
+                ),
+                (
+                    "shaders/shaders.properties",
+                    "#if SKYBOX_RESOLUTION == 128\n\
+                     #define SKYBOX_RESOLUTION_X 384\n\
+                     #define SKYBOX_RESOLUTION_Y 256\n\
+                     #endif\n\
+                     image.skyBox2D = none RGBA RGBA8 BYTE false false \
+                     SKYBOX_RESOLUTION_X SKYBOX_RESOLUTION_Y",
+                ),
+                ("shaders/placeholder.glsl", ""),
+            ]),
+        )
+        .unwrap();
+        let mut macros = Macros::standard();
+        // The pack reads its properties with its options, and writes the size as macros it
+        // defines further up in the same file, inside an `#if` (IterationRP's
+        // `SKYBOX_RESOLUTION_X/Y`).
+        let (properties, _) = crate::read_properties(&pack, &mut macros);
+        let post = load_post(&pack, "", &properties, &macros, &GameInputs::default());
+        assert!(post.notes.is_empty(), "{:?}", post.notes);
+        assert_eq!(post.images.len(), 1);
+        assert_eq!(post.images[0].size, ImageSize::Absolute([384, 256]));
     }
 
     #[test]
@@ -2674,6 +3387,7 @@ blend.composite1.colortex3 = ONE ONE ONE ONE
     /// The shadow pass runs when a program reads a shadow buffer or `shadow.enabled` says so;
     /// then `shadow`, `shadow_water` and the `shadowcomp` series load, writing shadowcolor0/1.
     #[test]
+    #[ignore = "daily"]
     fn shadow_programs_load_when_a_shadow_buffer_is_read() {
         let reads = "#version 120\nuniform sampler2D shadowtex0;\nvarying vec2 uv;\n\
                      void main() { gl_FragColor = texture2D(shadowtex0, uv); }\n";
@@ -2821,6 +3535,7 @@ blend.composite1.colortex3 = ONE ONE ONE ONE
     /// Without the feature, outputs stop at shadowcolor1 as before. As in Iris 1.11.7 with
     /// probe packs p7951a to c (the PR has the readings).
     #[test]
+    #[ignore = "daily"]
     fn higher_shadowcolor_gives_shadow_programs_eight_buffers() {
         let shadow_vsh = "#version 120\nvoid main() {\ngl_Position = ftransform();\n}\n";
         let writes = |targets: Option<&str>| {
@@ -3282,6 +3997,310 @@ blend.composite1.colortex3 = ONE ONE ONE ONE
         );
     }
 
+    /// `split_terrain_parts` splits a one-pass `gbuffers_terrain` pack into solid (no cutout
+    /// `discard`) and cutout (`> 0.5`) programs, unless `alphaTest.gbuffers_terrain` gives both
+    /// parts the same test.
+    #[test]
+    fn split_terrain_parts_splits_one_pass_packs_without_an_override() {
+        let has_kill = |p: &PostProgram| {
+            p.program
+                .as_ref()
+                .expect("program")
+                .fragment
+                .functions
+                .iter()
+                .any(|(_, f)| format!("{:?}", f.body).contains("Kill"))
+        };
+        let load = |properties: &str, split_terrain_parts: bool| {
+            let pack = Pack::from_zip_bytes(
+                "split.zip",
+                crate::pack::tests::zip(&[
+                    ("shaders/gbuffers_terrain.vsh", TERRAIN_VSH),
+                    ("shaders/gbuffers_terrain.fsh", TERRAIN_FSH),
+                ]),
+            )
+            .unwrap();
+            let inputs = crate::GbuffersInputs {
+                declarations: "layout(location = 0) in vec3 hz_v_pos;".into(),
+                body: "    hz_Vertex = vec4(hz_v_pos, 1.0);\n    hz_Color = vec4(1.0);\n".into(),
+                ..Default::default()
+            };
+            let one_pass = crate::GbuffersInputs {
+                parts: Some(crate::Parts {
+                    solid: "hz_v_pos.x > 0.0".into(),
+                    cutout_alpha_test: None,
+                }),
+                ..inputs.clone()
+            };
+            let inputs = GameInputs {
+                terrain_parts: Some([inputs.clone(), inputs.clone()]),
+                terrain_one_pass: Some(one_pass),
+                split_terrain_parts,
+                terrain: Some(inputs),
+                ..Default::default()
+            };
+            let macros = Macros::standard();
+            let properties = Properties::parse(properties, &macros);
+            load_post(&pack, "", &properties, &macros, &inputs)
+        };
+
+        // Split requested, no alphaTest override: solid has no Kill, cutout has Kill.
+        let post = load("", true);
+        let solid = post.terrain.as_ref().expect("solid terrain");
+        let cutout = post.terrain_cutout.as_ref().expect("cutout terrain");
+        assert_eq!(solid.name, "gbuffers_terrain");
+        assert_eq!(cutout.name, "gbuffers_terrain");
+        assert!(!has_kill(solid), "solid terrain must carry no cutout kill");
+        assert!(has_kill(cutout), "cutout terrain must keep its alpha test");
+
+        // Explicit alphaTest (value or off) makes both parts share one test: stay in one pass.
+        for prop in [
+            "alphaTest.gbuffers_terrain = GREATER 0.1\n",
+            "alphaTest.gbuffers_terrain = off\n",
+        ] {
+            let post = load(prop, true);
+            assert!(post.terrain.is_some(), "{prop}");
+            assert!(post.terrain_cutout.is_none(), "{prop}");
+        }
+
+        // Split off (non-tiled GPUs): one-pass pack stays unsplit and carries the cutout kill.
+        let post = load("", false);
+        assert!(post.terrain_cutout.is_none());
+        assert!(has_kill(post.terrain.as_ref().expect("terrain")));
+    }
+
+    /// Synthetic splitting must not split one-pass terrain programs that touch storage images,
+    /// storage buffers, or enable blending, must check `alphaTest` against the actually resolved
+    /// fallback program, and must still split packs whose shared headers declare written
+    /// `colortex4..` samplers (which opaque `Group::Gbuffers` passes bind to the blank stand-in).
+    #[test]
+    fn split_terrain_parts_preserves_storage_and_fallback_semantics() {
+        let load_files = |files: &[(&str, &str)], properties: &str| {
+            let pack = Pack::from_zip_bytes("split.zip", crate::pack::tests::zip(files)).unwrap();
+            let inputs = crate::GbuffersInputs {
+                declarations: "layout(location = 0) in vec3 hz_v_pos;".into(),
+                body: "    hz_Vertex = vec4(hz_v_pos, 1.0);\n    hz_Color = vec4(1.0);\n".into(),
+                ..Default::default()
+            };
+            let one_pass = crate::GbuffersInputs {
+                parts: Some(crate::Parts {
+                    solid: "hz_v_pos.x > 0.0".into(),
+                    cutout_alpha_test: None,
+                }),
+                ..inputs.clone()
+            };
+            let inputs = GameInputs {
+                terrain_parts: Some([inputs.clone(), inputs.clone()]),
+                terrain_one_pass: Some(one_pass),
+                split_terrain_parts: true,
+                terrain: Some(inputs),
+                ..Default::default()
+            };
+            let macros = Macros::standard();
+            let properties = Properties::parse(properties, &macros);
+            load_post(&pack, "", &properties, &macros, &inputs)
+        };
+
+        // Storage buffer (SSBO): stays combined.
+        let ssbo_fsh = "#version 430\nlayout(std430, binding = 0) buffer Sums { vec4 a[4]; } sums;\n\
+                        void main() {\n/* DRAWBUFFERS:0 */\ngl_FragData[0] = sums.a[0];\n}\n";
+        let post = load_files(
+            &[
+                ("shaders/gbuffers_terrain.vsh", TERRAIN_VSH),
+                ("shaders/gbuffers_terrain.fsh", ssbo_fsh),
+            ],
+            "bufferObject.0 = 64\n",
+        );
+        assert!(post.terrain.is_some());
+        assert!(post.terrain_cutout.is_none());
+
+        // Storage image (`imageStore`): stays combined.
+        let img_fsh = "#version 430\nlayout(rgba8) uniform writeonly image2D colorimg0;\n\
+                       void main() {\n/* DRAWBUFFERS:0 */\nimageStore(colorimg0, ivec2(0), vec4(1.0));\n\
+                       gl_FragData[0] = vec4(1.0);\n}\n";
+        let post = load_files(
+            &[
+                ("shaders/gbuffers_terrain.vsh", TERRAIN_VSH),
+                ("shaders/gbuffers_terrain.fsh", img_fsh),
+            ],
+            "",
+        );
+        assert!(post.terrain.is_some());
+        assert!(post.terrain_cutout.is_none());
+
+        // Declaring a written `colortex4..` sampler (as packs with a shared `uniforms.glsl`
+        // header do, e.g. Complementary declaring `colortex6` alongside `DRAWBUFFERS:06`) still
+        // splits: opaque `Group::Gbuffers` passes bind written attachments to the blank stand-in,
+        // so solid writes are never visible to cutout through that sampler.
+        let rw_fsh = "#version 120\nuniform sampler2D colortex6;\n\
+                      void main() {\n/* DRAWBUFFERS:06 */\n\
+                      gl_FragData[0] = texture2D(colortex6, vec2(0.5));\n\
+                      gl_FragData[1] = vec4(1.0);\n}\n";
+        let post = load_files(
+            &[
+                ("shaders/gbuffers_terrain.vsh", TERRAIN_VSH),
+                ("shaders/gbuffers_terrain.fsh", rw_fsh),
+            ],
+            "",
+        );
+        assert!(post.terrain.is_some());
+        assert!(post.terrain_cutout.is_some());
+
+        // Program-level and per-buffer blending are order-sensitive: stay combined. Explicit
+        // `off` disables blending and still allows splitting.
+        for prop in [
+            "blend.gbuffers_terrain = SRC_ALPHA ONE_MINUS_SRC_ALPHA ONE ZERO\n",
+            "blend.gbuffers_terrain.colortex0 = SRC_ALPHA ONE_MINUS_SRC_ALPHA ONE ZERO\n",
+        ] {
+            let post = load_files(
+                &[
+                    ("shaders/gbuffers_terrain.vsh", TERRAIN_VSH),
+                    ("shaders/gbuffers_terrain.fsh", TERRAIN_FSH),
+                ],
+                prop,
+            );
+            assert!(post.terrain.is_some(), "{prop}");
+            assert!(post.terrain_cutout.is_none(), "{prop}");
+        }
+        let post = load_files(
+            &[
+                ("shaders/gbuffers_terrain.vsh", TERRAIN_VSH),
+                ("shaders/gbuffers_terrain.fsh", TERRAIN_FSH),
+            ],
+            "blend.gbuffers_terrain = off\nblend.gbuffers_terrain.colortex0 = off\n",
+        );
+        assert!(post.terrain.is_some());
+        assert!(post.terrain_cutout.is_some());
+
+        // Broken `gbuffers_terrain` with an `alphaTest` override falling back to
+        // `gbuffers_textured_lit` (no override): splits the resolved fallback cleanly.
+        let post = load_files(
+            &[
+                ("shaders/gbuffers_terrain.vsh", TERRAIN_VSH),
+                ("shaders/gbuffers_terrain.fsh", "void main() { broken }\n"),
+                ("shaders/gbuffers_textured_lit.vsh", TERRAIN_VSH),
+                ("shaders/gbuffers_textured_lit.fsh", TERRAIN_FSH),
+            ],
+            "alphaTest.gbuffers_terrain = GREATER 0.1\n",
+        );
+        assert_eq!(
+            post.terrain.as_ref().map(|p| p.name.as_str()),
+            Some("gbuffers_textured_lit")
+        );
+        assert_eq!(
+            post.terrain_cutout.as_ref().map(|p| p.name.as_str()),
+            Some("gbuffers_textured_lit")
+        );
+
+        // Broken `gbuffers_terrain` falling back to a blended `gbuffers_textured_lit` (which
+        // retries the combined path): earlier failed candidate diagnostics must survive. Supply
+        // `gbuffers_water` so the water pass does not independently retry `gbuffers_terrain`.
+        let post = load_files(
+            &[
+                ("shaders/gbuffers_terrain.vsh", TERRAIN_VSH),
+                ("shaders/gbuffers_terrain.fsh", "void main() { broken }\n"),
+                ("shaders/gbuffers_textured_lit.vsh", TERRAIN_VSH),
+                ("shaders/gbuffers_textured_lit.fsh", TERRAIN_FSH),
+                ("shaders/gbuffers_water.vsh", TERRAIN_VSH),
+                ("shaders/gbuffers_water.fsh", TERRAIN_FSH),
+            ],
+            "blend.gbuffers_textured_lit = SRC_ALPHA ONE_MINUS_SRC_ALPHA ONE ZERO\n",
+        );
+        assert_eq!(
+            post.terrain.as_ref().map(|p| p.name.as_str()),
+            Some("gbuffers_textured_lit")
+        );
+        assert!(post.terrain_cutout.is_none());
+        let terrain_notes = post
+            .notes
+            .iter()
+            .filter(|n| n.contains("gbuffers_terrain"))
+            .count();
+        assert_eq!(
+            terrain_notes, 2,
+            "expected one compile error and one skipped note from gbuffers_terrain: {:?}",
+            post.notes
+        );
+
+        // Configuration warnings in `gbuffers_terrain.fsh` must not duplicate either when the
+        // synthetic split succeeds or when it falls back and retries the combined pass.
+        let bad_cfg_fsh = "#version 120\n/*\nconst int colortex0Format = BOGUS;\n*/\n\
+                           void main() { gl_FragData[0] = vec4(1.0); }\n";
+        let split_post = load_files(
+            &[
+                ("shaders/gbuffers_terrain.vsh", TERRAIN_VSH),
+                ("shaders/gbuffers_terrain.fsh", bad_cfg_fsh),
+                ("shaders/gbuffers_water.vsh", TERRAIN_VSH),
+                ("shaders/gbuffers_water.fsh", TERRAIN_FSH),
+            ],
+            "",
+        );
+        assert!(split_post.terrain_cutout.is_some());
+        assert_eq!(
+            split_post.config.notes.len(),
+            1,
+            "synthetic split should not duplicate config warnings: {:?}",
+            split_post.config.notes
+        );
+        let fallback_post = load_files(
+            &[
+                ("shaders/gbuffers_terrain.vsh", TERRAIN_VSH),
+                ("shaders/gbuffers_terrain.fsh", bad_cfg_fsh),
+                ("shaders/gbuffers_water.vsh", TERRAIN_VSH),
+                ("shaders/gbuffers_water.fsh", TERRAIN_FSH),
+            ],
+            "blend.gbuffers_terrain = SRC_ALPHA ONE_MINUS_SRC_ALPHA ONE ZERO\n",
+        );
+        assert!(fallback_post.terrain.is_some());
+        assert!(fallback_post.terrain_cutout.is_none());
+        assert_eq!(
+            fallback_post.config.notes.len(),
+            1,
+            "fallback retry should not duplicate config warnings: {:?}",
+            fallback_post.config.notes
+        );
+
+        // Shaders that write `gl_FragDepth` stay combined (writing depth already disables early-Z
+        // and can reverse equal-depth `LessEqual` winners across reordered parts).
+        let frag_depth_fsh = "#version 120\nvoid main() {\n\
+                              /* DRAWBUFFERS:0 */\n\
+                              gl_FragData[0] = vec4(1.0);\n\
+                              gl_FragDepth = 0.5;\n}\n";
+        let depth_post = load_files(
+            &[
+                ("shaders/gbuffers_terrain.vsh", TERRAIN_VSH),
+                ("shaders/gbuffers_terrain.fsh", frag_depth_fsh),
+            ],
+            "",
+        );
+        assert!(depth_post.terrain.is_some());
+        assert!(depth_post.terrain_cutout.is_none());
+
+        // Preprocessing warnings from `gbuffers_terrain.fsh` must not duplicate on a successful
+        // synthetic split when shadows are disabled (no end-of-load note deduplication).
+        let warn_fsh = "#version 120\n#if 1\nvoid main() { gl_FragData[0] = vec4(1.0); }\n";
+        let warn_post = load_files(
+            &[
+                ("shaders/gbuffers_terrain.vsh", TERRAIN_VSH),
+                ("shaders/gbuffers_terrain.fsh", warn_fsh),
+                ("shaders/gbuffers_water.vsh", TERRAIN_VSH),
+                ("shaders/gbuffers_water.fsh", TERRAIN_FSH),
+            ],
+            "",
+        );
+        assert!(warn_post.terrain_cutout.is_some());
+        let warn_count = warn_post
+            .notes
+            .iter()
+            .filter(|n| n.contains("#if` without `#endif"))
+            .count();
+        assert_eq!(
+            warn_count, 1,
+            "synthetic split should not duplicate preprocessing warnings: {:?}",
+            warn_post.notes
+        );
+    }
+
     /// A pack's own `gbuffers_hand_water` draws the translucent held items: after deferred,
     /// blended, beside its opaque `gbuffers_hand`.
     #[test]
@@ -3334,6 +4353,7 @@ blend.composite1.colortex3 = ONE ONE ONE ONE
     }
 
     #[test]
+    #[ignore = "daily"]
     fn water_falls_back_to_terrain_and_blends() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/packs/terrain-test");
         let pack = Pack::open(&dir).unwrap();
@@ -3354,8 +4374,10 @@ blend.composite1.colortex3 = ONE ONE ONE ONE
             hand: Some(inputs),
             terrain_parts: None,
             terrain_one_pass: None,
+            split_terrain_parts: false,
             terrain_geometry: None,
             entity_geometry: None,
+            mod_programs: Vec::new(),
         };
         let post = load_post(&pack, "", &Properties::default(), &macros, &inputs);
         let (terrain, water) = (post.terrain.unwrap(), post.water.unwrap());
@@ -3559,3 +4581,75 @@ mod buffer_blend_tests;
 
 #[cfg(test)]
 mod material_variant_tests;
+
+#[cfg(test)]
+mod shadow_image_demand_tests {
+    use super::*;
+
+    fn check_image_demand(line: bool) {
+        for (name, demand) in [
+            ("shadowcolorimg0", true),
+            ("shadowcolorimg1", true),
+            ("colorimg2", false),
+            ("shadowcolorimg2", false),
+        ] {
+            for (properties, enabled) in [("", demand), ("shadow.enabled=false", false)] {
+                let stage = if line {
+                    ""
+                } else {
+                    "layout(local_size_x=1) in;\n"
+                };
+                let output = if line {
+                    "gl_FragData[0]=vec4(0.5);"
+                } else {
+                    ""
+                };
+                let shader = format!(
+                    "#version 430\n{stage}layout(rgba8) writeonly uniform image2D {name};\nvoid main() {{ imageStore({name},ivec2(0),vec4(0.25)); {output} }}"
+                );
+                let mut files = vec![("shaders/shaders.properties", properties)];
+                if line {
+                    files.push((
+                        "shaders/gbuffers_line.vsh",
+                        "#version 430\nvoid main() { gl_Position=vec4(0,0,0,1); }",
+                    ));
+                    files.push(("shaders/gbuffers_line.fsh", shader.as_str()));
+                } else {
+                    files.push(("shaders/prepare.csh", shader.as_str()));
+                }
+                let pack =
+                    Pack::from_zip_bytes("original-shadow-demand", crate::pack::tests::zip(&files))
+                        .unwrap();
+                let mut macros = Macros::standard();
+                let (properties, _) = crate::read_properties(&pack, &mut macros);
+                let inputs = GameInputs {
+                    lines: line.then(GbuffersInputs::default),
+                    ..Default::default()
+                };
+                let post = load_post(&pack, "", &properties, &macros, &inputs);
+                assert_eq!(
+                    post.programs.len(),
+                    usize::from(!line),
+                    "line={line}, {name}: {:?}",
+                    post.notes
+                );
+                assert_eq!(post.lines.is_some(), line, "{name}: {:?}", post.notes);
+                assert_eq!(
+                    post.shadow_pass, enabled,
+                    "line={line}, {name}: {:?}",
+                    post.notes
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shadow_images_request_shadow_buffers_without_a_sampler_and_respect_disable() {
+        check_image_demand(false);
+    }
+
+    #[test]
+    fn line_images_request_shadow_buffers_and_respect_disable() {
+        check_image_demand(true);
+    }
+}

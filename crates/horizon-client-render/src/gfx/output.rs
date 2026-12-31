@@ -17,7 +17,8 @@ pub(crate) struct OutputCapabilities {
     /// The device keeps the HUD on a layer of its own (`hud_coverage::supported`).
     pub hud_layer: bool,
     /// HDR output is held back: the last start on this window's graphics driver ended before
-    /// HDR output showed a frame ([`held`]). The mode stays; the output is SDR.
+    /// HDR output showed a frame, or lost the graphics device ([`held`]). The mode stays; the
+    /// output is SDR.
     pub held: bool,
 }
 impl OutputCapabilities {
@@ -62,12 +63,16 @@ pub fn driver_fingerprint(info: &wgpu::AdapterInfo, os: &str) -> String {
         .join("; ")
 }
 
-/// What the system last reported for a renderer's display: its luminance, and whether it
-/// shows HDR (`None`: it doesn't say, or nobody asked, as with HDR Off and offscreen).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// What the system last reported for a renderer's display: its luminance, its primaries
+/// (Color Boost's target, `hdr::boost_target`), whether it shows HDR (`None`: it doesn't
+/// say, or nobody asked, as with HDR Off and offscreen), and whether a Wayland compositor
+/// reported it (`compositor`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DisplayReading {
     pub(crate) luminance: Option<Reported>,
+    pub(crate) primaries: Option<super::hdr::Primaries>,
     pub(crate) hdr: Option<bool>,
+    pub(crate) compositor: bool,
 }
 impl DisplayReading {
     /// The watch stopped (HDR Off asks the system nothing): no system report. The luminance
@@ -81,16 +86,74 @@ impl DisplayReading {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrameRequest {
     /// One of Horizon's own packs is picked: its frame is float.
-    pub linear_pack: bool,
+    pub(crate) linear_pack: bool,
     /// That pack's `[frame] blend` is `"linear"`: its frame holds linear light where it is
     /// float (`linear_blend`).
-    pub linear_blend: bool,
+    pub(crate) linear_blend: bool,
     /// The pack declares `[ray_tracing]`: the device asks for ray queries (`ray_query`).
-    pub ray_tracing: bool,
+    pub(crate) ray_tracing: bool,
     /// A `shaders/` pack is picked: it draws its SDR picture on the 8-bit frame, which HDR
     /// output shows at paper white. With no pack available or one of Horizon's own, the frame
     /// is the layered float one wherever HDR output goes.
-    pub shaders_pack: bool,
+    pub(crate) shaders_pack: bool,
+}
+impl FrameRequest {
+    /// What no pack asks of the frame: none of its own, no `[ray_tracing]`, no `shaders/`.
+    pub const fn new() -> Self {
+        Self {
+            linear_pack: false,
+            linear_blend: false,
+            ray_tracing: false,
+            shaders_pack: false,
+        }
+    }
+
+    /// One of Horizon's own packs is picked: its frame is float.
+    pub const fn with_linear_pack(mut self, linear_pack: bool) -> Self {
+        self.linear_pack = linear_pack;
+        self
+    }
+
+    /// That pack's `[frame] blend` is `"linear"`: its frame holds linear light where it is
+    /// float (`linear_blend`).
+    pub const fn with_linear_blend(mut self, linear_blend: bool) -> Self {
+        self.linear_blend = linear_blend;
+        self
+    }
+
+    /// The pack declares `[ray_tracing]`: the device asks for ray queries (`ray_query`).
+    pub const fn with_ray_tracing(mut self, ray_tracing: bool) -> Self {
+        self.ray_tracing = ray_tracing;
+        self
+    }
+
+    /// A `shaders/` pack is picked: it draws its SDR picture on the 8-bit frame, which HDR
+    /// output shows at paper white.
+    pub const fn with_shaders_pack(mut self, shaders_pack: bool) -> Self {
+        self.shaders_pack = shaders_pack;
+        self
+    }
+
+    /// One of Horizon's own packs is picked: its frame is float.
+    pub const fn linear_pack(self) -> bool {
+        self.linear_pack
+    }
+
+    /// That pack's `[frame] blend` is `"linear"`: its frame holds linear light where it is
+    /// float.
+    pub const fn linear_blend(self) -> bool {
+        self.linear_blend
+    }
+
+    /// The pack declares `[ray_tracing]`: the device asks for ray queries.
+    pub const fn ray_tracing(self) -> bool {
+        self.ray_tracing
+    }
+
+    /// A `shaders/` pack is picked: it draws its SDR picture on the 8-bit frame.
+    pub const fn shaders_pack(self) -> bool {
+        self.shaders_pack
+    }
 }
 
 /// What a renderer's frame is drawn in, and what the hand, overlays and HUD draw on.
@@ -157,9 +220,18 @@ pub struct EffectiveOutput {
     pub(crate) nits: [f32; 3],
     /// The HUD and menus' brightness, as a share of paper white: their nits over its.
     pub(crate) ui_brightness: f32,
-    /// The running shader pack lights the world itself: Horizon lifts none of it, so HDR
-    /// Lighting has nothing to switch (`with_pack`).
+    /// The display's primaries as last reported (`DisplayReading`).
+    pub(crate) primaries: Option<super::hdr::Primaries>,
+    /// Color Boost's BT.709 to BT.2020 for them (`hdr::gamut`); `None` at 0. HDR output's last
+    /// pass takes it through `boost`.
+    pub(crate) gamut: Option<super::hdr::Matrix>,
+    /// A Wayland compositor reported the display (`DisplayReading::compositor`).
+    pub(crate) compositor: bool,
+    /// The running shader pack lights the world itself: Horizon lifts none of it, so Look has
+    /// nothing to pick (`with_pack`).
     pub(crate) pack_lights: bool,
+    /// The renderer can draw 4x terrain MSAA (`Renderer::output`).
+    pub(crate) msaa: bool,
     /// What its ray tracing is to a pack that asks for it; `None` before a renderer.
     pub(crate) rays: Option<RayStatus>,
 }
@@ -172,8 +244,15 @@ pub(crate) enum RayStatus {
     /// The GPU and graphics API have ray queries, but the device was opened without them: the
     /// pack picked at the next start gets them.
     Restart,
+    /// The device opened on DirectX 12's FXC, which has no ray queries, because nothing asked
+    /// for them at the start: the next start, asked, compiles with DXC, and the pack gets them
+    /// if the GPU has them.
+    Compiler,
     /// The GPU or graphics API has no ray queries.
     Unsupported,
+    /// The adapter is a CPU software renderer (`DeviceType::Cpu`): Auto skips ray queries, while
+    /// setting Ray Tracing to On (or `HORIZON_RAY_TRACING=1`) enables them.
+    SoftwareDisabled,
     /// `HORIZON_RAY_TRACING` is set to something other than `1`.
     Off,
 }
@@ -200,7 +279,11 @@ impl EffectiveOutput {
         },
         nits: [203.0, 1000.0, 0.0],
         ui_brightness: 1.0,
+        primaries: None,
+        gamut: None,
+        compositor: false,
         pack_lights: false,
+        msaa: false,
         rays: None,
     };
     /// This output while a shader pack runs (`pack`), a `shaders/` one or one of Horizon's
@@ -210,6 +293,25 @@ impl EffectiveOutput {
             pack_lights: pack,
             ..self
         }
+    }
+    /// This output as the options show it over a world (`world`) or at the title. No pack
+    /// draws the title's panorama, and the picks made there load with the next world, while
+    /// the renderer keeps the last world's pack: there the rows read as with none running.
+    pub(crate) fn shown(self, world: bool) -> Self {
+        self.with_pack(self.pack_lights && world)
+    }
+    /// Whether the compositor stretches the presented colours toward the display itself:
+    /// scRGB on Wayland. An scRGB swapchain is a BT.709 surface there (Mesa's, with the
+    /// perceptual intent), which KWin shows at its "SDR color intensity", as it does the
+    /// desktop. Color Boost on top would stretch them twice, past the display's own, so it is
+    /// left off there; PQ, a BT.2020 surface, is shown exactly and keeps it.
+    pub(crate) fn compositor_stretches(&self) -> bool {
+        self.compositor && self.encoding == Some(Output::ScRgb)
+    }
+    /// The Color Boost HDR output's last pass applies: `gamut`, unless the compositor
+    /// stretches the colours itself (`compositor_stretches`).
+    pub(crate) fn boost(&self) -> Option<super::hdr::Matrix> {
+        self.gamut.filter(|_| !self.compositor_stretches())
     }
     /// Whether the destination offers HDR output.
     pub fn hdr_offered(&self) -> bool {
@@ -313,7 +415,14 @@ pub(crate) fn resolve_output(
         ],
         ui_brightness: settings.ui_nits(reading.luminance) as f32
             / settings.paper_white_nits(reading.luminance) as f32,
+        primaries: reading.primaries,
+        gamut: super::hdr::gamut(
+            settings.hdr_color_boost as f32 / 100.0,
+            super::hdr::boost_target(reading.primaries),
+        ),
+        compositor: reading.compositor,
         pack_lights: false,
+        msaa: false,
         rays: None,
     }
 }
@@ -343,7 +452,9 @@ pub(crate) mod tests {
                     peak: 1000,
                     peak_guessed: false,
                 }),
+                primaries: None,
                 hdr: system,
+                compositor: false,
             },
         )
     }
@@ -359,6 +470,38 @@ pub(crate) mod tests {
         resolve_output(settings, caps, reading, frame, true)
     }
 
+    /// Color Boost stretches PQ anywhere and scRGB off Wayland, but not scRGB that a Wayland
+    /// compositor stretches itself.
+    #[test]
+    fn color_boost_skips_scrgb_on_wayland() {
+        let settings = Graphics {
+            hdr: HdrMode::On,
+            hdr_color_boost: 50,
+            ..Graphics::default()
+        };
+        for (hdr, compositor, boosted) in [
+            (Output::Pq, false, true),
+            (Output::Pq, true, true),
+            (Output::ScRgb, false, true),
+            (Output::ScRgb, true, false),
+        ] {
+            let (caps, mut reading) = window(Some(hdr), Some(true));
+            reading.compositor = compositor;
+            let out = snapshot(&settings, FrameRequest::default(), caps, reading);
+            assert_eq!(out.encoding, Some(hdr));
+            assert_eq!(
+                out.boost().is_some(),
+                boosted,
+                "{hdr:?}, compositor {compositor}"
+            );
+            assert_eq!(
+                out.compositor_stretches(),
+                !boosted,
+                "{hdr:?}, compositor {compositor}"
+            );
+        }
+    }
+
     /// Every mode against every offer, system report, pack and device: HDR output only where
     /// the mode asks for it and the destination offers it, and the frame each combination
     /// draws in, as `Renderer::new` picked it before the snapshot.
@@ -366,14 +509,8 @@ pub(crate) mod tests {
     fn the_resolver_picks_one_output_and_frame_for_each_combination() {
         // A refused, missing or disabled pick asks as no pack does (`picked_pack_shape`).
         let no_pack = FrameRequest::default();
-        let own_pack = FrameRequest {
-            linear_pack: true,
-            ..no_pack
-        };
-        let shaders_pack = FrameRequest {
-            shaders_pack: true,
-            ..no_pack
-        };
+        let own_pack = no_pack.with_linear_pack(true);
+        let shaders_pack = no_pack.with_shaders_pack(true);
         for mode in HdrMode::ALL {
             for hdr in [None, Some(Output::Pq), Some(Output::ScRgb)] {
                 for system in [None, Some(false), Some(true)] {
@@ -712,10 +849,7 @@ pub(crate) mod tests {
             ..Graphics::default()
         };
         let no_pack = FrameRequest::default();
-        let shaders_pack = FrameRequest {
-            shaders_pack: true,
-            ..no_pack
-        };
+        let shaders_pack = no_pack.with_shaders_pack(true);
         let (caps, reading) = window(Some(Output::Pq), Some(true));
         let layered = snapshot(&on, no_pack, caps, reading);
         assert!(layered.frame.hud_layer && layered.display().hdr);

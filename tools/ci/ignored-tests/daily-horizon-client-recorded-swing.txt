@@ -1,0 +1,2 @@
+# The recorded swing test joins a server in memory with prepared game resources.
+horizon-client game::item_entities::thrown_items_tests::a_recorded_swing_keeps_the_duration_haste_has_not_shortened lib daily resources
