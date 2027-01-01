@@ -2,5 +2,6 @@
 //! dependencies again for every file. A new test file goes in this folder with a `mod` line here.
 
 mod carving_bounds;
+mod color;
 mod density_world_fields;
 mod nbt_bounded_alloc;
